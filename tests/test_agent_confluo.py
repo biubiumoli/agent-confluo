@@ -1,0 +1,1055 @@
+"""Comprehensive unit & reconciliation tests for Agent Confluo.
+
+Uses 100% synthetic temporary fixtures — ZERO real user data.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from agent_confluo.aggregator import build_live_snapshot, estimate_ttft_otps, get_session_all_turns
+from agent_confluo.cache import TelemetryStore
+from agent_confluo.demo_data import build_demo_snapshot
+from agent_confluo.parsers import (
+    build_codex_quota_column,
+    parse_agy_file,
+    parse_claude_file,
+    parse_codex_file,
+    parse_pi_file,
+)
+from agent_confluo.parsers.antigravity import parse_agy_usage_payload
+from agent_confluo.parsers.t3_code import load_t3_session_map
+from agent_confluo.server import create_server
+
+
+def _iso(ts: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestParsersAndReconciliation(unittest.TestCase):
+    def test_all_five_parsers_and_digit_for_digit_reconciliation(self) -> None:
+        now = time.time()
+        t_recent = now - 3600  # 1 hour ago (inside 1d / 7d / 30d)
+        t_t3_uuid = "11111111-2222-3333-4444-555555555555"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Antigravity fixture (additive input + cache_read, launched via T3 UUID)
+            agy_root = root / "agy"
+            agy_log = agy_root / "brain" / t_t3_uuid / ".system_generated" / "logs" / "transcript.jsonl"
+            agy_log.parent.mkdir(parents=True)
+            agy_lines = [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso(t_recent), "content": "Synthetic AGY test"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(t_recent + 1),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 10000,
+                    "cache_read_tokens": 40000,
+                    "output_tokens": 1200,
+                    "thinking": "x" * 720,
+                    "tool_calls": [{"name": "read_file"}],
+                },
+                {"step_index": 2, "type": "GENERIC", "created_at": _iso(t_recent + 6), "content": f"Created At: {_iso(t_recent + 6)} Completed At: {_iso(t_recent + 8)}"},
+                {"step_index": 3, "type": "ERROR_MESSAGE", "created_at": _iso(t_recent + 20), "error": "HTTP 503"},
+                # Simulate user leaving for 40 minutes (2400s) before sending USER_INPUT!
+                {"step_index": 4, "type": "USER_INPUT", "created_at": _iso(t_recent + 2406), "content": "Back after 40m break"},
+                {
+                    "step_index": 5,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(t_recent + 2406),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 20000,
+                    "cache_read_tokens": 30000,
+                    "output_tokens": 800,
+                    "tool_calls": [],
+                },
+                # Delayed SYSTEM_MESSAGE 50s later must NOT be counted as LLM duration!
+                {"step_index": 6, "type": "SYSTEM_MESSAGE", "created_at": _iso(t_recent + 2456), "content": "Background notification"},
+                # Short-gap (<300s) cache miss WITHOUT CHECKPOINT must NOT be falsely marked is_compaction=True!
+                {
+                    "step_index": 7,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(t_recent + 2470),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 52000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 300,
+                    "tool_calls": [],
+                },
+            ]
+            agy_log.write_text("\n".join(json.dumps(x) for x in agy_lines), encoding="utf-8")
+
+            # 2. Codex fixture (inclusive input_tokens, response_id deduplication, live rate_limits)
+            cdx_root = root / "codex"
+            cdx_log = cdx_root / "sessions" / "2026" / "12" / "05" / "rollout-demo.jsonl"
+            cdx_log.parent.mkdir(parents=True)
+            cdx_lines = [
+                {"timestamp": _iso(t_recent), "type": "session_meta", "payload": {"session_id": "cdx-synth-1", "cwd": "/tmp/synth-proj", "originator": "Codex Desktop"}},
+                {"timestamp": _iso(t_recent + 1), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                {"timestamp": _iso(t_recent + 2), "type": "event_msg", "payload": {"type": "task_started"}},
+                {
+                    "timestamp": _iso(t_recent + 12),
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_dup_1",
+                        "usage": {"input_tokens": 100000, "cached_input_tokens": 95000, "cache_write_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 150, "total_tokens": 100500},
+                    },
+                },
+                # Duplicate response_id MUST be ignored!
+                {
+                    "timestamp": _iso(t_recent + 12),
+                    "type": "token_usage_record",
+                    "payload": {
+                        "response_id": "resp_dup_1",
+                        "usage": {"input_tokens": 100000, "cached_input_tokens": 95000, "cache_write_input_tokens": 0, "output_tokens": 500, "reasoning_output_tokens": 150, "total_tokens": 100500},
+                    },
+                },
+                {
+                    "timestamp": _iso(t_recent + 13),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "rate_limits": {
+                            "plan_type": "prolite",
+                            "primary": {"used_percent": 12.0, "window_minutes": 10080, "resets_at": int(now + 3 * 86400)},
+                        },
+                    },
+                },
+            ]
+            cdx_log.write_text("\n".join(json.dumps(x) for x in cdx_lines), encoding="utf-8")
+            (cdx_root / "session_index.jsonl").write_text(
+                json.dumps({"id": "cdx-synth-1", "thread_name": "Synthetic Codex Thread"}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 3. Claude Code fixture (streaming chunks share message.id -> deduplicate!)
+            cl_root = root / "claude"
+            cl_log = cl_root / "projects" / "demo-proj" / "sess-cl-1.jsonl"
+            cl_log.parent.mkdir(parents=True)
+            cl_lines = [
+                {"type": "user", "sessionId": "sess-cl-1", "timestamp": _iso(t_recent), "message": {"role": "user", "content": "Synthetic Claude task"}},
+                # Streaming chunk 1 (partial output)
+                {"type": "assistant", "sessionId": "sess-cl-1", "timestamp": _iso(t_recent + 5), "message": {"id": "msg_stream_1", "role": "assistant", "model": "claude-opus-4-6", "usage": {"input_tokens": 2000, "cache_read_input_tokens": 38000, "cache_creation_input_tokens": 2000, "output_tokens": 50}}},
+                # Final chunk for same msg_stream_1
+                {"type": "assistant", "sessionId": "sess-cl-1", "timestamp": _iso(t_recent + 18), "message": {"id": "msg_stream_1", "role": "assistant", "model": "claude-opus-4-6", "usage": {"input_tokens": 2000, "cache_read_input_tokens": 38000, "cache_creation_input_tokens": 2000, "output_tokens": 600}, "content": [{"type": "tool_use", "name": "Edit"}]}},
+            ]
+            cl_log.write_text("\n".join(json.dumps(x) for x in cl_lines), encoding="utf-8")
+
+            # 4. Pi Agent fixture (native BYOK cost.total)
+            pi_root = root / "pi"
+            pi_log = pi_root / "sessions" / "pi-sess-1.jsonl"
+            pi_log.parent.mkdir(parents=True)
+            pi_lines = [
+                {"type": "session", "id": "pi-sess-1", "cwd": "/tmp/pi-demo"},
+                {"type": "message", "id": "m1", "timestamp": _iso(t_recent + 2), "message": {"role": "user", "content": "Synthetic Pi task"}},
+                {"type": "message", "id": "m2", "timestamp": _iso(t_recent + 14), "message": {"role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input": 3000, "cacheRead": 27000, "cacheWrite": 1000, "output": 400, "cost": {"total": 0.42}}}},
+            ]
+            pi_log.write_text("\n".join(json.dumps(x) for x in pi_lines), encoding="utf-8")
+
+            # 5. T3 Code SQLite fixture mapping AGY UUID -> client='t3' (ZERO double-counting!)
+            t3_db = root / "statev2.sqlite"
+            con = sqlite3.connect(str(t3_db))
+            con.execute("CREATE TABLE threads (id TEXT, external_session_id TEXT, title TEXT)")
+            con.execute("INSERT INTO threads VALUES (?, ?, ?)", ("t3-1", t_t3_uuid, "T3 Mapped Thread"))
+            con.commit()
+            con.close()
+
+            t3_det, t3_map = load_t3_session_map([t3_db])
+            self.assertTrue(t3_det)
+            self.assertIn(t_t3_uuid, t3_map)
+
+            # Verify individual token accounting invariants
+            agy_res = parse_agy_file(agy_log, t3_sessions=t3_map)
+            self.assertEqual(len(agy_res.calls), 3)
+            self.assertEqual(agy_res.calls[0].total_input, 50000)  # 10k uncached + 40k cache_read
+            self.assertEqual(agy_res.calls[0].total_tokens, 51200)
+            self.assertEqual(agy_res.calls[0].client, "t3")
+            # Call 0: 1200 tok / 5s = 240 tok/s MUST NOT be dropped by old 165 cap!
+            self.assertEqual(agy_res.calls[0].duration_sec, 5.0)
+            self.assertEqual(agy_res.calls[0].tool_sec, 2.0)
+            # Call 1: 40-min USER_INPUT break MUST preserve gap_sec >= 2390s, and SYSTEM_MESSAGE must NOT set duration_sec!
+            self.assertGreaterEqual(agy_res.calls[1].gap_sec, 2390.0)
+            self.assertIsNone(agy_res.calls[1].duration_sec)
+            self.assertTrue(agy_res.calls[1].is_retry)
+            # Call 2: short-gap (64s < 300s) cache miss WITHOUT CHECKPOINT must NOT be falsely marked is_compaction!
+            self.assertFalse(agy_res.calls[2].is_compaction)
+            self.assertLess(agy_res.calls[2].gap_sec, 300.0)
+
+            cdx_res = parse_codex_file(cdx_log)
+            self.assertEqual(len(cdx_res.calls), 1)  # deduped resp_dup_1!
+            self.assertEqual(cdx_res.calls[0].uncached_input, 5000)  # 100k - 95k
+            self.assertEqual(cdx_res.calls[0].total_input, 100000)
+            self.assertEqual(cdx_res.calls[0].total_tokens, 100500)
+
+            cl_res = parse_claude_file(cl_log)
+            self.assertEqual(len(cl_res.calls), 1)  # deduped streaming chunks!
+            self.assertEqual(cl_res.calls[0].total_input, 42000)  # 2k + 38k + 2k
+            self.assertEqual(cl_res.calls[0].output_tokens, 600)
+
+            pi_res = parse_pi_file(pi_log)
+            self.assertEqual(len(pi_res.calls), 1)
+            self.assertAlmostEqual(pi_res.calls[0].native_cost_usd or 0.0, 0.42)
+
+            # Full SQLite store sync + snapshot reconciliation
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=agy_root,
+                codex_root=cdx_root,
+                claude_root=cl_root,
+                pi_root=pi_root,
+                t3_db_paths=[t3_db],
+            )
+            stats = store.sync()
+            self.assertEqual(stats["totalCalls"], 6)  # 3 AGY + 1 CDX + 1 CL + 1 Pi (ZERO T3 double count!)
+
+            # Warm second sync must re-parse 0 files
+            stats2 = store.sync()
+            self.assertEqual(stats2["parsedFiles"], 0)
+
+            snap = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(snap["kpi"]["calls"], 6)
+            self.assertTrue(snap["installed"]["T3"])
+            # Digit-for-digit reconciliation across KPI <-> Harnesses <-> Models <-> Series
+            self.assertEqual(sum(h["calls"] for h in snap["harnesses"]), snap["kpi"]["calls"])
+            self.assertEqual(sum(m["calls"] for m in snap["models"]), snap["kpi"]["calls"])
+            series_calls = sum(
+                sum(v for v in snap["series"]["byPf"][pf]["calls"] if v is not None)
+                for pf in snap["series"]["byPf"]
+            )
+            self.assertEqual(series_calls, snap["kpi"]["calls"])
+            # 0-call time slots MUST consistently emit None (not 0) across tok/cost/calls/cache/tps/waste
+            agy_ser = snap["series"]["byPf"]["Antigravity"]
+            self.assertIn(None, agy_ser["tok"])
+            self.assertIn(None, agy_ser["cost"])
+            self.assertIn(None, agy_ser["calls"])
+            self.assertIn(None, agy_ser["cache"])
+            # Exact total tokens = (51200 + 50800 + 52300) + 100500 + 42600 + 31400 = 328,800 = 0.3288M
+            self.assertAlmostEqual(snap["kpi"]["totTokM"], 0.329, places=3)
+            # Zero hardcoded >=5m cold-miss counts; new TPM/RPM & P50/P95 & 4-part tokens exposed
+            self.assertEqual(snap["kpi"]["missCnt"], 0)
+            self.assertGreater(snap["kpi"]["tpmPeakK"], 0)
+            self.assertGreaterEqual(snap["kpi"]["rpmPeak"], 1)
+            self.assertIsNotNone(snap["kpi"]["durP50"])
+            self.assertIsNotNone(snap["kpi"]["durP95"])
+            self.assertGreater(snap["kpi"]["uncachedM"], 0)
+            # Unmeasured AGY turn (Call 1 followed by SYSTEM_MESSAGE) MUST NOT fabricate synthetic stage durations!
+            agy_sess = [s for s in snap["sessions"] if s["pf"] == "Antigravity"][0]
+            self.assertTrue(agy_sess["turns"][0]["hasDur"])
+            self.assertFalse(agy_sess["turns"][1]["hasDur"])
+            self.assertIsNone(agy_sess["turns"][1]["durSec"])
+            self.assertEqual(agy_sess["turns"][1]["p"], 0.0)
+            self.assertEqual(agy_sess["turns"][1]["d"], 0.0)
+            self.assertFalse(agy_sess["turns"][1]["miss"])
+            self.assertTrue(agy_sess["turns"][1]["retry"])
+            self.assertIn(":", agy_sess["turns"][1]["tsStr"])
+            self.assertIn("-", agy_sess["turns"][1]["tsFull"])
+            self.assertIn("retryCnt", snap["series"]["byPf"]["Antigravity"])
+            # Codex live local quota detected without network
+            cdx_q = [q for q in snap["quotas"] if q["platform"] == "Codex"]
+            self.assertEqual(len(cdx_q), 1)
+            self.assertEqual(cdx_q[0]["w7d"]["rem"], 88)
+
+            # Empty window (1h when calls are >1h old) must never crash or NaN
+            snap_empty = build_live_snapshot(store, rng="1h", now_ts=now + 7200)
+            self.assertEqual(snap_empty["kpi"]["calls"], 0)
+            self.assertEqual(snap_empty["kpi"]["totTokM"], 0.0)
+            # Annual Token Activity MUST NEVER render future dates past today!
+            from datetime import datetime as _dt
+
+            today_iso = _dt.fromtimestamp(now).astimezone().date().isoformat()
+            self.assertTrue(snap["actDays"])
+            self.assertEqual(snap["actDays"][-1]["iso"], today_iso)
+            self.assertTrue(all(d["iso"] <= today_iso for d in snap["actDays"]))
+
+    def test_agy_usage_parser_and_demo_and_loopback_guard(self) -> None:
+        sample_agy_usage = {
+            "status": "SUCCESS",
+            "response": (
+                "Gemini Models\tWeekly Limit Remaining\t13%\t2026-12-08T08:37:55Z\n"
+                "Gemini Models\tFive Hour Limit Remaining\t84%\t2026-12-05T20:58:17Z\n"
+                "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+                "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+            ),
+            "command": {"name": "usage", "data": {"groups": []}},
+        }
+        cols = parse_agy_usage_payload(sample_agy_usage, synced_ts=time.time())
+        self.assertEqual(len(cols), 2)
+        self.assertEqual(cols[0].id, "agy-claude")
+        self.assertEqual(cols[0].w7d.rem, 100)
+        self.assertEqual(cols[1].id, "agy-gemini")
+        self.assertEqual(cols[1].w7d.rem, 13)
+        self.assertEqual(cols[1].w5h.rem if cols[1].w5h else -1, 84)
+
+        cdx_q = build_codex_quota_column(
+            {"plan_type": "prolite", "primary": {"used_percent": 5.0, "window_minutes": 10080, "resets_at": int(time.time() + 86400)}},
+            synced_ts=time.time(),
+        )
+        self.assertIsNotNone(cdx_q)
+        assert cdx_q is not None
+        self.assertEqual(cdx_q.w7d.rem, 95)
+        self.assertIsNone(cdx_q.w5h)
+
+        # Pure demo snapshot works with zero filesystem access
+        demo = build_demo_snapshot(rng="7d")
+        self.assertEqual(demo["meta"]["mode"], "demo")
+        self.assertEqual(len(demo["harnesses"]), 4)
+        self.assertGreater(demo["kpi"]["calls"], 1000)
+
+        # Loopback security guard MUST block 0.0.0.0
+        with self.assertRaises(ValueError):
+            create_server(host="0.0.0.0", port=0, demo=True)
+
+    def test_nested_child_sessions_and_auto_review_attribution(self) -> None:
+        now = time.time()
+        t_recent = now - 1800
+        parent_id = "aaaaaaaa-1111-2222-3333-444444444444"
+        child_id = "bbbbbbbb-1111-2222-3333-444444444444"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12" / "05"
+            sess_dir.mkdir(parents=True)
+
+            # Parent Codex main thread
+            p_file = sess_dir / f"rollout-2026-12-05T00-00-00-{parent_id}.jsonl"
+            p_file.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(t_recent), "type": "session_meta", "payload": {"id": parent_id, "session_id": parent_id, "thread_source": "user", "originator": "Codex Desktop"}},
+                        {"timestamp": _iso(t_recent + 1), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {"timestamp": _iso(t_recent + 10), "type": "token_usage_record", "payload": {"response_id": "resp_p1", "usage": {"input_tokens": 50000, "cached_input_tokens": 45000, "output_tokens": 400, "reasoning_output_tokens": 80, "total_tokens": 50400}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # Guardian auto-review child thread referencing parent via session_id
+            c_file = sess_dir / f"rollout-2026-12-05T00-01-00-{child_id}.jsonl"
+            c_file.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(t_recent + 20), "type": "session_meta", "payload": {"id": child_id, "session_id": parent_id, "thread_source": "guardian_review", "originator": "Codex Desktop"}},
+                        {"timestamp": _iso(t_recent + 21), "type": "turn_context", "payload": {"model": "codex-auto-review", "effort": "low"}},
+                        {"timestamp": _iso(t_recent + 25), "type": "token_usage_record", "payload": {"response_id": "resp_c1", "usage": {"input_tokens": 12000, "cached_input_tokens": 11000, "output_tokens": 120, "reasoning_output_tokens": 20, "total_tokens": 12120}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (cdx_root / "session_index.jsonl").write_text(
+                json.dumps({"id": parent_id, "thread_name": "Parent Main Project"}) + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(cache_dir=root / "cache", codex_root=cdx_root, agy_root=root / "no_agy", claude_root=root / "no_cl", pi_root=root / "no_pi", t3_db_paths=[])
+            store.sync()
+            snap = build_live_snapshot(store, rng="7d", now_ts=now)
+            # Only 1 root main session, with 1 nested Auto-Review child!
+            self.assertEqual(len(snap["sessions"]), 1)
+            self.assertEqual(snap["sessions"][0]["title"], "Parent Main Project")
+            self.assertEqual(len(snap["sessions"][0]["children"]), 1)
+            self.assertEqual(snap["sessions"][0]["children"][0]["role"], "安全审查")
+
+            # Filtering by Codex Auto-Review still surfaces parent main session + its child!
+            snap_ar = build_live_snapshot(store, rng="7d", mod="Codex Auto-Review", now_ts=now)
+            self.assertEqual(len(snap_ar["sessions"]), 1)
+            self.assertEqual(snap_ar["sessions"][0]["title"], "Parent Main Project")
+            self.assertEqual(len(snap_ar["sessions"][0]["children"]), 1)
+            self.assertTrue(snap_ar["sessions"][0]["startedAt"])
+            self.assertTrue(snap_ar["sessions"][0]["lastActiveAt"])
+            self.assertTrue(snap_ar["sessions"][0]["children"][0]["startedAt"])
+            self.assertTrue(snap_ar["sessions"][0]["children"][0]["lastActiveAt"])
+
+    def test_ttft_otps_regression_and_full_session_turns_endpoint(self) -> None:
+        # 1. Synthetic linear timing data: dur = 2.5 + output / 50.0 -> should recover TTFT ~2.5s, OTPS ~50 t/s
+        synth_rows = [
+            {
+                "output_tokens": 50 + i * 25,
+                "duration_sec": 2.5 + (50 + i * 25) / 50.0 + ((i % 3) - 1) * 0.08,
+            }
+            for i in range(60)
+        ]
+        fit = estimate_ttft_otps(synth_rows)
+        self.assertIsNotNone(fit)
+        assert fit is not None
+        self.assertAlmostEqual(fit["ttft"], 2.5, delta=0.25)
+        self.assertAlmostEqual(fit["otps"], 50.0, delta=2.5)
+        self.assertGreaterEqual(fit["r"], 0.98)
+
+        # 2. Narrow output span (< 150 tok spread) MUST honestly return None (N/A)
+        narrow_rows = [
+            {"output_tokens": 100 + (i % 40), "duration_sec": 3.0 + (i % 40) / 50.0}
+            for i in range(40)
+        ]
+        self.assertIsNone(estimate_ttft_otps(narrow_rows))
+
+        # 3. Full-turn on-demand query returns 100% of >60 turns (no truncation!)
+        now = time.time()
+        t0 = now - 3600
+        sid = "long-sess-0001"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_root = root / "agy"
+            log = agy_root / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            lines = [{"step_index": 0, "type": "USER_INPUT", "created_at": _iso(t0), "content": "Long 85-turn test"}]
+            for k in range(1, 86):
+                lines.append(
+                    {
+                        "step_index": k,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + k * 12),
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 20000,
+                        "output_tokens": 200 + (k % 10) * 120,
+                        "tool_calls": [],
+                    }
+                )
+            log.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=agy_root,
+                codex_root=root / "no_cdx",
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(len(snap["sessions"]), 1)
+            s0 = snap["sessions"][0]
+            self.assertEqual(s0["mainCalls"], 85)
+            self.assertTrue(s0["truncated"])
+            self.assertEqual(len(s0["turns"]), 60)
+
+            full_payload = get_session_all_turns(store, "Antigravity", s0["rawId"], now_ts=now)
+            self.assertTrue(full_payload["ok"])
+            self.assertEqual(full_payload["totalTurns"], 85)
+            self.assertEqual(len(full_payload["turns"]), 85)
+            self.assertEqual(full_payload["turns"][0]["n"], 1)
+            self.assertEqual(full_payload["turns"][-1]["n"], 85)
+            self.assertTrue(full_payload["startedAt"])
+            self.assertTrue(full_payload["lastActiveAt"])
+            # Both timestamps MUST ALWAYS contain explicit MM/DD dates (no same-day omission ambiguity!)
+            self.assertIn("/", full_payload["startedAt"])
+            self.assertIn("/", full_payload["lastActiveAt"])
+            # Gap bins MUST cover 9 granular buckets up to >1h (including 30-45m and 45-60m)
+            gap_labels = [g["b"] for g in snap["diagnostics"]["gapBins"]]
+            self.assertEqual(gap_labels, ["<30s", "30-60s", "1-3m", "3-5m", "5-10m", "10-30m", "30-45m", "45-60m", ">1h"])
+            self.assertEqual([g["b"] for g in full_payload["gapBins"]], gap_labels)
+            self.assertIn("spEst", snap["models"][0])
+            self.assertIn("spE2e", snap["models"][0])
+
+    def test_auto_incremental_sync_picks_up_new_calls(self) -> None:
+        from agent_confluo.server import ConfluoContext
+
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_root = root / "agy"
+            log = agy_root / "brain" / "live-sess-01" / ".system_generated" / "logs" / "transcript.jsonl"
+            log.parent.mkdir(parents=True)
+            entries = [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso(now - 120), "content": "Live sync test"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": _iso(now - 110), "model": "gemini-4-neon-xhigh", "input_tokens": 1000, "cache_read_tokens": 9000, "output_tokens": 300, "tool_calls": []},
+            ]
+            log.write_text("\n".join(json.dumps(x) for x in entries) + "\n", encoding="utf-8")
+
+            store = TelemetryStore(cache_dir=root / "cache", agy_root=agy_root, codex_root=root / "no_cdx", claude_root=root / "no_cl", pi_root=root / "no_pi", t3_db_paths=[])
+            store.sync()
+            ctx = ConfluoContext(store=store, demo=False)
+            snap1 = build_live_snapshot(store, rng="1h", now_ts=now)
+            self.assertEqual(snap1["kpi"]["calls"], 1)
+
+            # Append a brand-new call to disk and simulate stale last_scan_ts (>2s ago)
+            entries.append({"step_index": 2, "type": "PLANNER_RESPONSE", "created_at": _iso(now - 5), "model": "gemini-4-neon-xhigh", "input_tokens": 800, "cache_read_tokens": 10000, "output_tokens": 450, "tool_calls": []})
+            log.write_text("\n".join(json.dumps(x) for x in entries) + "\n", encoding="utf-8")
+            store.last_scan_ts = now - 10.0
+
+            ctx.ensure_fresh_logs(max_age_sec=2.0)
+            snap2 = build_live_snapshot(store, rng="1h", now_ts=now)
+            self.assertEqual(snap2["kpi"]["calls"], 2)
+
+    def test_adversarial_security_pricing_parsers_and_demo_parity(self) -> None:
+        import http.client
+        import threading
+        from datetime import date
+
+        from agent_confluo.parsers.common import clean_title, parse_ts, safe_int
+        from agent_confluo.pricing import compute_cost_and_savings, lookup_rate
+
+        # 1. Timestamp / integer / title sanitization hardening
+        for bad_ts in (True, False, float("inf"), float("-inf"), float("nan"), "inf", "nan", -100, 9e15):
+            self.assertEqual(parse_ts(bad_ts), 0.0)
+        self.assertEqual(safe_int(True), 0)
+        self.assertEqual(safe_int("nan"), 0)
+        self.assertEqual(safe_int(-42), 0)
+        self.assertNotIn("<", clean_title("Fix <img src=x onerror=1> bug", fallback="x"))
+
+        # 2. Pricing boundary matching & net cache savings
+        self.assertNotEqual(lookup_rate("qwen-pro3"), lookup_rate("o3"))
+        self.assertEqual(lookup_rate("gpt-4o-mini").input_per_1m, 0.15)
+        self.assertEqual(lookup_rate("openrouter/anthropic/claude-opus-4-6").input_per_1m, 5.0)
+        self.assertEqual(lookup_rate("claude-3-opus").input_per_1m, 15.0)
+        cost_cw, saved_cw = compute_cost_and_savings(
+            "claude-opus-4-6", 0, 1_000_000, 1_000_000, 0
+        )
+        # Net savings MUST deduct cache_write surcharge (5.0*(1-0.1) - 5.0*(1.25-1.0) = 4.50 - 1.25 = 3.25)
+        self.assertAlmostEqual(saved_cw, 3.25, places=3)
+        self.assertGreater(cost_cw, 0)
+        # Free BYOK native_cost_usd=0.0 must report 0.0 savings (not inflated theoretical savings)
+        c0, s0 = compute_cost_and_savings("claude-opus-4-6", 1000, 50000, 0, 500, native_cost_usd=0.0)
+        self.assertEqual(c0, 0.0)
+        self.assertEqual(s0, 0.0)
+
+        # 3. Claude Code & Pi zero fabricated durations + sidechain + compaction
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cl_sub = root / "claude" / "projects" / "demo" / "agent-sub-01.jsonl"
+            cl_sub.parent.mkdir(parents=True)
+            cl_sub.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "user", "sessionId": "main-sess-uuid", "isSidechain": True, "timestamp": _iso(now - 200), "message": {"role": "user", "content": "Subagent job"}},
+                        {"type": "assistant", "sessionId": "main-sess-uuid", "isSidechain": True, "timestamp": _iso(now - 190), "message": {"id": "m_a", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "thinking", "thinking": "x" * 200}], "usage": {"input_tokens": 500, "cache_read_input_tokens": 5000, "output_tokens": 80}}},
+                        {"type": "assistant", "sessionId": "main-sess-uuid", "isSidechain": True, "timestamp": _iso(now - 185), "message": {"id": "m_a", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "done"}], "usage": {"input_tokens": 500, "cache_read_input_tokens": 5000, "output_tokens": 200}}},
+                        {"type": "assistant", "sessionId": "main-sess-uuid", "isSidechain": True, "timestamp": _iso(now - 10), "message": {"id": "m_b", "role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "follow-up"}], "usage": {"input_tokens": 600, "cache_read_input_tokens": 5200, "output_tokens": 120}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cl_res = parse_claude_file(cl_sub)
+            self.assertEqual(len(cl_res.calls), 2)
+            self.assertEqual(cl_res.calls[0].duration_sec, 15.0)
+            self.assertGreater(cl_res.calls[0].reasoning_tokens, 0)  # preserved across chunk merge!
+            self.assertIsNone(cl_res.calls[1].duration_sec)  # ZERO synthetic duration!
+            self.assertGreaterEqual(cl_res.calls[1].gap_sec, 170.0)
+            self.assertEqual(cl_res.session.parent_session_id, "main-sess-uuid")
+            self.assertNotEqual(cl_res.session.session_id, "main-sess-uuid")
+            self.assertEqual(cl_res.session.role_label, "子代理")
+
+            pi_log = root / "pi" / "sessions" / "pi-comp.jsonl"
+            pi_log.parent.mkdir(parents=True)
+            pi_log.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "session", "id": "pi-comp-1"},
+                        {"type": "message", "id": "p1", "timestamp": _iso(now - 150), "message": {"role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input": 1000, "cacheRead": 9000, "output": 300}}},
+                        {"type": "compaction", "timestamp": _iso(now - 100)},
+                        {"type": "message", "id": "p2", "timestamp": _iso(now - 90), "message": {"role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input": 4000, "cacheRead": 0, "output": 200}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            pi_res = parse_pi_file(pi_log)
+            self.assertEqual(len(pi_res.calls), 2)
+            self.assertIsNone(pi_res.calls[0].duration_sec)
+            self.assertTrue(pi_res.calls[1].is_compaction)
+
+            # Codex _NEEDLES detects compacted & response_item:compaction
+            cdx_comp = root / "codex" / "sessions" / "rollout-comp.jsonl"
+            cdx_comp.parent.mkdir(parents=True)
+            cdx_comp.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 120), "type": "session_meta", "payload": {"id": "cdx-comp-1", "session_id": "cdx-comp-1"}},
+                        {"timestamp": _iso(now - 110), "type": "token_usage_record", "payload": {"response_id": "r1", "usage": {"input_tokens": 20000, "cached_input_tokens": 18000, "output_tokens": 200}}},
+                        {"timestamp": _iso(now - 80), "type": "compacted", "payload": {}},
+                        {"timestamp": _iso(now - 70), "type": "token_usage_record", "payload": {"response_id": "r2", "usage": {"input_tokens": 8000, "cached_input_tokens": 0, "output_tokens": 150}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cdx_res = parse_codex_file(cdx_comp)
+            self.assertEqual(len(cdx_res.calls), 2)
+            self.assertTrue(cdx_res.calls[1].is_compaction)
+            self.assertEqual(cdx_res.checkpoint_count, 1)
+
+        # 4. Demo schema parity & invalid param safety
+        demo = build_demo_snapshot(rng="7d", pf="InvalidPlatform", client="bogus")
+        today_iso = date.today().isoformat()
+        self.assertEqual(demo["meta"]["pf"], "all")
+        self.assertEqual(demo["meta"]["client"], "all")
+        self.assertEqual(demo["actDays"][-1]["iso"], today_iso)
+        self.assertTrue(all(d["iso"] <= today_iso for d in demo["actDays"]))
+        self.assertEqual(len(demo["diagnostics"]["hours"][0]), 9)
+        self.assertIn("retryCnt", demo["series"]["agg"])
+        demo_nat = build_demo_snapshot(rng="7d", client="native")
+        self.assertTrue(all(h["t3Out"] == 0.0 and h["t3Cost"] == 0.0 for h in demo_nat["harnesses"]))
+
+        # 5. HTTP DNS rebinding, CSRF, bad JSON, and oversized body defenses
+        srv, _ctx = create_server(host="127.0.0.1", port=0, demo=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _req(method: str, path: str, headers: dict[str, str], body: bytes | None = None) -> tuple[int, dict[str, str]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                conn.close()
+                return resp.status, hdrs
+
+            # DNS rebinding blocked
+            st, _ = _req("GET", "/api/health", {"Host": "evil.com:7890"})
+            self.assertEqual(st, 403)
+            # Cross-origin POST blocked
+            st, _ = _req("POST", "/api/quota/sync", {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.com", "Content-Type": "application/json"}, b"{}")
+            self.assertEqual(st, 403)
+            # Cross-site Sec-Fetch-Site blocked
+            st, _ = _req("POST", "/api/refresh", {"Host": f"127.0.0.1:{port}", "Sec-Fetch-Site": "cross-site", "X-Confluo-Request": "1"}, b"")
+            self.assertEqual(st, 403)
+            # Bad JSON & JSON list rejected -> 400
+            st, _ = _req("POST", "/api/quota/sync", {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "X-Confluo-Request": "1"}, b"not-json")
+            self.assertEqual(st, 400)
+            st, _ = _req("POST", "/api/quota/sync", {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "X-Confluo-Request": "1"}, b"[1,2,3]")
+            self.assertEqual(st, 400)
+            # Oversized Content-Length rejected -> 413
+            st, _ = _req("POST", "/api/quota/sync", {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "X-Confluo-Request": "1", "Content-Length": "999999"})
+            self.assertEqual(st, 413)
+            # Legitimate loopback POST succeeds + sets security headers
+            st, hdrs = _req("POST", "/api/refresh", {"Host": f"127.0.0.1:{port}", "Origin": f"http://127.0.0.1:{port}", "X-Confluo-Request": "1"}, b"")
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+            self.assertIn("default-src 'none'", hdrs.get("content-security-policy", ""))
+
+            # GET / returns strict SHA-256 script CSP (zero 'unsafe-inline' for scripts) + ETag + 304
+            st, html_hdrs = _req("GET", "/", {"Host": f"127.0.0.1:{port}"})
+            self.assertEqual(st, 200)
+            csp = html_hdrs.get("content-security-policy", "")
+            self.assertIn("connect-src 'self'", csp)
+            self.assertIn("script-src 'sha256-", csp)
+            self.assertNotIn("script-src 'self' 'unsafe-inline'", csp)
+            etag = html_hdrs.get("etag")
+            self.assertTrue(etag)
+            st304, _ = _req("GET", "/", {"Host": f"127.0.0.1:{port}", "If-None-Match": etag})
+            self.assertEqual(st304, 304)
+
+            # Air-gapped frontend check: zero external http(s) script/link/img dependencies & zero inline onclick
+            web_html = (Path(__file__).resolve().parent.parent / "agent_confluo" / "web" / "index.html").read_text(encoding="utf-8")
+            import re as _re
+            self.assertEqual(_re.findall(r"<(?:script|link|img)[^>]*(?:src|href)=['\"]https?://", web_html, _re.I), [])
+            self.assertEqual(_re.findall(r"<[^>]*\bonclick\s*=", web_html, _re.I), [])
+            self.assertIn('<style id="tw-static">', web_html)
+            self.assertIn("Copyright (c) Tailwind Labs, Inc.", web_html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_pre_oss_isolation_incremental_transactions_cli_and_http_boundaries(self) -> None:
+        """Verify pre-OSS release invariants from joint Gemini + Codex adversarial review."""
+        import http.client
+        import os
+        import socket
+        import subprocess
+        import sys
+        import threading
+        from agent_confluo.cli import main as cli_main
+        from agent_confluo.parsers.codex import build_codex_quota_column, load_codex_parent_edges
+        from agent_confluo.parsers.common import safe_int
+        from agent_confluo.server import create_server
+
+        # 1. Exact 64-bit integer precision in safe_int
+        self.assertEqual(safe_int("9007199254740993"), 9007199254740993)
+
+        # 2. Zero-side-effect third-party SQLite reads + Cache ownership guard + Codex parent-edge update + T3 apply/revoke + SAVEPOINT
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+
+            # 2a. Cache ownership guard: refuse to overwrite unrelated SQLite database
+            foreign_cache = root / "foreign_cache"
+            foreign_cache.mkdir()
+            foreign_db = foreign_cache / "index.sqlite"
+            fcon = sqlite3.connect(str(foreign_db))
+            fcon.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            fcon.execute("INSERT INTO users VALUES (1, 'alice')")
+            fcon.commit()
+            fcon.close()
+            with self.assertRaises(RuntimeError):
+                TelemetryStore(cache_dir=foreign_cache, t3_db_paths=[])
+            # Verify unrelated DB remained intact
+            fcon2 = sqlite3.connect(str(foreign_db))
+            self.assertEqual(fcon2.execute("SELECT name FROM users WHERE id=1").fetchone()[0], "alice")
+            fcon2.close()
+
+            # 2b. Zero side effects in third-party WAL DB directory
+            cdx_root = root / "codex"
+            cdx_sess_dir = cdx_root / "sessions"
+            cdx_sess_dir.mkdir(parents=True)
+            parent_sid = "11111111-1111-1111-1111-111111111111"
+            child_sid = "22222222-2222-2222-2222-222222222222"
+            (cdx_sess_dir / "rollout-parent.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 300), "type": "session_meta", "payload": {"id": parent_sid}},
+                        {"timestamp": _iso(now - 280), "type": "token_usage_record", "payload": {"response_id": "p1", "usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 200}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (cdx_sess_dir / "rollout-child.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 260), "type": "session_meta", "payload": {"id": child_sid}},
+                        {"timestamp": _iso(now - 240), "type": "token_usage_record", "payload": {"response_id": "c1", "usage": {"input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 100}}},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            t3_db = root / "t3" / "statev2.sqlite"
+            t3_db.parent.mkdir(parents=True)
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[t3_db],
+            )
+            store.sync()
+            # Initially no state_5.sqlite and no t3_db -> aux_sig was empty tuple ()
+            snap0 = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(len(snap0["sessions"]), 2)
+
+            # Now state_5.sqlite (WAL mode) AND t3_db appear AFTER initial sync (empty -> non-empty aux_sig transition!)
+            state_db = cdx_root / "state_5.sqlite"
+            scon = sqlite3.connect(str(state_db))
+            scon.execute("PRAGMA journal_mode=WAL")
+            scon.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)")
+            scon.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (parent_sid, child_sid))
+            scon.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at TEXT, updated_at TEXT, tokens_used INTEGER, thread_source TEXT, title TEXT, agent_nickname TEXT, agent_path TEXT)")
+            scon.commit()
+            scon.close()
+            # Clean any existing -wal/-shm from creation so we can prove our read creates ZERO sidecars
+            for suffix in ("-wal", "-shm"):
+                side = state_db.with_name(state_db.name + suffix)
+                if side.exists():
+                    side.unlink()
+            before_files = sorted(p.name for p in cdx_root.iterdir())
+            edges = load_codex_parent_edges(cdx_root)
+            after_files = sorted(p.name for p in cdx_root.iterdir())
+            self.assertEqual(edges, {child_sid: parent_sid})
+            self.assertEqual(before_files, after_files)  # ZERO -wal/-shm sidecars created!
+
+            tcon = sqlite3.connect(str(t3_db))
+            tcon.execute("CREATE TABLE threads (id TEXT, external_session_id TEXT, title TEXT)")
+            tcon.execute("INSERT INTO threads VALUES ('t1', ?, 'T3 Parent')", (parent_sid,))
+            tcon.commit()
+            tcon.close()
+
+            # Incremental sync must update Codex parent edge (WITHOUT tuple-unpack crash!) AND apply T3 client!
+            store.sync()
+            snap1 = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(len(snap1["sessions"]), 1)  # Child rolled under parent!
+            self.assertEqual(snap1["sessions"][0]["client"], "t3")
+
+            # Remove T3 DB -> incremental sync must revoke client='t3' back to 'native'!
+            t3_db.unlink()
+            store.sync()
+            snap2 = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(snap2["sessions"][0]["client"], "native")
+
+            # 2c. Per-file SAVEPOINT rollback: failure mid-upsert must NOT delete existing calls
+            orig_upsert = store._upsert_file_result
+            bad_log = cdx_sess_dir / "rollout-parent.jsonl"
+            time.sleep(0.02)
+            bad_log.write_text(bad_log.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+            def _failing_upsert(con, res):
+                con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
+                raise sqlite3.OperationalError("simulated mid-upsert failure")
+
+            store._upsert_file_result = _failing_upsert  # type: ignore[method-assign]
+            try:
+                store.sync()
+            finally:
+                store._upsert_file_result = orig_upsert  # type: ignore[method-assign]
+            # Existing calls for rollout-parent.jsonl must still be intact!
+            snap_after_fail = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(snap_after_fail["kpi"]["calls"], 2)
+
+        # 3. Quota edge cases: 5h-only window & invalid used_percent never fabricate 7d 100% or crash
+        q_5h_only = build_codex_quota_column(
+            {"primary": {"window_minutes": 300, "used_percent": 25.0, "resets_at": time.time() + 3600}},
+            time.time(),
+        )
+        self.assertIsNotNone(q_5h_only)
+        assert q_5h_only is not None
+        self.assertIsNone(q_5h_only.w7d)
+        self.assertIsNotNone(q_5h_only.w5h)
+        self.assertEqual(q_5h_only.w5h.rem, 75)
+        q_bad = build_codex_quota_column(
+            {"primary": {"window_minutes": 300, "used_percent": "not-a-number"}},
+            time.time(),
+        )
+        self.assertIsNone(q_bad)
+
+        # 4. Demo bucket calls reconcile digit-for-digit with KPI across all 4 ranges & clean public model names
+        for rng in ("1h", "1d", "7d", "30d"):
+            d = build_demo_snapshot(rng=rng, pf="all", client="all")
+            sum_bucket_calls = sum(
+                sum(v for v in pser["calls"] if v is not None)
+                for pser in d["series"]["byPf"].values()
+            )
+            self.assertEqual(sum_bucket_calls, d["kpi"]["calls"], f"Demo bucket sum drift on rng={rng}")
+            mod_ids = {m["id"] for m in d["models"]}
+            self.assertNotIn("Gemini 4 Neon", mod_ids)
+            self.assertNotIn("GPT-6.2-Astra", mod_ids)
+
+        # 5. Strict HTTP Host / Origin / CSRF boundaries (missing Host, duplicate Host, wrong port, missing CSRF header)
+        srv, _ctx = create_server(host="127.0.0.1", port=0, demo=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            def _raw_status(raw_req: bytes) -> int:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(raw_req)
+                    line = s.recv(256).split(b"\r\n", 1)[0]
+                    return int(line.split()[1])
+
+            # Missing Host -> 403
+            self.assertEqual(_raw_status(b"GET /api/health HTTP/1.1\r\nConnection: close\r\n\r\n"), 403)
+            # Duplicate Host -> 403
+            self.assertEqual(
+                _raw_status(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode()),
+                403,
+            )
+            # Malformed IPv6 suffix Host -> 403
+            self.assertEqual(_raw_status(b"GET /api/health HTTP/1.1\r\nHost: [::1]evil\r\nConnection: close\r\n\r\n"), 403)
+            # Wrong-port Host -> 403
+            self.assertEqual(_raw_status(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port + 1}\r\nConnection: close\r\n\r\n".encode()), 403)
+            # Different-port loopback Origin on POST -> 403
+            self.assertEqual(
+                _raw_status(
+                    f"POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port + 1}\r\nX-Confluo-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                ),
+                403,
+            )
+            # POST without X-Confluo-Request header (even with no Origin) -> 403
+            self.assertEqual(
+                _raw_status(
+                    f"POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                ),
+                403,
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 6. CLI clean error handling (exit 2, no traceback) & --port 0 prints real ephemeral port
+        self.assertEqual(cli_main(["--host", "0.0.0.0", "--demo", "--no-open"]), 2)
+        self.assertEqual(cli_main(["--port", "99999", "--demo", "--no-open"]), 2)
+        repo_root = Path(__file__).resolve().parent.parent
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "agent_confluo", "--demo", "--no-open", "--port", "0"],
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            first_line = proc.stdout.readline()
+            self.assertIn("http://127.0.0.1:", first_line)
+            self.assertNotIn(":0", first_line)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def test_oversized_jsonl_o1_streaming_version_api_and_external_themes(self) -> None:
+        """Verify O(1) bounded JSONL streaming across all 4 parsers, /api/version, and external themes."""
+        import http.client
+        import threading
+        from agent_confluo.parsers.antigravity import parse_agy_file
+        from agent_confluo.parsers.claude_code import parse_claude_file
+        from agent_confluo.parsers.codex import parse_codex_file
+        from agent_confluo.parsers.pi_agent import parse_pi_file
+        from agent_confluo.server import create_server
+        from agent_confluo.themes import load_external_themes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+            big_blob = "X" * 400_000  # > 256 KB oversized line payload
+
+            # 1. Codex 400KB compacted line + 400KB response_item message line -> detected cleanly without OOM
+            cdx_log = root / "rollout-big.jsonl"
+            cdx_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": _iso(now - 200), "type": "session_meta", "payload": {"id": "cdx-big"}}),
+                        json.dumps({"timestamp": _iso(now - 180), "type": "token_usage_record", "payload": {"response_id": "r1", "usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 120}}}),
+                        '{"timestamp":"' + _iso(now - 150) + '","type":"compacted","payload":{"replacement_history":"' + big_blob + '"}}',
+                        '{"timestamp":"' + _iso(now - 140) + '","type":"response_item","payload":{"type":"message","text":"token_count ' + big_blob + '"}}',
+                        json.dumps({"timestamp": _iso(now - 120), "type": "token_usage_record", "payload": {"response_id": "r2", "usage": {"input_tokens": 4000, "cached_input_tokens": 0, "output_tokens": 150}}}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cdx_res = parse_codex_file(cdx_log)
+            self.assertEqual(len(cdx_res.calls), 2)
+            self.assertEqual(cdx_res.checkpoint_count, 1)
+            self.assertTrue(cdx_res.calls[1].is_compaction)
+
+            # 2. Antigravity O(1) streaming with oversized GENERIC step preserves duration & Completed At tool_sec
+            agy_log = root / "brain" / "sess-big" / ".system_generated" / "logs" / "transcript.jsonl"
+            agy_log.parent.mkdir(parents=True)
+            agy_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "PLANNER_RESPONSE", "created_at": _iso(now - 100), "input_tokens": 1000, "cache_read_tokens": 4000, "output_tokens": 200, "tool_calls": [{"name": "run_command"}]}),
+                        '{"type":"GENERIC","created_at":"' + _iso(now - 95) + '","content":"Created At: ' + _iso(now - 95) + ' Completed At: ' + _iso(now - 92) + ' ' + big_blob + '"}',
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            agy_res = parse_agy_file(agy_log)
+            self.assertEqual(len(agy_res.calls), 1)
+            self.assertAlmostEqual(agy_res.calls[0].duration_sec or 0.0, 5.0, delta=0.2)
+            self.assertAlmostEqual(agy_res.calls[0].tool_sec, 3.0, delta=0.2)
+
+            # 3. Claude Code & Pi oversized user/toolResult lines still preserve trigger timestamp!
+            cl_log = root / "cl-big.jsonl"
+            cl_log.write_text(
+                "\n".join(
+                    [
+                        '{"type":"user","timestamp":"' + _iso(now - 60) + '","message":{"content":"' + big_blob + '"}}',
+                        json.dumps({"type": "assistant", "timestamp": _iso(now - 54), "message": {"id": "m1", "role": "assistant", "model": "claude-opus-4-6", "usage": {"input_tokens": 100, "cache_read_input_tokens": 5000, "output_tokens": 180}, "content": [{"type": "text", "text": "ok"}]}}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            cl_res = parse_claude_file(cl_log)
+            self.assertEqual(len(cl_res.calls), 1)
+            self.assertAlmostEqual(cl_res.calls[0].duration_sec or 0.0, 6.0, delta=0.2)
+
+            pi_log = root / "pi-big.jsonl"
+            pi_log.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session", "id": "pi-big"}),
+                        '{"type":"message","timestamp":"' + _iso(now - 40) + '","message":{"role":"toolResult","content":"' + big_blob + '"}}',
+                        json.dumps({"type": "message", "timestamp": _iso(now - 35), "message": {"role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input": 200, "cacheRead": 3000, "output": 140}, "content": [{"type": "text", "text": "done"}]}}),
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            pi_res = parse_pi_file(pi_log)
+            self.assertEqual(len(pi_res.calls), 1)
+            self.assertAlmostEqual(pi_res.calls[0].duration_sec or 0.0, 5.0, delta=0.2)
+
+            # 4. External Custom Themes security + HTTP /api/themes + /api/themes/asset + /api/version
+            tdir = root / "themes"
+            pack = tdir / "sunset_pack"
+            (pack / "stickers").mkdir(parents=True)
+            # Minimal valid 1x1 PNG bytes
+            png_1x1 = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+                b"\x00\x05\xfe\x02\xfe\xdc\xccY\xe7\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            (pack / "bg.png").write_bytes(png_1x1)
+            (pack / "stickers" / "icon.png").write_bytes(png_1x1)
+            (pack / "evil.png").write_text("<svg onload=alert(1)></svg>", encoding="utf-8")
+            (pack / "theme.json").write_text(
+                json.dumps(
+                    {
+                        "id": "my_sunset",
+                        "name": "落日余晖",
+                        "mode": "day",
+                        "bg": "bg.png",
+                        "colors": {"c": "#2b7fff", "a": "red; background:url(http://evil.com)"},
+                        "stickers": {
+                            "qo": [{"src": "stickers/icon.png", "top": -18, "right": 32, "height": 34}],
+                            "ac": [{"src": "evil.png", "top": 0}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            themes, roots = load_external_themes(tdir)
+            self.assertEqual(len(themes), 1)
+            th = themes[0]
+            self.assertEqual(th["id"], "my_sunset")
+            self.assertEqual(th["bgUrl"], "/api/themes/asset/my_sunset/bg.png")
+            self.assertEqual(th["c"], "#2b7fff")
+            # Malicious CSS color injection rejected (fell back to safe default)
+            self.assertNotIn("evil.com", th["a"])
+            # Spoofed SVG-as-PNG sticker rejected by magic-byte check
+            self.assertIn("qo", th["stickers"])
+            self.assertNotIn("ac", th["stickers"])
+            self.assertIn("my_sunset", roots)
+
+            srv, _ctx = create_server(host="127.0.0.1", port=0, demo=True, themes_dir=tdir)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _get(path: str) -> tuple[int, dict[str, str], bytes]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    conn.close()
+                    return resp.status, hdrs, body
+
+                st_v, _, b_v = _get("/api/version")
+                self.assertEqual(st_v, 200)
+                jv = json.loads(b_v)
+                self.assertTrue(jv["ok"])
+                self.assertIn("revision", jv)
+
+                st_t, _, b_t = _get("/api/themes")
+                self.assertEqual(st_t, 200)
+                jt = json.loads(b_t)
+                self.assertEqual(len(jt["themes"]), 1)
+
+                st_a, h_a, b_a = _get("/api/themes/asset/my_sunset/bg.png")
+                self.assertEqual(st_a, 200)
+                self.assertEqual(h_a.get("content-type"), "image/png")
+                self.assertEqual(b_a, png_1x1)
+
+                # Spoofed SVG & path traversal must return 404
+                self.assertEqual(_get("/api/themes/asset/my_sunset/evil.png")[0], 404)
+                self.assertEqual(_get("/api/themes/asset/my_sunset/../theme.json")[0], 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

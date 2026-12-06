@@ -1,0 +1,660 @@
+"""Incremental read-only telemetry SQLite cache for Agent Confluo.
+
+Stores normalized CallEvents and SessionMeta under ~/.cache/agent-confluo/index.sqlite
+(keyed by file_path, mtime_ns, size_bytes) so 1.7+ GB of local logs refresh in <50ms warm.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .models import HARNESS_REGISTRY, ParsedFileResult
+from .parsers import (
+    discover_agy_files,
+    discover_claude_files,
+    discover_codex_files,
+    discover_pi_files,
+    load_agy_titles,
+    load_codex_historical_daily_tokens,
+    load_codex_parent_edges,
+    load_codex_titles,
+    load_t3_session_map,
+    parse_agy_file,
+    parse_claude_file,
+    parse_codex_file,
+    parse_pi_file,
+)
+from .parsers.antigravity import default_agy_root
+from .parsers.claude_code import default_claude_root
+from .parsers.codex import default_codex_home
+from .parsers.pi_agent import default_pi_root
+from .parsers.t3_code import candidate_t3_db_paths
+from .pricing import compute_cost_and_savings
+
+
+SCHEMA_VERSION = 9
+_APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
+_OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
+
+
+def default_cache_dir() -> Path:
+    env_dir = os.environ.get("AGENT_CONFLUO_CACHE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            return Path(local_app) / "agent-confluo" / "cache"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        if xdg and os.path.isabs(xdg):
+            return Path(xdg) / "agent-confluo"
+    return Path.home() / ".cache" / "agent-confluo"
+
+
+class TelemetryStore:
+    """Thread-safe incremental SQLite index over local agent logs."""
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        agy_root: Path | None = None,
+        codex_root: Path | None = None,
+        claude_root: Path | None = None,
+        pi_root: Path | None = None,
+        t3_db_paths: list[Path] | None = None,
+    ) -> None:
+        self.cache_dir = cache_dir or default_cache_dir()
+        if self.cache_dir.is_symlink():
+            raise RuntimeError(f"Refusing to use symlinked cache directory: {self.cache_dir}")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.cache_dir, 0o700)
+        except OSError:
+            pass
+        self.db_path = self.cache_dir / "index.sqlite"
+        if self.db_path.is_symlink():
+            raise RuntimeError(f"Refusing to open symlinked cache database: {self.db_path}")
+        self.quota_cache_path = self.cache_dir / "quota_cache.json"
+
+        self.agy_root = agy_root
+        self.codex_root = codex_root
+        self.claude_root = claude_root
+        self.pi_root = pi_root
+        self.t3_db_paths = t3_db_paths
+
+        self._lock = threading.RLock()
+        self.last_scan_ms: float = 0.0
+        self.last_scan_ts: float = 0.0
+        self.revision: int = 0
+        self.t3_detected: bool = False
+        self._aux_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._codex_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
+        self._discovered_codex_paths: set[str] = set()
+        self._init_db()
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        if self.db_path.is_symlink():
+            raise RuntimeError(f"Refusing to open symlinked cache database: {self.db_path}")
+        con = sqlite3.connect(str(self.db_path), timeout=15.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout=15000")
+        if readonly:
+            con.execute("PRAGMA query_only=ON")
+        else:
+            con.execute("PRAGMA synchronous=NORMAL")
+        return con
+
+    def _init_db(self) -> None:
+        with self._lock:
+            existed = self.db_path.exists()
+            con = self._connect()
+            try:
+                app_id = int(con.execute("PRAGMA application_id").fetchone()[0])
+                existing_tables = {
+                    str(r[0])
+                    for r in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                }
+                if existed and app_id != _APP_ID:
+                    if app_id != 0 or (existing_tables and not existing_tables.issubset(_OWNED_TABLES)):
+                        raise RuntimeError(
+                            f"Refusing to overwrite non-Agent-Confluo SQLite database at {self.db_path}"
+                        )
+                con.execute(f"PRAGMA application_id = {_APP_ID}")
+                con.execute("PRAGMA journal_mode=WAL")
+                cur_ver = con.execute("PRAGMA user_version").fetchone()[0]
+                if cur_ver != SCHEMA_VERSION:
+                    con.executescript(
+                        """
+                        DROP TABLE IF EXISTS calls;
+                        DROP TABLE IF EXISTS sessions;
+                        DROP TABLE IF EXISTS indexed_files;
+                        """
+                    )
+                    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+                con.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS indexed_files (
+                        file_path TEXT PRIMARY KEY,
+                        platform TEXT NOT NULL,
+                        mtime_ns INTEGER NOT NULL,
+                        size_bytes INTEGER NOT NULL,
+                        error_count INTEGER NOT NULL DEFAULT 0,
+                        checkpoint_count INTEGER NOT NULL DEFAULT 0,
+                        rate_limit_json TEXT,
+                        rate_limit_ts REAL NOT NULL DEFAULT 0
+                    );
+
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        platform TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        client TEXT NOT NULL DEFAULT 'native',
+                        cwd TEXT NOT NULL DEFAULT '',
+                        originator TEXT NOT NULL DEFAULT '',
+                        updated_ts REAL NOT NULL DEFAULT 0,
+                        extra_tag TEXT NOT NULL DEFAULT '',
+                        parent_session_id TEXT NOT NULL DEFAULT '',
+                        role_label TEXT NOT NULL DEFAULT '',
+                        PRIMARY KEY (platform, session_id)
+                    );
+
+                    CREATE TABLE IF NOT EXISTS calls (
+                        platform TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        call_id TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        ts REAL NOT NULL,
+                        model_raw TEXT NOT NULL,
+                        model_display TEXT NOT NULL,
+                        model_sub TEXT NOT NULL,
+                        client TEXT NOT NULL DEFAULT 'native',
+                        uncached_input INTEGER NOT NULL,
+                        cache_read INTEGER NOT NULL,
+                        cache_write INTEGER NOT NULL,
+                        output_tokens INTEGER NOT NULL,
+                        reasoning_tokens INTEGER NOT NULL,
+                        total_input INTEGER NOT NULL,
+                        total_tokens INTEGER NOT NULL,
+                        cost_usd REAL NOT NULL,
+                        saved_usd REAL NOT NULL,
+                        duration_sec REAL,
+                        ttft_sec REAL,
+                        tool_sec REAL NOT NULL DEFAULT 0,
+                        gap_sec REAL NOT NULL DEFAULT 0,
+                        cmd TEXT NOT NULL DEFAULT 'step',
+                        is_error INTEGER NOT NULL DEFAULT 0,
+                        is_retry INTEGER NOT NULL DEFAULT 0,
+                        is_compaction INTEGER NOT NULL DEFAULT 0,
+                        has_native_timing INTEGER NOT NULL DEFAULT 0,
+                        turn_index INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY (platform, call_id)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts);
+                    CREATE INDEX IF NOT EXISTS idx_calls_pf_ts ON calls(platform, ts);
+                    CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_path);
+                    CREATE INDEX IF NOT EXISTS idx_calls_sess ON calls(platform, session_id, turn_index);
+                    """
+                )
+                con.commit()
+                try:
+                    os.chmod(self.db_path, 0o600)
+                except OSError:
+                    pass
+            finally:
+                con.close()
+
+    def _aux_metadata_signature(self) -> tuple[tuple[str, int, int], ...]:
+        """Lightweight (mtime_ns, size) signature of external title/parent/T3 metadata files."""
+        agy_root = self.agy_root or default_agy_root()
+        cdx_root = self.codex_root or default_codex_home()
+        candidates: list[Path] = [
+            agy_root / "conversation_summaries.db",
+            agy_root / "conversation_summaries.db-wal",
+            cdx_root / "session_index.jsonl",
+            cdx_root / "state_5.sqlite",
+            cdx_root / "state_5.sqlite-wal",
+        ]
+        t3_list = list(self.t3_db_paths) if self.t3_db_paths is not None else candidate_t3_db_paths()
+        for tp in t3_list:
+            candidates.append(tp)
+            candidates.append(tp.with_name(f"{tp.name}-wal"))
+        sig: list[tuple[str, int, int]] = []
+        for p in candidates:
+            try:
+                st = p.stat()
+                sig.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        return tuple(sig)
+
+    def _root_unreadable(self, base: Path) -> bool:
+        """Return True if a harness directory exists on disk yet cannot be listed due to transient I/O error."""
+        if not base.exists():
+            return False
+        try:
+            if base.is_dir() and not base.is_symlink():
+                os.listdir(base)
+            return False
+        except OSError:
+            return True
+
+    def sync(self) -> dict[str, Any]:
+        """Incrementally scan local harness log files and update SQLite cache."""
+        t0 = time.perf_counter()
+        with self._lock:
+            new_aux_sig = self._aux_metadata_signature()
+            aux_changed = self._aux_sig is not None and new_aux_sig != self._aux_sig
+
+            t3_detected, t3_map = load_t3_session_map(self.t3_db_paths)
+            self.t3_detected = t3_detected
+
+            unreadable_pfs: set[str] = set()
+            agy_base = (self.agy_root or default_agy_root()) / "brain"
+            claude_base = (self.claude_root or default_claude_root()) / "projects"
+            codex_root = self.codex_root or default_codex_home()
+            pi_base = (self.pi_root or default_pi_root()) / "sessions"
+            if self._root_unreadable(agy_base):
+                unreadable_pfs.add("Antigravity")
+            if self._root_unreadable(claude_base):
+                unreadable_pfs.add("Claude Code")
+            if self._root_unreadable(codex_root / "sessions") or self._root_unreadable(codex_root / "archived_sessions"):
+                unreadable_pfs.add("Codex")
+            if self._root_unreadable(pi_base):
+                unreadable_pfs.add("Pi")
+
+            discovered: list[tuple[str, Path]] = []
+            for p in discover_agy_files(self.agy_root):
+                discovered.append(("Antigravity", p))
+            for p in discover_claude_files(self.claude_root):
+                discovered.append(("Claude Code", p))
+            cdx_files = discover_codex_files(self.codex_root)
+            for p in cdx_files:
+                discovered.append(("Codex", p))
+            self._discovered_codex_paths = {str(p) for p in cdx_files}
+            for p in discover_pi_files(self.pi_root):
+                discovered.append(("Pi", p))
+
+            con = self._connect()
+            try:
+                existing: dict[str, tuple[str, int, int]] = {
+                    row["file_path"]: (str(row["platform"]), int(row["mtime_ns"]), int(row["size_bytes"]))
+                    for row in con.execute("SELECT file_path, platform, mtime_ns, size_bytes FROM indexed_files")
+                }
+
+                current_paths: set[str] = set()
+                to_parse: list[tuple[str, Path]] = []
+                for pf, path in discovered:
+                    sp = str(path)
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    current_paths.add(sp)
+                    prev = existing.get(sp)
+                    if prev is None or prev[1] != st.st_mtime_ns or prev[2] != st.st_size:
+                        to_parse.append((pf, path))
+
+                removed = [
+                    fp
+                    for fp, (pf_old, _m, _s) in existing.items()
+                    if fp not in current_paths and pf_old not in unreadable_pfs
+                ]
+                if removed:
+                    for fp in removed:
+                        con.execute("DELETE FROM calls WHERE file_path = ?", (fp,))
+                        con.execute("DELETE FROM sessions WHERE file_path = ?", (fp,))
+                        con.execute("DELETE FROM indexed_files WHERE file_path = ?", (fp,))
+
+                agy_titles = (
+                    load_agy_titles(self.agy_root)
+                    if (aux_changed or any(pf == "Antigravity" for pf, _ in to_parse))
+                    else {}
+                )
+                codex_titles = (
+                    load_codex_titles(self.codex_root)
+                    if (aux_changed or any(pf == "Codex" for pf, _ in to_parse))
+                    else {}
+                )
+                codex_parents = (
+                    load_codex_parent_edges(self.codex_root)
+                    if (aux_changed or any(pf == "Codex" for pf, _ in to_parse))
+                    else {}
+                )
+
+                parsed_count = 0
+                for pf, path in to_parse:
+                    try:
+                        res: ParsedFileResult
+                        if pf == "Antigravity":
+                            res = parse_agy_file(path, titles_map=agy_titles, t3_sessions=t3_map)
+                        elif pf == "Codex":
+                            res = parse_codex_file(
+                                path,
+                                titles_map=codex_titles,
+                                t3_sessions=t3_map,
+                                parent_edges=codex_parents,
+                            )
+                        elif pf == "Claude Code":
+                            res = parse_claude_file(path, t3_sessions=t3_map)
+                        else:
+                            res = parse_pi_file(path, t3_sessions=t3_map)
+                        if res.io_error:
+                            continue
+                        con.execute("SAVEPOINT sp_file")
+                        try:
+                            self._upsert_file_result(con, res)
+                        except Exception:
+                            con.execute("ROLLBACK TO SAVEPOINT sp_file")
+                            con.execute("RELEASE SAVEPOINT sp_file")
+                            continue
+                        else:
+                            con.execute("RELEASE SAVEPOINT sp_file")
+                        parsed_count += 1
+                    except Exception:
+                        # Isolate single corrupt/rotated file so other harnesses still sync cleanly
+                        continue
+
+                meta_updated = 0
+                if aux_changed:
+                    for sid, info in agy_titles.items():
+                        t_txt = info.get("title") or ""
+                        if t_txt:
+                            cur = con.execute(
+                                "UPDATE sessions SET title = ? WHERE platform = 'Antigravity' AND session_id = ? AND title != ?",
+                                (t_txt, sid, t_txt),
+                            )
+                            meta_updated += cur.rowcount
+                    for sid, t_txt in codex_titles.items():
+                        if t_txt:
+                            cur = con.execute(
+                                "UPDATE sessions SET title = ? WHERE platform = 'Codex' AND session_id = ? AND title != ?",
+                                (t_txt, sid, t_txt),
+                            )
+                            meta_updated += cur.rowcount
+                    for cid, pid in codex_parents.items():
+                        if not pid:
+                            continue
+                        cur = con.execute(
+                            """
+                            UPDATE sessions
+                            SET parent_session_id = ?,
+                                role_label = CASE WHEN role_label = '' THEN '子代理' ELSE role_label END
+                            WHERE platform = 'Codex' AND session_id = ? AND parent_session_id != ?
+                            """,
+                            (pid, cid, pid),
+                        )
+                        meta_updated += cur.rowcount
+                    # Reconcile T3 attribution bidirectionally (apply newly tagged AND revoke removed)
+                    cur_t3_sids = {
+                        str(r[0])
+                        for r in con.execute("SELECT session_id FROM sessions WHERE client = 't3'").fetchall()
+                    }
+                    t3_lower = {k.lower() for k in t3_map}
+                    for t3_sid in t3_map:
+                        cur = con.execute(
+                            "UPDATE sessions SET client = 't3' WHERE LOWER(session_id) = ? AND client != 't3'",
+                            (t3_sid.lower(),),
+                        )
+                        if cur.rowcount:
+                            con.execute(
+                                "UPDATE calls SET client = 't3' WHERE LOWER(session_id) = ? AND client != 't3'",
+                                (t3_sid.lower(),),
+                            )
+                            meta_updated += cur.rowcount
+                    for stale_sid in cur_t3_sids:
+                        if stale_sid.lower() not in t3_lower:
+                            cur = con.execute(
+                                "UPDATE sessions SET client = 'native' WHERE session_id = ? AND client = 't3'",
+                                (stale_sid,),
+                            )
+                            if cur.rowcount:
+                                con.execute(
+                                    "UPDATE calls SET client = 'native' WHERE session_id = ? AND client = 't3'",
+                                    (stale_sid,),
+                                )
+                                meta_updated += cur.rowcount
+
+                if removed or parsed_count or meta_updated:
+                    con.commit()
+                    self.revision += 1
+
+                # Advance aux signature strictly AFTER transaction commit succeeds
+                self._aux_sig = new_aux_sig
+
+                total_files = con.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0]
+                total_calls = con.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+            finally:
+                con.close()
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_scan_ms = round(elapsed_ms, 1)
+            self.last_scan_ts = time.time()
+            return {
+                "parsedFiles": parsed_count,
+                "removedFiles": len(removed),
+                "totalFiles": total_files,
+                "totalCalls": total_calls,
+                "scanMs": self.last_scan_ms,
+                "t3Detected": self.t3_detected,
+            }
+
+    def _upsert_file_result(self, con: sqlite3.Connection, res: ParsedFileResult) -> None:
+        con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
+        con.execute("DELETE FROM sessions WHERE file_path = ?", (res.file_path,))
+        con.execute(
+            """
+            INSERT OR REPLACE INTO indexed_files
+            (file_path, platform, mtime_ns, size_bytes, error_count, checkpoint_count, rate_limit_json, rate_limit_ts)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                res.file_path,
+                res.platform,
+                res.mtime_ns,
+                res.size_bytes,
+                res.error_count,
+                res.checkpoint_count,
+                res.rate_limit_json,
+                res.rate_limit_ts,
+            ),
+        )
+        if res.session is not None:
+            s = res.session
+            con.execute(
+                """
+                INSERT OR REPLACE INTO sessions
+                (platform, session_id, file_path, title, client, cwd, originator, updated_ts, extra_tag, parent_session_id, role_label)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    s.platform,
+                    s.session_id,
+                    res.file_path,
+                    s.title,
+                    s.client,
+                    s.cwd,
+                    s.originator,
+                    s.updated_ts,
+                    s.extra_tag,
+                    s.parent_session_id,
+                    s.role_label,
+                ),
+            )
+
+        if res.calls:
+            rows = []
+            for c in res.calls:
+                cost, saved = compute_cost_and_savings(
+                    c.model_raw,
+                    c.uncached_input,
+                    c.cache_read_tokens,
+                    c.cache_write_tokens,
+                    c.output_tokens,
+                    native_cost_usd=c.native_cost_usd,
+                )
+                rows.append(
+                    (
+                        c.platform,
+                        c.session_id,
+                        c.call_id,
+                        res.file_path,
+                        c.ts,
+                        c.model_raw,
+                        c.model_display,
+                        c.model_sub,
+                        c.client,
+                        c.uncached_input,
+                        c.cache_read_tokens,
+                        c.cache_write_tokens,
+                        c.output_tokens,
+                        c.reasoning_tokens,
+                        c.total_input,
+                        c.total_tokens,
+                        cost,
+                        saved,
+                        c.duration_sec,
+                        c.ttft_sec,
+                        c.tool_sec,
+                        c.gap_sec,
+                        c.cmd,
+                        1 if c.is_error else 0,
+                        1 if c.is_retry else 0,
+                        1 if c.is_compaction else 0,
+                        1 if c.has_native_timing else 0,
+                        c.turn_index,
+                    )
+                )
+            con.executemany(
+                """
+                INSERT OR REPLACE INTO calls (
+                    platform, session_id, call_id, file_path, ts,
+                    model_raw, model_display, model_sub, client,
+                    uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
+                    total_input, total_tokens, cost_usd, saved_usd,
+                    duration_sec, ttft_sec, tool_sec, gap_sec,
+                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?
+                )
+                """,
+                rows,
+            )
+
+    def get_codex_historical_daily_tokens(self, existing_session_ids: set[str]) -> dict[tuple[int, int, int], int]:
+        """Cached zero-side-effect read of pruned Codex historical daily tokens."""
+        cdx_root = self.codex_root or default_codex_home()
+        sig_parts: list[Any] = [self.revision]
+        for fname in ("state_5.sqlite", "state_5.sqlite-wal"):
+            p = cdx_root / fname
+            try:
+                st = p.stat()
+                sig_parts.append((fname, st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig_parts.append((fname, 0, 0))
+        sig_key = tuple(sig_parts)
+        with self._lock:
+            if self._codex_hist_cache is not None and self._codex_hist_cache[0] == sig_key:
+                return self._codex_hist_cache[1]
+            discovered = set(self._discovered_codex_paths)
+        res = load_codex_historical_daily_tokens(
+            existing_session_ids,
+            root=self.codex_root,
+            discovered_paths=discovered,
+        )
+        with self._lock:
+            self._codex_hist_cache = (sig_key, res)
+        return res
+
+    def get_latest_codex_rate_limits(self, con: sqlite3.Connection | None = None) -> tuple[dict[str, Any] | None, float]:
+        if con is not None:
+            try:
+                row = con.execute(
+                    """
+                    SELECT rate_limit_json, rate_limit_ts FROM indexed_files
+                    WHERE platform = 'Codex' AND rate_limit_json IS NOT NULL
+                    ORDER BY rate_limit_ts DESC LIMIT 1
+                    """
+                ).fetchone()
+                if not row:
+                    return None, 0.0
+                return json.loads(row["rate_limit_json"]), float(row["rate_limit_ts"])
+            except Exception:
+                return None, 0.0
+        with self._lock:
+            own = self._connect(readonly=True)
+            try:
+                return self.get_latest_codex_rate_limits(con=own)
+            finally:
+                own.close()
+
+    def get_source_summary(self, con: sqlite3.Connection | None = None) -> tuple[dict[str, bool], list[dict[str, Any]]]:
+        """Return installed booleans + per-platform discovery metadata (supports shared read txn)."""
+        def _query(c: sqlite3.Connection) -> tuple[dict[str, int], dict[str, int], int]:
+            f_counts = {
+                r["platform"]: int(r["cnt"])
+                for r in c.execute("SELECT platform, COUNT(*) AS cnt FROM indexed_files GROUP BY platform")
+            }
+            c_counts = {
+                r["platform"]: int(r["cnt"])
+                for r in c.execute("SELECT platform, COUNT(*) AS cnt FROM calls GROUP BY platform")
+            }
+            t3_calls = c.execute("SELECT COUNT(*) FROM calls WHERE client = 't3'").fetchone()[0]
+            return f_counts, c_counts, int(t3_calls)
+
+        if con is not None:
+            f_counts, c_counts, t3_calls = _query(con)
+        else:
+            with self._lock:
+                own = self._connect(readonly=True)
+                try:
+                    f_counts, c_counts, t3_calls = _query(own)
+                finally:
+                    own.close()
+
+        installed: dict[str, bool] = {}
+        sources: list[dict[str, Any]] = []
+        for h in HARNESS_REGISTRY:
+            pid = h["id"]
+            fc = f_counts.get(pid, 0)
+            cc = c_counts.get(pid, 0)
+            det = cc > 0 or fc > 0
+            installed[pid] = cc > 0
+            if cc > 0:
+                status_txt = f"已索引 {fc} 文件 · {cc:,} 次调用"
+            elif fc > 0:
+                status_txt = f"已发现 {fc} 文件 · 0 次有效调用"
+            else:
+                status_txt = "本机未检测到日志"
+            sources.append(
+                {
+                    "id": pid,
+                    "short": h["short"],
+                    "path": h["path"],
+                    "colKey": h["colKey"],
+                    "txKey": h["txKey"],
+                    "detected": det,
+                    "fileCount": fc,
+                    "callCount": cc,
+                    "status": status_txt,
+                }
+            )
+        installed["T3"] = bool(self.t3_detected and t3_calls > 0)
+        return installed, sources

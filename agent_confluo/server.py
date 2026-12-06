@@ -1,0 +1,538 @@
+"""Strictly loopback (127.0.0.1) zero-dependency HTTP server for Agent Confluo."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import socket
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from . import __version__
+from .aggregator import build_live_snapshot, get_session_all_turns
+from .cache import TelemetryStore
+from .demo_data import build_demo_snapshot
+from .parsers import sync_agy_quota
+from .themes import default_themes_dir, load_external_themes, read_theme_asset
+
+
+WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_POST_BYTES = 65536
+_SNAPSHOT_CACHE_MAX = 24
+_SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
+
+
+def _compute_html_csp(html_bytes: bytes) -> str:
+    """Compute strict SHA-256 script-src CSP (zero 'unsafe-inline' for scripts)."""
+    hashes: list[str] = []
+    for m in _SCRIPT_TAG_RE.finditer(html_bytes):
+        digest = base64.b64encode(hashlib.sha256(m.group(1)).digest()).decode("ascii")
+        hashes.append(f"'sha256-{digest}'")
+    script_src = " ".join(hashes) if hashes else "'none'"
+    return (
+        f"default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+    )
+
+
+def _is_valid_host_header(host_headers: list[str], bound_port: int) -> bool:
+    """Reject missing, duplicate, malformed, non-loopback, or wrong-port Host headers."""
+    if len(host_headers) != 1:
+        return False
+    h = host_headers[0].strip().lower()
+    if not h or any(c.isspace() for c in h):
+        return False
+
+    host: str
+    port_str: str | None = None
+    if h.startswith("["):
+        end = h.find("]")
+        if end < 0:
+            return False
+        host = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+    elif ":" in h:
+        host, port_str = h.rsplit(":", 1)
+    else:
+        host = h
+
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    if port_str is not None:
+        if not port_str.isdigit():
+            return False
+        return int(port_str) == bound_port
+    return bound_port == 80
+
+
+def _is_same_origin(origin_header: str, bound_port: int) -> bool:
+    """Require exact http://<loopback>:<bound_port> match for browser Origin headers."""
+    try:
+        parsed = urlparse(origin_header.strip())
+        if parsed.scheme != "http":
+            return False
+        if parsed.username or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        host = (parsed.hostname or "").lower()
+        if host not in _LOOPBACK_HOSTS:
+            return False
+        eff_port = parsed.port if parsed.port is not None else 80
+        return eff_port == bound_port
+    except Exception:
+        return False
+
+
+class ConfluoContext:
+    def __init__(
+        self,
+        store: TelemetryStore | None,
+        demo: bool = False,
+        bound_port: int = 7890,
+        themes_dir: Path | None = None,
+    ) -> None:
+        self.store = store
+        self.demo = demo
+        self.bound_port = bound_port
+        self.themes_dir = themes_dir if themes_dir is not None else default_themes_dir()
+        self._sync_lock = threading.Lock()
+        self._quota_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._html_lock = threading.Lock()
+        self._themes_lock = threading.Lock()
+        self._quota_rev: int = 0
+        self._snap_cache: dict[tuple[Any, ...], bytes] = {}
+        self._inflight: dict[tuple[Any, ...], threading.Event] = {}
+        self._html_cache: tuple[int, int, bytes, str, str] | None = None
+        self._theme_asset_roots: dict[str, Path] = {}
+
+    def get_external_themes(self) -> dict[str, Any]:
+        """Discover validated custom local themes on demand (zero restart required)."""
+        themes, roots = load_external_themes(self.themes_dir)
+        with self._themes_lock:
+            self._theme_asset_roots = roots
+        return {
+            "ok": True,
+            "themesDir": str(self.themes_dir),
+            "themes": themes,
+        }
+
+    def get_theme_asset(self, theme_id: str, rel_path: str) -> tuple[bytes, str] | None:
+        with self._themes_lock:
+            roots = dict(self._theme_asset_roots)
+        if theme_id not in roots:
+            _, fresh_roots = load_external_themes(self.themes_dir)
+            with self._themes_lock:
+                self._theme_asset_roots = fresh_roots
+                roots = dict(fresh_roots)
+        return read_theme_asset(roots, theme_id, rel_path)
+
+    def get_version_info(self) -> dict[str, Any]:
+        """Ultra-lightweight (~100B) change-detection heartbeat for near-real-time UI updates."""
+        if self.demo or self.store is None:
+            return {
+                "ok": True,
+                "mode": "demo",
+                "revision": 0,
+                "quotaRev": 0,
+                "scanMs": 0.0,
+                "lastScanTs": time.time(),
+            }
+        self.ensure_fresh_logs(max_age_sec=1.5)
+        return {
+            "ok": True,
+            "mode": "live",
+            "revision": self.store.revision,
+            "quotaRev": self._quota_rev,
+            "scanMs": self.store.last_scan_ms,
+            "lastScanTs": self.store.last_scan_ts,
+        }
+
+    def get_index_html_bundle(self) -> tuple[bytes, str, str] | None:
+        """Return cached (html_bytes, etag, strict_csp), auto-reloading if file changes."""
+        try:
+            st = WEB_INDEX_PATH.stat()
+        except OSError:
+            return None
+        with self._html_lock:
+            if self._html_cache is not None and self._html_cache[0] == st.st_mtime_ns and self._html_cache[1] == st.st_size:
+                return self._html_cache[2], self._html_cache[3], self._html_cache[4]
+        try:
+            raw = WEB_INDEX_PATH.read_bytes()
+        except OSError:
+            return None
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        csp = _compute_html_csp(raw)
+        with self._html_lock:
+            self._html_cache = (st.st_mtime_ns, st.st_size, raw, etag, csp)
+        return raw, etag, csp
+
+    def get_index_html(self) -> bytes:
+        bundle = self.get_index_html_bundle()
+        return bundle[0] if bundle is not None else b"<h1>Agent Confluo UI missing</h1>"
+
+    def refresh_logs(self) -> dict[str, Any]:
+        if self.demo or self.store is None:
+            return {"mode": "demo", "parsedFiles": 0, "scanMs": 0.1}
+        with self._sync_lock:
+            res = self.store.sync()
+        with self._cache_lock:
+            self._snap_cache.clear()
+        return res
+
+    def ensure_fresh_logs(self, max_age_sec: float = 2.0) -> None:
+        """Auto-run fast incremental local disk scan (~25ms warm, zero network) if stale."""
+        if self.demo or self.store is None:
+            return
+        if (time.time() - self.store.last_scan_ts) < max_age_sec:
+            return
+        with self._sync_lock:
+            if (time.time() - self.store.last_scan_ts) >= max_age_sec:
+                prev_rev = self.store.revision
+                self.store.sync()
+                if self.store.revision != prev_rev:
+                    with self._cache_lock:
+                        self._snap_cache.clear()
+
+    def get_snapshot_bytes(
+        self,
+        *,
+        rng: str,
+        pf: str,
+        client: str,
+        mod: str | None,
+        mod_pf: str | None = None,
+    ) -> bytes:
+        """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication."""
+        if self.demo or self.store is None:
+            snap = build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+            return json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+        self.ensure_fresh_logs(max_age_sec=1.5)
+        now = time.time()
+        slot_sec = 60
+        key = (self.store.revision, self._quota_rev, int(now // slot_sec), rng, pf, client, mod or "", mod_pf or "")
+
+        while True:
+            wait_ev: threading.Event | None = None
+            with self._cache_lock:
+                cached = self._snap_cache.get(key)
+                if cached is not None:
+                    return cached
+                wait_ev = self._inflight.get(key)
+                if wait_ev is None:
+                    my_ev = threading.Event()
+                    self._inflight[key] = my_ev
+                    break
+            wait_ev.wait(timeout=15.0)
+
+        try:
+            snap = build_live_snapshot(self.store, rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+            encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            with self._cache_lock:
+                if len(self._snap_cache) >= _SNAPSHOT_CACHE_MAX:
+                    self._snap_cache.clear()
+                self._snap_cache[key] = encoded
+            return encoded
+        finally:
+            with self._cache_lock:
+                ev = self._inflight.pop(key, None)
+                if ev is not None:
+                    ev.set()
+
+    def sync_quotas(self, force: bool = True, policy: str = "open15m") -> dict[str, Any]:
+        if self.demo or self.store is None:
+            return {"status": "demo_synced", "synced": True, "syncedTs": time.time()}
+        if policy == "manual" and not force:
+            return {"status": "skipped_manual", "synced": False, "syncedTs": 0.0}
+        cooldown = 600 if policy == "active10m" else 900
+        with self._quota_lock:
+            cols, ts, note = sync_agy_quota(
+                self.store.quota_cache_path,
+                force=force,
+                min_cooldown_sec=cooldown,
+            )
+            self._quota_rev += 1
+        with self._sync_lock:
+            self.store.sync()
+        with self._cache_lock:
+            self._snap_cache.clear()
+        synced_ok = note in ("synced", "cached", "cooldown_15s")
+        return {
+            "status": note,
+            "synced": synced_ok,
+            "agyMissing": note == "agy_not_found",
+            "syncedTs": ts,
+            "agyPools": len(cols),
+        }
+
+
+def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
+    class ConfluoHandler(BaseHTTPRequestHandler):
+        timeout = 15
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _check_host(self) -> bool:
+            hosts = self.headers.get_all("Host") or []
+            if not _is_valid_host_header(hosts, ctx.bound_port):
+                self._send_json({"error": "forbidden_host"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _check_csrf(self) -> bool:
+            origins = self.headers.get_all("Origin") or []
+            if len(origins) > 1:
+                self._send_json({"error": "forbidden_origin"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            if origins and not _is_same_origin(origins[0], ctx.bound_port):
+                self._send_json({"error": "forbidden_origin"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in ("same-origin", "none"):
+                self._send_json({"error": "forbidden_cross_site"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            if self.headers.get("X-Confluo-Request") != "1":
+                self._send_json({"error": "missing_csrf_header"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
+        def _send_bytes(
+            self,
+            body: bytes,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            cache_ctl: str = "no-store",
+            *,
+            etag: str | None = None,
+            csp: str | None = None,
+        ) -> None:
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", cache_ctl)
+                if etag:
+                    self.send_header("ETag", etag)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    csp or "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+                )
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                return
+
+        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            self._send_bytes(body, "application/json; charset=utf-8", status=status)
+
+        def do_GET(self) -> None:  # noqa: N802
+            try:
+                if not self._check_host():
+                    return
+                parsed = urlparse(self.path)
+                path = parsed.path
+                qs = parse_qs(parsed.query)
+
+                if path in ("/", "/index.html"):
+                    bundle = ctx.get_index_html_bundle()
+                    if bundle is None:
+                        self._send_bytes(
+                            b"<h1>Agent Confluo UI asset missing</h1>",
+                            "text/html; charset=utf-8",
+                            status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                        )
+                        return
+                    raw_html, etag, csp = bundle
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm and inm == etag:
+                        self._send_bytes(
+                            b"",
+                            "text/html; charset=utf-8",
+                            status=HTTPStatus.NOT_MODIFIED,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            csp=csp,
+                        )
+                        return
+                    self._send_bytes(
+                        raw_html,
+                        "text/html; charset=utf-8",
+                        status=HTTPStatus.OK,
+                        cache_ctl="no-cache",
+                        etag=etag,
+                        csp=csp,
+                    )
+                    return
+
+                if path == "/api/health":
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "version": __version__,
+                            "mode": "demo" if ctx.demo else "live",
+                        }
+                    )
+                    return
+
+                if path == "/api/version":
+                    self._send_json(ctx.get_version_info())
+                    return
+
+                if path == "/api/themes":
+                    self._send_json(ctx.get_external_themes())
+                    return
+
+                if path.startswith("/api/themes/asset/"):
+                    rest = path[len("/api/themes/asset/") :]
+                    parts = rest.split("/", 1)
+                    if len(parts) != 2 or not parts[0] or not parts[1]:
+                        self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    tid = unquote(parts[0])
+                    rel_file = unquote(parts[1])
+                    asset = ctx.get_theme_asset(tid, rel_file)
+                    if asset is None:
+                        self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    data, mime = asset
+                    self._send_bytes(data, mime, status=HTTPStatus.OK, cache_ctl="private, max-age=3600")
+                    return
+
+                if path == "/api/snapshot":
+                    rng = (qs.get("rng") or ["7d"])[0]
+                    pf = (qs.get("pf") or ["all"])[0]
+                    client = (qs.get("client") or ["all"])[0]
+                    mod = (qs.get("mod") or [""])[0] or None
+                    mod_pf = (qs.get("mod_pf") or [""])[0] or None
+                    body = ctx.get_snapshot_bytes(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+                    self._send_bytes(body, "application/json; charset=utf-8")
+                    return
+
+                if path == "/api/session/turns":
+                    pf_arg = (qs.get("pf") or [""])[0]
+                    sid_arg = (qs.get("sid") or [""])[0]
+                    if not pf_arg or not sid_arg:
+                        self._send_json({"ok": False, "error": "missing_params"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if ctx.demo or ctx.store is None:
+                        self._send_json({"ok": True, "demo": True, "turns": None})
+                        return
+                    ctx.ensure_fresh_logs()
+                    data = get_session_all_turns(ctx.store, pf_arg, sid_arg)
+                    self._send_json(data)
+                    return
+
+                self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                return
+            except Exception as exc:
+                self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                if not self._check_host() or not self._check_csrf():
+                    return
+                parsed = urlparse(self.path)
+                path = parsed.path
+
+                raw_clen = self.headers.get("Content-Length")
+                clen = 0
+                if raw_clen is not None:
+                    try:
+                        clen = int(raw_clen)
+                    except ValueError:
+                        self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if clen < 0:
+                        self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if clen > _MAX_POST_BYTES:
+                        self._send_json({"error": "payload_too_large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                        return
+
+                body_obj: dict[str, Any] = {}
+                if clen > 0:
+                    try:
+                        decoded = json.loads(self.rfile.read(clen).decode("utf-8"))
+                    except Exception:
+                        self._send_json({"error": "invalid_json"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    if not isinstance(decoded, dict):
+                        self._send_json({"error": "json_body_must_be_object"}, status=HTTPStatus.BAD_REQUEST)
+                        return
+                    body_obj = decoded
+
+                if path == "/api/refresh":
+                    res = ctx.refresh_logs()
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/quota/sync":
+                    force = bool(body_obj.get("force", True))
+                    policy = str(body_obj.get("policy") or "open15m")
+                    res = ctx.sync_quotas(force=force, policy=policy)
+                    self._send_json({"ok": True, **res})
+                    return
+
+                self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                return
+            except Exception as exc:
+                self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return ConfluoHandler
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 7890,
+    *,
+    demo: bool = False,
+    store: TelemetryStore | None = None,
+    themes_dir: Path | None = None,
+) -> tuple[ThreadingHTTPServer, ConfluoContext]:
+    """Create a loopback ThreadingHTTPServer ready to serve Agent Confluo."""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(
+            f"Refusing to bind non-loopback address {host!r} for local telemetry privacy."
+        )
+    if not isinstance(port, int) or isinstance(port, bool) or not (0 <= port <= 65535):
+        raise ValueError(f"Invalid port {port!r}: expected an integer between 0 and 65535.")
+
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    ctx = ConfluoContext(store=None, demo=demo, bound_port=port, themes_dir=themes_dir)
+    server_cls = _IPv6ThreadingHTTPServer if ":" in bind_host else ThreadingHTTPServer
+    # Bind BEFORE initializing/scanning disk cache so port conflicts fail immediately!
+    server = server_cls((bind_host, port), _make_handler(ctx))
+    server.daemon_threads = True
+    ctx.bound_port = int(server.server_address[1])
+    try:
+        active_store = None if demo else (store or TelemetryStore())
+        if active_store is not None:
+            active_store.sync()
+        ctx.store = active_store
+    except Exception:
+        server.server_close()
+        raise
+    return server, ctx

@@ -1,0 +1,1695 @@
+"""Exact, digit-for-digit reconciled telemetry aggregator for Agent Confluo.
+
+Produces a complete dashboard snapshot for any `(rng, pf, client, mod)` query
+strictly from normalized SQLite call events — ZERO synthetic scaling multipliers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import sqlite3
+import statistics
+import time
+from bisect import bisect_right
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .cache import TelemetryStore
+from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
+from .parsers import (
+    build_codex_quota_column,
+    load_cached_agy_quota,
+    load_claude_statusline_quota,
+    load_codex_historical_daily_tokens,
+)
+from .parsers.common import format_relative_age
+
+
+RANGE_CONFIGS: dict[str, dict[str, Any]] = {
+    "1h": {"buckets": 60, "bucket_sec": 60, "step": 10, "barGroup": 5, "unitNote": "每分钟 · 60 点", "spBuckets": 12, "spUnit": "每 5 分钟 · 12 点"},
+    "1d": {"buckets": 144, "bucket_sec": 600, "step": 24, "barGroup": 6, "unitNote": "每 10 分钟 · 144 点", "spBuckets": 24, "spUnit": "逐小时 · 24 点"},
+    "7d": {"buckets": 7, "bucket_sec": 86400, "step": 1, "barGroup": 1, "unitNote": "逐日 · 7 点", "spBuckets": 7, "spUnit": "逐日 · 7 点"},
+    "30d": {"buckets": 30, "bucket_sec": 86400, "step": 6, "barGroup": 1, "unitNote": "逐日 · 30 点", "spBuckets": 30, "spUnit": "逐日 · 30 点"},
+}
+
+GAP_BUCKETS: list[tuple[str, float, float]] = [
+    ("<30s", 0.0, 30.0),
+    ("30-60s", 30.0, 60.0),
+    ("1-3m", 60.0, 180.0),
+    ("3-5m", 180.0, 300.0),
+    ("5-10m", 300.0, 600.0),
+    ("10-30m", 600.0, 1800.0),
+    ("30-45m", 1800.0, 2700.0),
+    ("45-60m", 2700.0, 3600.0),
+    (">1h", 3600.0, 1e12),
+]
+
+LEN_BUCKETS: list[tuple[str, int, int]] = [
+    ("60t", 1, 120),
+    ("170t", 120, 300),
+    ("400t", 300, 600),
+    ("780t", 600, 1200),
+    ("1.6k", 1200, 2500),
+    ("3.8k", 2500, 10_000_000),
+]
+
+
+def _local_dt(ts: float) -> datetime:
+    """Convert epoch timestamp to DST-aware local datetime."""
+    return datetime.fromtimestamp(ts).astimezone()
+
+
+def _local_midnight(d: date) -> datetime:
+    """Return DST-aware local midnight for calendar date `d`."""
+    return datetime(d.year, d.month, d.day).astimezone()
+
+
+def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float], list[str]]:
+    """Build exact DST-aware bucket boundaries `[start_ts, end_ts]` and labels in local time."""
+    now_dt = _local_dt(now_ts)
+    cfg = RANGE_CONFIGS[rng]
+    nb = cfg["buckets"]
+
+    if rng == "1h":
+        end_dt = now_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        end_ts = end_dt.timestamp()
+        start_ts = end_ts - nb * 60.0
+        starts = [start_ts + i * 60.0 for i in range(nb)]
+        labels = [_local_dt(s).strftime("%H:%M") for s in starts]
+        return start_ts, end_ts, starts, labels
+
+    if rng == "1d":
+        floored_min = (now_dt.minute // 10) * 10
+        end_dt = now_dt.replace(minute=floored_min, second=0, microsecond=0) + timedelta(minutes=10)
+        end_ts = end_dt.timestamp()
+        start_ts = end_ts - nb * 600.0
+        starts = [start_ts + i * 600.0 for i in range(nb)]
+        labels = [_local_dt(s).strftime("%H:%M") for s in starts]
+        return start_ts, end_ts, starts, labels
+
+    today = now_dt.date()
+    start_day = today - timedelta(days=nb - 1)
+    end_day = today + timedelta(days=1)
+    starts = [_local_midnight(start_day + timedelta(days=i)).timestamp() for i in range(nb)]
+    end_ts = _local_midnight(end_day).timestamp()
+    labels = [(start_day + timedelta(days=i)).strftime("%m/%d") for i in range(nb)]
+    return starts[0], end_ts, starts, labels
+
+
+def _percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    k = (len(s) - 1) * pct
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return s[int(k)]
+    return s[f] * (c - k) + s[c] * (k - f)
+
+
+def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None, float]:
+    """Return `(vis_out, total_out, dur_sec, raw_decode_sec, e2e_tps)` for measured calls.
+
+    Returns `(0, 0, 0.0, None, 0.0)` when `duration_sec` was NOT reliably measured
+    (e.g., final reply followed by human idle gap) so throughput aggregates stay honest!
+    """
+    out = int(row["output_tokens"])
+    reas = int(row["reasoning_tokens"])
+    dur = row["duration_sec"]
+    ttft = row["ttft_sec"]
+    has_native = bool(row["has_native_timing"])
+
+    if out <= 0 or dur is None or dur <= 0.35:
+        return 0, 0, 0.0, None, 0.0
+
+    dur_f = float(dur)
+    e2e = out / dur_f
+    if e2e > 450.0:
+        return 0, 0, 0.0, None, 0.0
+
+    vis_out = max(0, out - reas)
+    raw_dec = (dur_f - float(ttft)) if (has_native and ttft is not None and dur_f > float(ttft) + 0.15) else None
+    return vis_out, out, dur_f, raw_dec, round(e2e, 1)
+
+
+def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute purely measured TPM/RPM, latency percentiles (P50/P95), and observed cache-hit speedup."""
+    if not rows:
+        return {
+            "activeMins": 0,
+            "rpmAvg": 0.0,
+            "rpmPeak": 0,
+            "tpmAvgK": 0.0,
+            "tpmPeakK": 0.0,
+            "durP50": None,
+            "durP95": None,
+            "durN": 0,
+            "ttftP50": None,
+            "ttftP95": None,
+            "ttftN": 0,
+            "cacheSpeedup": None,
+        }
+    min_calls: dict[int, int] = defaultdict(int)
+    min_toks: dict[int, int] = defaultdict(int)
+    durs: list[float] = []
+    ttfts: list[float] = []
+    hi_cache_durs: list[float] = []
+    lo_cache_durs: list[float] = []
+    hi_cache_ttfts: list[float] = []
+    lo_cache_ttfts: list[float] = []
+
+    for r in rows:
+        mb = int(float(r["ts"]) // 60.0)
+        min_calls[mb] += 1
+        min_toks[mb] += int(r["total_tokens"])
+        _, _, d, _, _ = _call_tps_parts(r)
+        t_val = float(r["ttft_sec"]) if r.get("ttft_sec") is not None else None
+        if t_val is not None:
+            ttfts.append(t_val)
+        if d > 0:
+            durs.append(d)
+            in_t = int(r["total_input"])
+            if in_t >= 10_000:
+                cr_ratio = int(r["cache_read"]) / in_t
+                if cr_ratio >= 0.80:
+                    hi_cache_durs.append(d)
+                    if t_val is not None:
+                        hi_cache_ttfts.append(t_val)
+                elif cr_ratio < 0.50:
+                    lo_cache_durs.append(d)
+                    if t_val is not None:
+                        lo_cache_ttfts.append(t_val)
+
+    active_mins = len(min_calls)
+    tot_tok = sum(min_toks.values())
+    rpm_avg = round(len(rows) / active_mins, 1) if active_mins > 0 else 0.0
+    rpm_peak = max(min_calls.values()) if min_calls else 0
+    tpm_avg_k = round((tot_tok / active_mins) / 1000.0, 1) if active_mins > 0 else 0.0
+    tpm_peak_k = round(max(min_toks.values()) / 1000.0, 1) if min_toks else 0.0
+
+    cache_speedup: dict[str, Any] | None = None
+    if len(hi_cache_ttfts) >= 3 and len(lo_cache_ttfts) >= 3:
+        cache_speedup = {
+            "metric": "ttft",
+            "hiP50": round(_percentile(hi_cache_ttfts, 0.5), 2),
+            "loP50": round(_percentile(lo_cache_ttfts, 0.5), 2),
+            "hiN": len(hi_cache_ttfts),
+            "loN": len(lo_cache_ttfts),
+        }
+    elif len(hi_cache_durs) >= 3 and len(lo_cache_durs) >= 3:
+        cache_speedup = {
+            "metric": "dur",
+            "hiP50": round(_percentile(hi_cache_durs, 0.5), 2),
+            "loP50": round(_percentile(lo_cache_durs, 0.5), 2),
+            "hiN": len(hi_cache_durs),
+            "loN": len(lo_cache_durs),
+        }
+
+    return {
+        "activeMins": active_mins,
+        "rpmAvg": rpm_avg,
+        "rpmPeak": rpm_peak,
+        "tpmAvgK": tpm_avg_k,
+        "tpmPeakK": tpm_peak_k,
+        "durP50": round(_percentile(durs, 0.5), 2) if durs else None,
+        "durP95": round(_percentile(durs, 0.95), 2) if durs else None,
+        "durN": len(durs),
+        "ttftP50": round(_percentile(ttfts, 0.5), 2) if ttfts else None,
+        "ttftP95": round(_percentile(ttfts, 0.95), 2) if ttfts else None,
+        "ttftN": len(ttfts),
+        "cacheSpeedup": cache_speedup,
+    }
+
+
+def _fmt_short_dt(ts: float, now_ts: float) -> str:
+    """Format timestamp unambiguously with full date: `MM/DD HH:MM` (or `YYYY/MM/DD HH:MM` across years)."""
+    if ts <= 0:
+        return "—"
+    dt = _local_dt(ts)
+    now_dt = _local_dt(now_ts)
+    if dt.year != now_dt.year:
+        return dt.strftime("%Y/%m/%d %H:%M")
+    return dt.strftime("%m/%d %H:%M")
+
+
+def _fmt_turn_ts(ts: float, now_ts: float) -> str:
+    """Format per-turn timestamp cleanly: `MM/DD HH:MM:SS` (or `YYYY/MM/DD HH:MM:SS` across years)."""
+    if ts <= 0:
+        return ""
+    dt = _local_dt(ts)
+    now_dt = _local_dt(now_ts)
+    if dt.year != now_dt.year:
+        return dt.strftime("%Y/%m/%d %H:%M:%S")
+    return dt.strftime("%m/%d %H:%M:%S")
+
+
+def _fmt_full_dt(ts: float) -> str:
+    if ts <= 0:
+        return "—"
+    return _local_dt(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _dom_id(prefix: str, raw_sid: str) -> str:
+    """Build collision-free, colon-free, HTML-safe DOM identifier for a session."""
+    digest = hashlib.sha1(raw_sid.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{prefix}-{digest}"
+
+
+def estimate_ttft_otps(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Estimate fixed latency (TTFT) & marginal decode rate (OTPS) via robust
+    quantile-binned Theil-Sen regression on `dur_sec = TTFT + output_tokens / OTPS`.
+
+    Returns `None` unless sample size >= 20, output spread >= 150 tok, and linear
+    correlation across quantile medians r >= 0.80 — guaranteeing honest estimates.
+    """
+    pts: list[tuple[int, float]] = []
+    for r in rows:
+        d = r.get("duration_sec")
+        o = int(r.get("output_tokens") or 0)
+        if d is not None and 1.0 <= float(d) <= 180.0 and o >= 20 and (o / float(d)) <= 450.0:
+            pts.append((o, float(d)))
+    if len(pts) < 20:
+        return None
+
+    pts.sort(key=lambda x: x[0])
+    nb = min(8, max(4, len(pts) // 10))
+    bins: list[tuple[float, float]] = []
+    sz = len(pts) / nb
+    for i in range(nb):
+        sl = pts[int(i * sz) : int((i + 1) * sz)]
+        if len(sl) >= 3:
+            bins.append((statistics.median(x[0] for x in sl), statistics.median(x[1] for x in sl)))
+    if len(bins) < 4 or (bins[-1][0] - bins[0][0]) < 150:
+        return None
+
+    slopes: list[float] = []
+    for i in range(len(bins)):
+        for j in range(i + 1, len(bins)):
+            dx = bins[j][0] - bins[i][0]
+            if dx >= 80:
+                slopes.append((bins[j][1] - bins[i][1]) / dx)
+    if not slopes:
+        return None
+    slope = statistics.median(slopes)
+    if slope <= 1.0 / 450.0 or slope >= 1.0 / 5.0:
+        return None
+
+    ttft = statistics.median(d - slope * o for o, d in bins)
+    otps = 1.0 / slope
+    if not (0.25 <= ttft <= 15.0):
+        return None
+
+    mx = sum(x for x, _ in bins) / len(bins)
+    my = sum(y for _, y in bins) / len(bins)
+    num = sum((x - mx) * (y - my) for x, y in bins)
+    den = math.sqrt(sum((x - mx) ** 2 for x, _ in bins) * sum((y - my) ** 2 for _, y in bins))
+    r_val = num / den if den > 0 else 0.0
+    if r_val < 0.80:
+        return None
+    return {
+        "ttft": round(ttft, 2),
+        "otps": round(otps, 1),
+        "r": round(r_val, 3),
+        "n": len(pts),
+    }
+
+
+def _aggregate_tps(rows: list[dict[str, Any]]) -> tuple[float, float, float | None]:
+    """Compute true TIME-WEIGHTED throughput `(vis_tps, e2e_tps, raw_otps_or_none)`.
+
+    True throughput = sum(tokens) / sum(duration_sec) across measured calls,
+    eliminating the quadratic burst-weighting distortion of `sum((out/dur)*out)/sum(out)`.
+    """
+    vis_tok_sum = 0
+    e2e_tok_sum = 0
+    dur_sum = 0.0
+    raw_tok_sum = 0
+    raw_dur_sum = 0.0
+    for r in rows:
+        vo, to, d, rd, _ = _call_tps_parts(r)
+        if d > 0:
+            vis_tok_sum += vo
+            e2e_tok_sum += to
+            dur_sum += d
+            if rd is not None and rd > 0:
+                raw_tok_sum += to
+                raw_dur_sum += rd
+    vis_tps = round(vis_tok_sum / dur_sum, 1) if dur_sum > 0 else 0.0
+    e2e_tps = round(e2e_tok_sum / dur_sum, 1) if dur_sum > 0 else 0.0
+    raw_tps = round(raw_tok_sum / raw_dur_sum, 1) if raw_dur_sum > 0 else None
+    return vis_tps, e2e_tps, raw_tps
+
+
+def _compute_bucket_otps(
+    brows: list[dict[str, Any]],
+    fit_map: dict[tuple[str, str], dict[str, Any] | None],
+    *,
+    allow_local_fit: bool = True,
+) -> tuple[float | None, bool]:
+    """Compute time-weighted OTPS for a bucket (native first, else honest regression estimate).
+
+    Guarantees `OTPS >= E2E` whenever both are defined in the bucket.
+    Returns `(otps_or_none, is_estimated)`.
+    """
+    if not brows:
+        return None, False
+    bm: dict[tuple[str, str], list[tuple[dict[str, Any], int, float, float | None]]] = defaultdict(list)
+    tot_e2e_tok = 0
+    tot_e2e_dur = 0.0
+    for r in brows:
+        _, to, d, rd, _ = _call_tps_parts(r)
+        if d > 0:
+            bm[(str(r["platform"]), str(r["model_display"]))].append((r, to, d, rd))
+            tot_e2e_tok += to
+            tot_e2e_dur += d
+    if not bm:
+        return None, False
+
+    tot_tok = 0.0
+    tot_dec = 0.0
+    has_native = False
+    has_est = False
+    for key, items in bm.items():
+        nat = [(to, rd) for _, to, _, rd in items if rd is not None and rd > 0]
+        if nat:
+            has_native = True
+            tot_tok += sum(x[0] for x in nat)
+            tot_dec += sum(x[1] for x in nat)
+            continue
+        bfit = estimate_ttft_otps([x[0] for x in items]) if (allow_local_fit and len(items) >= 20) else None
+        if bfit is not None:
+            has_est = True
+            m_tok = sum(x[1] for x in items)
+            tot_tok += m_tok
+            tot_dec += m_tok / float(bfit["otps"])
+            continue
+        wfit = fit_map.get(key)
+        if wfit is not None:
+            has_est = True
+            f_otps = float(wfit["otps"])
+            f_ttft = float(wfit["ttft"])
+            for _, to, d, _ in items:
+                base_dec = to / f_otps
+                if d < base_dec:
+                    dec_i = max(0.2, d - min(f_ttft * 0.25, d * 0.15))
+                else:
+                    raw_d = d - f_ttft
+                    dec_i = max(base_dec * 0.65, min(base_dec * 1.65, raw_d)) if raw_d >= 0.3 else base_dec
+                tot_tok += to
+                tot_dec += dec_i
+
+    if tot_dec <= 0:
+        return None, False
+    otps_val = round(tot_tok / tot_dec, 1)
+    if tot_e2e_dur > 0:
+        e2e_val = round(tot_e2e_tok / tot_e2e_dur, 1)
+        if otps_val < e2e_val:
+            otps_val = e2e_val
+    return otps_val, has_est
+
+
+def _build_annual_activity(
+    store: TelemetryStore,
+    client_filter: str,
+    now_ts: float,
+    *,
+    con: sqlite3.Connection | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Build real 52-week Sunday-aligned annual token heatmap ending strictly on today (zero future dates)."""
+    today = _local_dt(now_ts).date()
+    days_since_sun = (today.weekday() + 1) % 7
+    this_sun = today - timedelta(days=days_since_sun)
+    grid_start = this_sun - timedelta(days=51 * 7)
+    total_days = (today - grid_start).days + 1
+
+    start_epoch = _local_midnight(grid_start).timestamp()
+    end_epoch = _local_midnight(today + timedelta(days=1)).timestamp()
+
+    own_con = con is None
+    if con is None:
+        con = store._connect(readonly=True)
+    try:
+        sql = (
+            "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, platform, SUM(total_tokens) AS tot "
+            "FROM calls WHERE ts >= ? AND ts < ?"
+        )
+        params: list[Any] = [start_epoch, end_epoch]
+        if client_filter in ("native", "t3"):
+            sql += " AND client = ?"
+            params.append(client_filter)
+        sql += " GROUP BY d_iso, platform"
+        rows = con.execute(sql, params).fetchall()
+        codex_sids = {
+            str(r[0])
+            for r in con.execute("SELECT DISTINCT session_id FROM calls WHERE platform = 'Codex'")
+        }
+    finally:
+        if own_con:
+            con.close()
+
+    by_day_pf: dict[tuple[int, int, int], dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for r in rows:
+        d_iso = r["d_iso"]
+        if not d_iso:
+            continue
+        try:
+            dt = date.fromisoformat(str(d_iso))
+        except ValueError:
+            continue
+        if dt <= today:
+            by_day_pf[(dt.year, dt.month, dt.day)][r["platform"]] += int(r["tot"] or 0)
+
+    # Merge pruned historical Codex threads from state_5.sqlite (zero source side effects) when viewing all/native
+    has_pruned_history = False
+    if client_filter != "t3":
+        hist_daily = store.get_codex_historical_daily_tokens(codex_sids)
+        for day_key, tok in hist_daily.items():
+            if tok > 0:
+                by_day_pf[day_key]["Codex"] += tok
+                has_pruned_history = True
+
+    act_days: list[dict[str, Any]] = []
+    month_cols: list[dict[str, Any]] = []
+    seen_months: set[tuple[int, int]] = set()
+    for idx in range(total_days):
+        d = grid_start + timedelta(days=idx)
+        w = idx // 7
+        dow = idx % 7
+        if (d.year, d.month) not in seen_months and (d.day <= 7 or idx == 0):
+            seen_months.add((d.year, d.month))
+            month_cols.append({"col": w, "label": f"{d.month}月"})
+        pf_tok = by_day_pf.get((d.year, d.month, d.day), {})
+        by_pf = {
+            h["id"]: round(pf_tok.get(h["id"], 0) / 1_000_000.0, 3)
+            for h in HARNESS_REGISTRY
+        }
+        act_days.append(
+            {
+                "w": w,
+                "d": dow,
+                "idx": idx,
+                "m": d.month,
+                "day": d.day,
+                "iso": d.isoformat(),
+                "lbl": f"{d.year}/{d.month}月{d.day}日" if d.year != today.year else f"{d.month}月{d.day}日",
+                "byPf": by_pf,
+            }
+        )
+    if len(month_cols) > 12:
+        month_cols = month_cols[-12:]
+    return act_days, month_cols, has_pruned_history
+
+
+def _build_quotas(
+    store: TelemetryStore,
+    installed: dict[str, bool],
+    now_ts: float,
+    con: sqlite3.Connection | None = None,
+) -> tuple[list[dict[str, Any]], float]:
+    """Assemble live local + cached official subscription quota columns."""
+    cols: list[QuotaColumn] = []
+    latest_sync_ts = 0.0
+
+    if installed.get("Antigravity"):
+        agy_cols, agy_ts = load_cached_agy_quota(store.quota_cache_path, now_ts=now_ts)
+        if agy_cols:
+            cols.extend(agy_cols)
+            latest_sync_ts = max(latest_sync_ts, agy_ts)
+        else:
+            from .models import QuotaWindow
+
+            cols.append(
+                QuotaColumn(
+                    id="agy-gemini",
+                    platform="Antigravity",
+                    label="AGY · 订阅池",
+                    plan="需 agy CLI",
+                    source="需先安装官方 agy CLI，再点击右上「↻ 同步额度」调用 agy usage --json（零后台轮询）",
+                    w7d=QuotaWindow(rem=None, est=None, reset="待同步"),
+                    w5h=None,
+                    can_sync=True,
+                    live_local=False,
+                    synced_ts=0.0,
+                )
+            )
+
+    if installed.get("Claude Code"):
+        cl_col = load_claude_statusline_quota(store.claude_root, now_ts=now_ts)
+        if cl_col:
+            cols.append(cl_col)
+            latest_sync_ts = max(latest_sync_ts, cl_col.synced_ts or 0.0)
+
+    if installed.get("Codex"):
+        rl, rl_ts = store.get_latest_codex_rate_limits(con=con)
+        cdx_col = build_codex_quota_column(rl, rl_ts, now_ts=now_ts)
+        if cdx_col:
+            cols.append(cdx_col)
+            latest_sync_ts = max(latest_sync_ts, rl_ts)
+
+    cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
+    out = []
+    for c in cols:
+        d = c.to_dict()
+        hmeta = HARNESS_BY_ID[c.platform]
+        d["colKey"] = hmeta["colKey"]
+        d["txKey"] = hmeta["txKey"]
+        d["isEst"] = not c.live_local and (not c.synced_ts or (now_ts - c.synced_ts) > 1800)
+        out.append(d)
+    return out, latest_sync_ts
+
+
+def _build_session_gap_bins(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute per-session 9-bucket turn-interval vs cache-hit curve up to >1h (excluding compactions)."""
+    out = []
+    for bname, lo, hi in GAP_BUCKETS:
+        grows = [
+            r
+            for r in rows
+            if int(r["turn_index"]) > 1
+            and not int(r.get("is_compaction") or 0)
+            and lo <= float(r["gap_sec"]) < hi
+            and int(r["total_input"]) > 0
+        ]
+        if grows:
+            gin = sum(int(r["total_input"]) for r in grows)
+            gcr = sum(int(r["cache_read"]) for r in grows)
+            val = round((gcr / gin) * 100.0, 1) if gin > 0 else None
+        else:
+            val = None
+        out.append({"b": bname, "val": val, "n": len(grows)})
+    return out
+
+
+def _build_turn_list(
+    rows: list[dict[str, Any]],
+    now: float,
+    fit_map: dict[tuple[str, str], dict[str, Any] | None] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Build compact per-turn list for session drill-down (zero synthetic durations, zero hardcoded TTL misses)."""
+    turns_out: list[dict[str, Any]] = []
+    fmap = fit_map or {}
+    for r in rows:
+        in_t = int(r["total_input"])
+        cr_t = int(r["cache_read"])
+        out_t = int(r["output_tokens"])
+        reas_t = int(r["reasoning_tokens"])
+        t_cache = round((cr_t / in_t) * 100.0, 1) if in_t > 0 else 0.0
+        gap = round(float(r["gap_sec"]), 0)
+        is_comp = bool(r.get("is_compaction"))
+        vo, to, d_meas, rd, _ = _call_tps_parts(r)
+        vt = round(vo / d_meas, 1) if d_meas > 0 else 0.0
+        et = round(to / d_meas, 1) if d_meas > 0 else 0.0
+        rt: float | None = round(to / rd, 1) if (rd is not None and rd > 0) else None
+        t_ttft: float | None = round(float(r["ttft_sec"]), 2) if r["ttft_sec"] is not None else None
+        t_ttft_est = False
+        t_raw_est = False
+
+        if t_ttft is None and rt is None and d_meas > 0 and out_t > 0:
+            mfit = fmap.get((str(r["platform"]), str(r["model_display"]))) or fmap.get(("*", "*"))
+            if mfit:
+                fit_otps = float(mfit["otps"])
+                fit_ttft = float(mfit["ttft"])
+                est_dec = out_t / fit_otps
+                if d_meas > est_dec + 0.3:
+                    t_ttft = round(d_meas - est_dec, 2)
+                    rt = round(fit_otps, 1)
+                else:
+                    t_ttft = round(max(0.2, min(fit_ttft * 0.25, d_meas * 0.15)), 2)
+                    rt = round(out_t / max(0.2, d_meas - t_ttft), 1)
+                t_ttft_est = True
+                t_raw_est = True
+
+        tool_s = round(float(r["tool_sec"] or 0.0), 2)
+        has_dur = d_meas > 0
+        if has_dur:
+            p_s = round(min(d_meas * 0.85, float(t_ttft)), 2) if t_ttft is not None else 0.0
+            if t_ttft_est and t_ttft is not None and p_s < float(t_ttft):
+                t_ttft = p_s
+                rt = round(max(et, out_t / max(0.2, d_meas - t_ttft)), 1)
+            rem_s = max(0.0, d_meas - p_s)
+            r_frac = (reas_t / max(1, out_t)) if out_t > 0 else 0.0
+            r_s = round(rem_s * min(0.95, r_frac), 2)
+            d_s = round(max(0.0, rem_s - r_s), 2)
+        else:
+            p_s, r_s, d_s = 0.0, 0.0, 0.0
+
+        turn_ts = float(r["ts"])
+        unc_t = int(r["uncached_input"])
+        turns_out.append(
+            {
+                "n": int(r["turn_index"]),
+                "ageH": round(max(0.0, (now - turn_ts) / 3600.0), 2),
+                "tsStr": _fmt_turn_ts(turn_ts, now),
+                "tsFull": _fmt_full_dt(turn_ts),
+                "cmd": str(r["cmd"] or "step"),
+                "gap": int(gap),
+                "inK": round(in_t / 1000.0, 1),
+                "uncK": round(unc_t / 1000.0, 1),
+                "cache": t_cache,
+                "out": out_t,
+                "reas": reas_t,
+                "ttft": t_ttft if t_ttft is not None else "-",
+                "ttftEst": t_ttft_est,
+                "raw": rt if rt is not None else "-",
+                "rawEst": t_raw_est,
+                "e2e": et,
+                "vis": vt,
+                "hasDur": has_dur,
+                "durSec": round(d_meas, 2) if has_dur else None,
+                "p": p_s,
+                "r": r_s,
+                "d": d_s,
+                "t": tool_s,
+                "cpt": round(float(r["cost_usd"]), 3),
+                "miss": False,
+                "compaction": is_comp,
+                "err": bool(r["is_error"]),
+                "retry": bool(r["is_retry"] or r["is_error"]),
+            }
+        )
+    return turns_out, 0
+
+
+def get_session_all_turns(
+    store: TelemetryStore,
+    platform: str,
+    session_id: str,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """On-demand fast query returning 100% ALL turns for a main or child session."""
+    now = time.time() if now_ts is None else now_ts
+    con = store._connect(readonly=True)
+    fit_map: dict[tuple[str, str], dict[str, Any] | None] = {}
+    try:
+        rows_raw = con.execute(
+            "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
+            (platform, session_id),
+        ).fetchall()
+        rows = [dict(r) for r in rows_raw]
+        models_in_sess = {str(r["model_display"]) for r in rows}
+        cut30 = now - 30 * 86400
+        for md in models_in_sess:
+            m_sess_rows = [r for r in rows if r["model_display"] == md]
+            mfit = estimate_ttft_otps(m_sess_rows)
+            if mfit is None:
+                ref_raw = con.execute(
+                    "SELECT output_tokens, duration_sec FROM calls "
+                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL",
+                    (platform, md, cut30, now),
+                ).fetchall()
+                mfit = estimate_ttft_otps([dict(x) for x in ref_raw])
+            if mfit is not None:
+                fit_map[(platform, md)] = mfit
+    finally:
+        con.close()
+
+    turns, _ = _build_turn_list(rows, now, fit_map=fit_map)
+    gap_bins = _build_session_gap_bins(rows)
+    first_ts = float(rows[0]["ts"]) if rows else 0.0
+    last_ts = float(rows[-1]["ts"]) if rows else 0.0
+    return {
+        "ok": True,
+        "pf": platform,
+        "rawId": session_id,
+        "totalTurns": len(turns),
+        "startedTs": first_ts,
+        "lastTs": last_ts,
+        "startedAt": _fmt_short_dt(first_ts, now),
+        "lastActiveAt": _fmt_short_dt(last_ts, now),
+        "startedFull": _fmt_full_dt(first_ts),
+        "lastActiveFull": _fmt_full_dt(last_ts),
+        "gapBins": gap_bins,
+        "turns": turns,
+    }
+
+
+def build_live_snapshot(
+    store: TelemetryStore,
+    *,
+    rng: str = "7d",
+    pf: str = "all",
+    client: str = "all",
+    mod: str | None = None,
+    mod_pf: str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Compute a complete, 100% reconciled live snapshot for the frontend."""
+    if rng not in RANGE_CONFIGS:
+        rng = "7d"
+    if client not in ("all", "native", "t3"):
+        client = "all"
+    now = time.time() if now_ts is None else now_ts
+    cfg = RANGE_CONFIGS[rng]
+
+    start_ts, end_ts, b_starts, b_labels = _build_time_grid(rng, now)
+    nb = len(b_labels)
+
+    # Hold one single read-only SQLite snapshot transaction across source summary,
+    # calls/sessions, annual activity, and Codex rate_limits for zero torn reads!
+    con = store._connect(readonly=True)
+    try:
+        con.execute("BEGIN")
+        installed, sources = store.get_source_summary(con=con)
+        if pf != "all" and not installed.get(pf):
+            pf = "all"
+        if not installed.get("T3"):
+            client = "all"
+        all_rows_raw = con.execute(
+            """
+            SELECT c.*, s.title AS sess_title, s.extra_tag AS sess_tag,
+                   s.parent_session_id AS parent_sid, s.role_label AS role_label
+            FROM calls c
+            LEFT JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
+            WHERE c.ts >= ? AND c.ts < ?
+            ORDER BY c.ts ASC
+            """,
+            (start_ts, end_ts),
+        ).fetchall()
+        all_rows = [dict(r) for r in all_rows_raw]
+
+        all_sess_meta = {
+            (r["platform"], r["session_id"]): dict(r)
+            for r in con.execute("SELECT * FROM sessions")
+        }
+
+        # Helper to walk parent_session_id up to the root main session cleanly (cycle-safe!)
+        def resolve_root_sid(platform: str, sid: str) -> str:
+            cur = sid
+            seen = {cur}
+            for _ in range(8):
+                meta = all_sess_meta.get((platform, cur))
+                if not meta:
+                    break
+                pid = str(meta.get("parent_session_id") or "").strip()
+                if not pid or pid in seen:
+                    break
+                seen.add(pid)
+                cur = pid
+            return cur
+
+        cli_rows = [r for r in all_rows if client == "all" or r["client"] == client]
+        pf_cli_rows = [r for r in cli_rows if pf == "all" or r["platform"] == pf]
+        avail_models = {r["model_display"] for r in pf_cli_rows}
+        avail_mod_pairs = {(r["platform"], r["model_display"]) for r in pf_cli_rows}
+        if mod and mod not in avail_models:
+            mod = None
+            mod_pf = None
+        if mod:
+            if pf != "all":
+                mod_pf = pf
+            elif mod_pf and (mod_pf, mod) not in avail_mod_pairs:
+                mod_pf = None
+        else:
+            mod_pf = None
+        scoped_rows = [
+            r
+            for r in pf_cli_rows
+            if (not mod or r["model_display"] == mod) and (not mod_pf or r["platform"] == mod_pf)
+        ]
+
+        # 1. KPI Summary (strictly from scoped_rows with true time-weighted throughput!)
+        tot_tok = sum(int(r["total_tokens"]) for r in scoped_rows)
+        in_tot = sum(int(r["total_input"]) for r in scoped_rows)
+        uncached = sum(int(r["uncached_input"]) for r in scoped_rows)
+        c_read = sum(int(r["cache_read"]) for r in scoped_rows)
+        c_write = sum(int(r["cache_write"]) for r in scoped_rows)
+        out_tot = sum(int(r["output_tokens"]) for r in scoped_rows)
+        reas_tot = sum(int(r["reasoning_tokens"]) for r in scoped_rows)
+        cost_sum = sum(float(r["cost_usd"]) for r in scoped_rows)
+        saved_sum = sum(float(r["saved_usd"]) for r in scoped_rows)
+        call_cnt = len(scoped_rows)
+        root_sess_ids = {(r["platform"], resolve_root_sid(r["platform"], r["session_id"])) for r in scoped_rows}
+        retry_cnt = sum(1 for r in scoped_rows if r["is_retry"] or r["is_error"])
+        compaction_excl = sum(1 for r in scoped_rows if int(r.get("is_compaction") or 0))
+        compress_cnt = compaction_excl
+        kpi_stats = _compute_rate_and_latency_stats(scoped_rows)
+
+        cache_pct = round((c_read / in_tot) * 100.0, 1) if in_tot > 0 else 0.0
+        c_write_pct = round((c_write / in_tot) * 100.0, 1) if (in_tot > 0 and c_write > 0) else None
+        warm_in = sum(int(r["total_input"]) for r in scoped_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+        warm_cr = sum(int(r["cache_read"]) for r in scoped_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+        warm_cache_pct = round((warm_cr / warm_in) * 100.0, 1) if warm_in > 0 else cache_pct
+        reas_pct = round((reas_tot / out_tot) * 100.0, 1) if (out_tot > 0 and reas_tot > 0) else None
+
+        # Pre-compute per-model robust linear regression estimates (dur = TTFT + out/OTPS)
+        # when native TTFT/decode timestamps are absent from local logs.
+        # For short windows (1h/1d) where a model has <20 calls, fall back to its 30d regression baseline.
+        mod_fit_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+        all_mod_groups_for_fit: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for r in cli_rows:
+            all_mod_groups_for_fit[(r["platform"], r["model_display"])].append(r)
+        missing_fit_keys: list[tuple[str, str]] = []
+        for key, mrows in all_mod_groups_for_fit.items():
+            fit = estimate_ttft_otps(mrows)
+            mod_fit_cache[key] = fit
+            if fit is None and rng in ("1h", "1d"):
+                missing_fit_keys.append(key)
+        if missing_fit_keys:
+            cut30 = now - 30 * 86400
+            for mpf, mdisp in missing_fit_keys:
+                ref_sql = (
+                    "SELECT output_tokens, duration_sec FROM calls "
+                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL"
+                )
+                ref_params: list[Any] = [mpf, mdisp, cut30, end_ts]
+                if client in ("native", "t3"):
+                    ref_sql += " AND client = ?"
+                    ref_params.append(client)
+                ref_raw = con.execute(ref_sql, ref_params).fetchall()
+                mod_fit_cache[(mpf, mdisp)] = estimate_ttft_otps([dict(x) for x in ref_raw])
+
+        vis_avg, e2e_avg, raw_avg = _aggregate_tps(scoped_rows)
+        ttft_vals = [float(r["ttft_sec"]) for r in scoped_rows if r["ttft_sec"] is not None]
+        ttft_avg = kpi_stats["ttftP50"] if kpi_stats["ttftP50"] is not None else (round(_percentile(ttft_vals, 0.5), 2) if ttft_vals else None)
+        ttft_est = False
+        raw_est = False
+        scoped_mod_keys = sorted({(r["platform"], r["model_display"]) for r in scoped_rows})
+        scoped_fit_pairs = [(k, mod_fit_cache[k]) for k in scoped_mod_keys if mod_fit_cache.get(k) is not None]
+        scoped_fits = [f for _, f in scoped_fit_pairs]
+        raw_breakdown = ""
+        if raw_avg is None and scoped_fits:
+            # True time-weighted OTPS across models (consistent with bucketed series & heatmap)
+            tw_otps, tw_est = _compute_bucket_otps(scoped_rows, mod_fit_cache, allow_local_fit=False)
+            if tw_otps is not None:
+                raw_avg = tw_otps
+                raw_est = tw_est
+            else:
+                raw_est = True
+                raw_avg = round(sum(f["otps"] * f["n"] for f in scoped_fits) / sum(f["n"] for f in scoped_fits), 1)
+            raw_sub_txt = f"E2E {e2e_avg:.1f}"
+            raw_breakdown = " · ".join(f"{k[1]} 估{f['otps']:.1f} (r={f['r']})" for k, f in scoped_fit_pairs)
+        elif raw_avg is None:
+            raw_sub_txt = f"正文 {vis_avg:.1f}"
+        else:
+            raw_sub_txt = f"E2E {e2e_avg:.1f}"
+        if raw_avg is not None and e2e_avg > 0 and raw_avg < e2e_avg:
+            raw_avg = e2e_avg
+        if ttft_avg is None and scoped_fits:
+            ttft_est = True
+            mod_call_cnts: dict[tuple[str, str], int] = defaultdict(int)
+            for r in scoped_rows:
+                mod_call_cnts[(r["platform"], r["model_display"])] += 1
+            w_sum = sum(mod_call_cnts.get(k, 0) for k, _ in scoped_fit_pairs)
+            if w_sum > 0:
+                ttft_avg = round(sum(f["ttft"] * mod_call_cnts.get(k, 0) for k, f in scoped_fit_pairs) / w_sum, 2)
+            else:
+                ttft_avg = round(sum(f["ttft"] * f["n"] for f in scoped_fits) / sum(f["n"] for f in scoped_fits), 2)
+        waste_pct = round((retry_cnt / call_cnt) * 100.0, 1) if call_cnt > 0 else 0.0
+
+        kpi = {
+            "totTokM": round(tot_tok / 1_000_000.0, 3),
+            "outM": round(out_tot / 1_000_000.0, 3),
+            "reasM": round(reas_tot / 1_000_000.0, 3),
+            "reasPct": reas_pct,
+            "inTotM": round(in_tot / 1_000_000.0, 3),
+            "uncachedM": round(uncached / 1_000_000.0, 3),
+            "cacheReadM": round(c_read / 1_000_000.0, 3),
+            "cacheWriteM": round(c_write / 1_000_000.0, 3),
+            "costUsd": round(cost_sum, 2),
+            "savedUsd": round(saved_sum, 2),
+            "cachePct": cache_pct,
+            "warmCachePct": warm_cache_pct,
+            "cacheWritePct": c_write_pct,
+            "visTps": vis_avg,
+            "e2eTps": e2e_avg,
+            "rawTpsAvg": raw_avg,
+            "rawEst": raw_est,
+            "rawSubTxt": raw_sub_txt,
+            "rawBreakdown": raw_breakdown,
+            "ttftAvg": ttft_avg,
+            "ttftEst": ttft_est,
+            "ttftP50": kpi_stats["ttftP50"],
+            "ttftP95": kpi_stats["ttftP95"],
+            "ttftN": kpi_stats["ttftN"],
+            "durP50": kpi_stats["durP50"],
+            "durP95": kpi_stats["durP95"],
+            "durN": kpi_stats["durN"],
+            "activeMins": kpi_stats["activeMins"],
+            "rpmAvg": kpi_stats["rpmAvg"],
+            "rpmPeak": kpi_stats["rpmPeak"],
+            "tpmAvgK": kpi_stats["tpmAvgK"],
+            "tpmPeakK": kpi_stats["tpmPeakK"],
+            "cacheSpeedup": kpi_stats["cacheSpeedup"],
+            "calls": call_cnt,
+            "sess": len(root_sess_ids),
+            "wastePct": waste_pct,
+            "missCnt": 0,
+            "compactionCount": compaction_excl,
+            "compressCnt": compress_cnt,
+            "barSummary": f"续轮命中 {warm_cache_pct:.1f}% · 压缩 {compress_cnt} 次",
+        }
+
+        # 2. Platform Panorama Cards
+        active_harnesses = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
+        harnesses_out: list[dict[str, Any]] = []
+        for h in active_harnesses:
+            pid = h["id"]
+            h_all_cli = [r for r in all_rows if r["platform"] == pid]
+            h_rows = [r for r in cli_rows if r["platform"] == pid]
+            h_tot = sum(int(r["total_tokens"]) for r in h_rows)
+            h_in = sum(int(r["total_input"]) for r in h_rows)
+            h_unc = sum(int(r["uncached_input"]) for r in h_rows)
+            h_cr = sum(int(r["cache_read"]) for r in h_rows)
+            h_cw = sum(int(r["cache_write"]) for r in h_rows)
+            h_out = sum(int(r["output_tokens"]) for r in h_rows)
+            h_reas = sum(int(r["reasoning_tokens"]) for r in h_rows)
+            h_cost = sum(float(r["cost_usd"]) for r in h_rows)
+            h_saved = sum(float(r["saved_usd"]) for r in h_rows)
+            h_calls = len(h_rows)
+            h_sess = len({resolve_root_sid(pid, r["session_id"]) for r in h_rows})
+            h_retry = sum(1 for r in h_rows if r["is_retry"] or r["is_error"])
+            h_stats = _compute_rate_and_latency_stats(h_rows)
+
+            if not installed.get("T3") or client == "native":
+                h_t3_out = 0.0
+                h_t3_cost = 0.0
+                t3_pct = 0
+            elif client == "t3":
+                h_t3_out = h_out / 1_000_000.0
+                h_t3_cost = h_cost
+                t3_pct = 100 if h_calls > 0 else 0
+            else:
+                h_t3_rows = [r for r in h_all_cli if r["client"] == "t3"]
+                h_t3_out = sum(int(r["output_tokens"]) for r in h_t3_rows) / 1_000_000.0
+                h_t3_cost = sum(float(r["cost_usd"]) for r in h_t3_rows)
+                h_all_out = sum(int(r["output_tokens"]) for r in h_all_cli) / 1_000_000.0
+                t3_pct = int(round((h_t3_out / h_all_out) * 100.0)) if h_all_out > 0 else 0
+
+            h_cache = round((h_cr / h_in) * 100.0, 1) if h_in > 0 else 0.0
+            h_cwrite = round((h_cw / h_in) * 100.0, 1) if (h_in > 0 and h_cw > 0) else None
+            hw_in = sum(int(r["total_input"]) for r in h_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+            hw_cr = sum(int(r["cache_read"]) for r in h_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+            h_warm = round((hw_cr / hw_in) * 100.0, 1) if hw_in > 0 else h_cache
+
+            h_vis, h_e2e, h_raw = _aggregate_tps(h_rows)
+            ht_vals = [float(r["ttft_sec"]) for r in h_rows if r["ttft_sec"] is not None]
+            h_fit_pairs = [(k, mod_fit_cache[k]) for k in mod_fit_cache if k[0] == pid and mod_fit_cache[k] is not None]
+            h_fits = [f for _, f in h_fit_pairs]
+            h_raw_est = False
+            if ht_vals:
+                h_ttft = f"{h_stats['ttftP50']:.2f}s" if h_stats["ttftP50"] is not None else f"{_percentile(ht_vals, 0.5):.2f}s"
+            elif h_fits:
+                hm_cnts: dict[tuple[str, str], int] = defaultdict(int)
+                for r in h_rows:
+                    hm_cnts[(r["platform"], r["model_display"])] += 1
+                hw_sum = sum(hm_cnts.get(k, 0) for k, _ in h_fit_pairs)
+                est_t = (
+                    sum(f["ttft"] * hm_cnts.get(k, 0) for k, f in h_fit_pairs) / hw_sum
+                    if hw_sum > 0
+                    else sum(f["ttft"] * f["n"] for f in h_fits) / sum(f["n"] for f in h_fits)
+                )
+                h_ttft = f"估{est_t:.2f}s"
+            else:
+                h_ttft = "N/A"
+            if h_raw is None and h_fits:
+                h_tw_otps, h_tw_est = _compute_bucket_otps(h_rows, mod_fit_cache, allow_local_fit=False)
+                if h_tw_otps is not None:
+                    h_raw = h_tw_otps
+                    h_raw_est = h_tw_est
+                else:
+                    h_raw_est = True
+                    h_raw = round(sum(f["otps"] * f["n"] for f in h_fits) / sum(f["n"] for f in h_fits), 1)
+            if h_raw is not None and h_e2e > 0 and h_raw < h_e2e:
+                h_raw = h_e2e
+            h_raw_lbl = "N/A" if h_raw is None else (f"估{h_raw:.1f}" if h_raw_est else f"{h_raw:.1f}")
+            h_speed = "—" if h_calls == 0 else f"{h_raw_lbl} / {h_e2e:.1f}"
+            h_step_out = f"{int(round(h_out / h_calls)):,} tok" if h_calls > 0 else "0 tok"
+            h_think = f"{(h_reas / h_out) * 100.0:.1f}%" if (h_out > 0 and h_reas > 0) else "N/A"
+            h_waste = f"{(h_retry / h_calls) * 100.0:.1f}%" if h_calls > 0 else "0.0%"
+
+            if h_calls == 0:
+                note = "当前时间窗口内暂无调用"
+            else:
+                unc_m_str = f"{h_unc / 1_000_000.0:.2f}M" if h_unc >= 100_000 else f"{h_unc / 1000.0:.1f}k"
+                note = f"续轮缓存命中 {h_warm:.1f}% · 未命中输入 {unc_m_str}"
+
+            harnesses_out.append(
+                {
+                    "id": pid,
+                    "short": h["short"],
+                    "path": h["path"],
+                    "colKey": h["colKey"],
+                    "txKey": h["txKey"],
+                    "status": h["defaultStatus"] if h_calls > 0 else "本窗口无调用",
+                    "tot": round(h_tot / 1_000_000.0, 3),
+                    "inTot": round(h_in / 1_000_000.0, 3),
+                    "uncached": round(h_unc / 1_000_000.0, 3),
+                    "cacheRead": round(h_cr / 1_000_000.0, 3),
+                    "cacheWrite": round(h_cw / 1_000_000.0, 3),
+                    "out": round(h_out / 1_000_000.0, 3),
+                    "reas": round(h_reas / 1_000_000.0, 3),
+                    "cost": round(h_cost, 2),
+                    "calls": h_calls,
+                    "sess": h_sess,
+                    "saved": round(h_saved, 1),
+                    "t3Pct": t3_pct,
+                    "t3Out": round(h_t3_out, 3),
+                    "t3Cost": round(h_t3_cost, 1),
+                    "thinkPct": h_think,
+                    "cachePct": h_cache,
+                    "cacheBreak": {"read": h_cache, "write": h_cwrite, "warm": h_warm, "note": note},
+                    "ttftStr": h_ttft,
+                    "ttftP50": h_stats["ttftP50"],
+                    "ttftP95": h_stats["ttftP95"],
+                    "durP50": h_stats["durP50"],
+                    "durP95": h_stats["durP95"],
+                    "durN": h_stats["durN"],
+                    "rpmAvg": h_stats["rpmAvg"],
+                    "rpmPeak": h_stats["rpmPeak"],
+                    "tpmAvgK": h_stats["tpmAvgK"],
+                    "tpmPeakK": h_stats["tpmPeakK"],
+                    "cacheSpeedup": h_stats["cacheSpeedup"],
+                    "speedStr": h_speed,
+                    "raw": h_raw,
+                    "rawEst": h_raw_est,
+                    "e2e": h_e2e,
+                    "vis": h_vis,
+                    "stepOut": h_step_out,
+                    "wasteStr": h_waste,
+                }
+            )
+
+        # 3. Exact DST-aware Bucketed Time Series (time-weighted Visible, E2E, and native/estimated OTPS!)
+        def _bucket_idx(ts_val: float) -> int:
+            idx = bisect_right(b_starts, ts_val) - 1
+            return max(0, min(nb - 1, idx))
+
+        series_rows = scoped_rows if mod else cli_rows
+        target_series_keys = [mod] if mod else [h["id"] for h in active_harnesses]
+        pf_buckets: dict[str, list[dict[str, float]]] = {
+            key: [
+                {"tok": 0.0, "out": 0.0, "cost": 0.0, "calls": 0.0, "in": 0.0, "cr": 0.0, "vis_tok": 0.0, "e2e_tok": 0.0, "dur": 0.0, "retry": 0.0}
+                for _ in range(nb)
+            ]
+            for key in target_series_keys
+        }
+        pf_bucket_rows: dict[str, list[list[dict[str, Any]]]] = {
+            key: [[] for _ in range(nb)] for key in target_series_keys
+        }
+        agg_buckets = [
+            {"calls": 0.0, "retry": 0.0, "vis_tok": 0.0, "e2e_tok": 0.0, "dur": 0.0}
+            for _ in range(nb)
+        ]
+        agg_bucket_rows: list[list[dict[str, Any]]] = [[] for _ in range(nb)]
+
+        for r in series_rows:
+            bi = _bucket_idx(float(r["ts"]))
+            skey = r["model_display"] if mod else r["platform"]
+            vo, to, d, _, _ = _call_tps_parts(r)
+            if skey in pf_buckets:
+                b = pf_buckets[skey][bi]
+                b["tok"] += int(r["total_tokens"])
+                b["out"] += int(r["output_tokens"])
+                b["cost"] += float(r["cost_usd"])
+                b["calls"] += 1
+                b["in"] += int(r["total_input"])
+                b["cr"] += int(r["cache_read"])
+                if r["is_retry"] or r["is_error"]:
+                    b["retry"] += 1
+                if d > 0:
+                    b["vis_tok"] += vo
+                    b["e2e_tok"] += to
+                    b["dur"] += d
+                    pf_bucket_rows[skey][bi].append(r)
+
+        for r in scoped_rows:
+            bi = _bucket_idx(float(r["ts"]))
+            vo, to, d, _, _ = _call_tps_parts(r)
+            ab = agg_buckets[bi]
+            ab["calls"] += 1
+            if r["is_retry"] or r["is_error"]:
+                ab["retry"] += 1
+            if d > 0:
+                ab["vis_tok"] += vo
+                ab["e2e_tok"] += to
+                ab["dur"] += d
+                agg_bucket_rows[bi].append(r)
+
+        by_pf_series: dict[str, dict[str, Any]] = {}
+        for skey, blist in pf_buckets.items():
+            pf_otps_arr: list[float | None] = []
+            pf_otps_est_any = False
+            for bi in range(nb):
+                ov, o_est = _compute_bucket_otps(pf_bucket_rows[skey][bi], mod_fit_cache, allow_local_fit=True)
+                pf_otps_arr.append(ov)
+                if o_est:
+                    pf_otps_est_any = True
+            by_pf_series[skey] = {
+                "tok": [round(b["tok"] / 1_000_000.0, 3) if (b["calls"] > 0 and b["tok"] > 0) else None for b in blist],
+                "out": [round(b["out"] / 1_000_000.0, 3) if (b["calls"] > 0 and b["out"] > 0) else None for b in blist],
+                "cost": [(round(b["cost"], 3) if b["cost"] < 0.05 else round(b["cost"], 2)) if (b["calls"] > 0 and b["cost"] > 0) else None for b in blist],
+                "calls": [int(b["calls"]) if b["calls"] > 0 else None for b in blist],
+                "cache": [round((b["cr"] / b["in"]) * 100.0, 1) if b["in"] > 0 else None for b in blist],
+                "tps": [round(b["vis_tok"] / b["dur"], 1) if b["dur"] > 0 else None for b in blist],
+                "e2e": [round(b["e2e_tok"] / b["dur"], 1) if b["dur"] > 0 else None for b in blist],
+                "otps": pf_otps_arr,
+                "otpsEst": pf_otps_est_any,
+                "waste": [round((b["retry"] / b["calls"]) * 100.0, 1) if b["calls"] > 0 else None for b in blist],
+                "retryCnt": [int(b["retry"]) for b in blist],
+            }
+
+        agg_raw_arr: list[float | None] = []
+        agg_raw_est_any = False
+        for bi in range(nb):
+            ov, o_est = _compute_bucket_otps(agg_bucket_rows[bi], mod_fit_cache, allow_local_fit=True)
+            agg_raw_arr.append(ov)
+            if o_est:
+                agg_raw_est_any = True
+        has_any_raw_series = any(v is not None for v in agg_raw_arr)
+        series_out = {
+            "labels": b_labels,
+            "step": cfg["step"],
+            "unitNote": cfg["unitNote"],
+            "barGroup": cfg["barGroup"],
+            "byPf": by_pf_series,
+            "agg": {
+                "rawTps": agg_raw_arr if has_any_raw_series else None,
+                "rawEst": agg_raw_est_any,
+                "e2eTps": [round(ab["e2e_tok"] / ab["dur"], 1) if ab["dur"] > 0 else None for ab in agg_buckets],
+                "visTps": [round(ab["vis_tok"] / ab["dur"], 1) if ab["dur"] > 0 else None for ab in agg_buckets],
+                "wastePct": [round((ab["retry"] / ab["calls"]) * 100.0, 1) if ab["calls"] > 0 else None for ab in agg_buckets],
+                "retryCnt": [int(ab["retry"]) for ab in agg_buckets],
+            },
+        }
+
+        # 4. Model Table
+        mod_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for r in pf_cli_rows:
+            mod_groups[(r["platform"], r["model_display"])].append(r)
+
+        sp_nb = cfg["spBuckets"]
+        sp_sec = max(1.0, (end_ts - start_ts) / sp_nb)
+        models_out: list[dict[str, Any]] = []
+        for (mpf, mdisp), mrows in mod_groups.items():
+            m_tot = sum(int(r["total_tokens"]) for r in mrows)
+            m_in = sum(int(r["total_input"]) for r in mrows)
+            m_unc = sum(int(r["uncached_input"]) for r in mrows)
+            m_cr = sum(int(r["cache_read"]) for r in mrows)
+            m_cw = sum(int(r["cache_write"]) for r in mrows)
+            m_out = sum(int(r["output_tokens"]) for r in mrows)
+            m_reas = sum(int(r["reasoning_tokens"]) for r in mrows)
+            m_cost = sum(float(r["cost_usd"]) for r in mrows)
+            m_saved = sum(float(r["saved_usd"]) for r in mrows)
+            m_calls = len(mrows)
+            m_sess = len({resolve_root_sid(mpf, r["session_id"]) for r in mrows})
+            m_retry = sum(1 for r in mrows if r["is_retry"] or r["is_error"])
+            m_stats = _compute_rate_and_latency_stats(mrows)
+            sub_counts: dict[str, int] = defaultdict(int)
+            for r in mrows:
+                sub_counts[str(r["model_sub"] or "std")] += 1
+            m_sub = max(sub_counts.items(), key=lambda kv: kv[1])[0]
+
+            m_vis, m_e2e, m_raw = _aggregate_tps(mrows)
+            mt_vals = [float(r["ttft_sec"]) for r in mrows if r["ttft_sec"] is not None]
+            m_fit = mod_fit_cache.get((mpf, mdisp))
+            m_ttft_val = m_stats["ttftP50"] if m_stats["ttftP50"] is not None else (m_fit["ttft"] if m_fit else None)
+            m_ttft_est = (not mt_vals) and (m_fit is not None)
+            if m_raw is None and m_fit:
+                m_tw_otps, m_tw_est = _compute_bucket_otps(mrows, mod_fit_cache, allow_local_fit=False)
+                m_raw_val = m_tw_otps if m_tw_otps is not None else m_fit["otps"]
+                m_raw_est = m_tw_est if m_tw_otps is not None else True
+            else:
+                m_raw_val = m_raw
+                m_raw_est = False
+            if m_raw_val is not None and m_e2e > 0 and m_raw_val < m_e2e:
+                m_raw_val = m_e2e
+            sp_row_bins: list[list[dict[str, Any]]] = [[] for _ in range(sp_nb)]
+            sp_e2e_bins = [[0.0, 0.0] for _ in range(sp_nb)]
+            for r in mrows:
+                _, to, d, _, _ = _call_tps_parts(r)
+                if d > 0:
+                    si = _bucket_idx(float(r["ts"])) if sp_nb == nb else max(0, min(sp_nb - 1, int((float(r["ts"]) - start_ts) // sp_sec)))
+                    sp_row_bins[si].append(r)
+                    sp_e2e_bins[si][0] += to
+                    sp_e2e_bins[si][1] += d
+
+            sp_otps_arr: list[float | None] = []
+            sp_otps_est_any = False
+            for si in range(sp_nb):
+                ov, o_est = _compute_bucket_otps(sp_row_bins[si], mod_fit_cache, allow_local_fit=True)
+                sp_otps_arr.append(ov)
+                if o_est:
+                    sp_otps_est_any = True
+            sp_e2e_arr = [round(tok / dur, 1) if dur > 0 else None for tok, dur in sp_e2e_bins]
+            models_out.append(
+                {
+                    "id": mdisp,
+                    "sub": m_sub,
+                    "pf": mpf,
+                    "calls": m_calls,
+                    "sess": m_sess,
+                    "cache": round((m_cr / m_in) * 100.0, 1) if m_in > 0 else 0.0,
+                    "ttft": m_ttft_val,
+                    "ttftEst": m_ttft_est,
+                    "ttftP50": m_stats["ttftP50"],
+                    "ttftP95": m_stats["ttftP95"],
+                    "durP50": m_stats["durP50"],
+                    "durP95": m_stats["durP95"],
+                    "durN": m_stats["durN"],
+                    "rpmAvg": m_stats["rpmAvg"],
+                    "rpmPeak": m_stats["rpmPeak"],
+                    "tpmAvgK": m_stats["tpmAvgK"],
+                    "tpmPeakK": m_stats["tpmPeakK"],
+                    "cacheSpeedup": m_stats["cacheSpeedup"],
+                    "e2e": m_e2e,
+                    "vis": m_vis,
+                    "raw": m_raw_val,
+                    "rawEst": m_raw_est,
+                    "fitR": m_fit["r"] if m_fit else None,
+                    "fitN": m_fit["n"] if m_fit else 0,
+                    "waste": round((m_retry / m_calls) * 100.0, 1) if m_calls > 0 else 0.0,
+                    "cost": round(m_cost, 2),
+                    "saved": round(m_saved, 1),
+                    "inTot": round(m_in / 1_000_000.0, 3),
+                    "uncached": round(m_unc / 1_000_000.0, 3),
+                    "cacheRead": round(m_cr / 1_000_000.0, 3),
+                    "cacheWrite": round(m_cw / 1_000_000.0, 3),
+                    "out": round(m_out / 1_000_000.0, 3),
+                    "reas": round(m_reas / 1_000_000.0, 3),
+                    "reasPct": round((m_reas / m_out) * 100.0, 1) if (m_out > 0 and m_reas > 0) else None,
+                    "totTok": round(m_tot / 1_000_000.0, 3),
+                    "sp": sp_otps_arr,
+                    "spEst": sp_otps_est_any,
+                    "spE2e": sp_e2e_arr,
+                    "spUnit": cfg["spUnit"],
+                }
+            )
+        models_out.sort(key=lambda m: (m["pf"].lower(), -m["totTok"]))
+
+        # 5. Diagnostics: Length vs TPS (OTPS + E2E + Visible!), Pause Gap vs Cache, 24h TPS Heatmap
+        len_vis_list: list[float | None] = []
+        len_e2e_list: list[float | None] = []
+        len_raw_list: list[float | None] = []
+        len_has_raw = False
+        len_raw_est = False
+        for _, lo, hi in LEN_BUCKETS:
+            brows = [r for r in scoped_rows if lo <= int(r["output_tokens"]) < hi]
+            lv, le, _ = _aggregate_tps(brows)
+            lr, lr_est = _compute_bucket_otps(brows, mod_fit_cache, allow_local_fit=False)
+            if lr is not None:
+                len_has_raw = True
+                if lr_est:
+                    len_raw_est = True
+            len_vis_list.append(lv if lv > 0 else None)
+            len_e2e_list.append(le if le > 0 else None)
+            len_raw_list.append(lr)
+
+        len_bins_out = {
+            "labels": [b[0] for b in LEN_BUCKETS],
+            "raw": len_raw_list if len_has_raw else None,
+            "rawEst": len_raw_est,
+            "e2e": len_e2e_list,
+            "vis": len_vis_list,
+        }
+
+        gap_bins_out: list[dict[str, Any]] = []
+        gap_source_rows = scoped_rows if mod else cli_rows
+        for bname, lo, hi in GAP_BUCKETS:
+            by_pf_gap: dict[str, float | None] = {}
+            n_by_pf: dict[str, int] = {}
+            n_total = 0
+            for h in active_harnesses:
+                pid = h["id"]
+                grows = [
+                    r
+                    for r in gap_source_rows
+                    if r["platform"] == pid
+                    and int(r["turn_index"]) > 1
+                    and not int(r.get("is_compaction") or 0)
+                    and lo <= float(r["gap_sec"]) < hi
+                    and int(r["total_input"]) > 0
+                ]
+                n_by_pf[pid] = len(grows)
+                n_total += len(grows)
+                if grows:
+                    gin = sum(int(r["total_input"]) for r in grows)
+                    gcr = sum(int(r["cache_read"]) for r in grows)
+                    by_pf_gap[pid] = round((gcr / gin) * 100.0, 1) if gin > 0 else None
+                else:
+                    by_pf_gap[pid] = None
+            gap_bins_out.append({"b": bname, "byPf": by_pf_gap, "nByPf": n_by_pf, "n": n_total})
+
+        # 24h TPS Heatmap (primary: OTPS & E2E, secondary hover: Visible + p50/p95/n)
+        hr_rows: list[list[dict[str, Any]]] = [[] for _ in range(12)]
+        hr_e2e_vals: list[list[float]] = [[] for _ in range(12)]
+        hr_vis_tok: list[int] = [0] * 12
+        hr_e2e_tok: list[int] = [0] * 12
+        hr_dur: list[float] = [0.0] * 12
+        for r in scoped_rows:
+            vo, to, d, _, e2e_i = _call_tps_parts(r)
+            if d <= 0:
+                continue
+            hr = _local_dt(float(r["ts"])).hour
+            slot = hr // 2
+            hr_rows[slot].append(r)
+            hr_e2e_vals[slot].append(e2e_i)
+            hr_vis_tok[slot] += vo
+            hr_e2e_tok[slot] += to
+            hr_dur[slot] += d
+
+        hours_out: list[list[Any]] = []
+        now_local_off = _local_dt(now).utcoffset() or timedelta(0)
+        try:
+            pt_dt = datetime.fromtimestamp(now, tz=ZoneInfo("America/Los_Angeles"))
+            now_pt_off = pt_dt.utcoffset() or timedelta(hours=-8)
+            pt_abbr = pt_dt.tzname() or "PT"
+        except Exception:
+            now_pt_off = timedelta(hours=-8)
+            pt_abbr = "PT"
+        pt_delta_h = int(round((now_local_off.total_seconds() - now_pt_off.total_seconds()) / 3600.0))
+        for slot in range(12):
+            h_loc = slot * 2
+            h_pt = (h_loc - pt_delta_h) % 24
+            vals = hr_e2e_vals[slot]
+            if vals and hr_dur[slot] > 0:
+                avg_vis = round(hr_vis_tok[slot] / hr_dur[slot], 1)
+                avg_e2e = round(hr_e2e_tok[slot] / hr_dur[slot], 1)
+                slot_otps, slot_otps_est = _compute_bucket_otps(hr_rows[slot], mod_fit_cache, allow_local_fit=True)
+                p50 = round(_percentile(vals, 0.5), 1)
+                p95 = round(_percentile(vals, 0.95), 1)
+                hours_out.append([f"{h_loc:02d}h", f"{h_pt:02d}:00 {pt_abbr}", avg_e2e, p95, len(vals), p50, avg_vis, slot_otps, slot_otps_est])
+            else:
+                hours_out.append([f"{h_loc:02d}h", f"{h_pt:02d}:00 {pt_abbr}", None, None, 0, None, None, None, False])
+
+        # 6. Hierarchical Main Sessions + Nested Child Sessions (sorted by most recent activity!)
+        root_groups: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+        for r in scoped_rows:
+            spf = r["platform"]
+            sid = r["session_id"]
+            root_sid = resolve_root_sid(spf, sid)
+            root_groups[(spf, root_sid)][sid].append(r)
+
+        ranked_roots = sorted(
+            root_groups.keys(),
+            key=lambda rk: max(
+                float(r["ts"])
+                for rows in root_groups[rk].values()
+                for r in rows
+            ),
+            reverse=True,
+        )
+
+        sessions_out: list[dict[str, Any]] = []
+        if ranked_roots:
+            sess_bounds: dict[tuple[str, str], tuple[float, float, int]] = {
+                (r[0], r[1]): (float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0))
+                for r in con.execute(
+                    "SELECT platform, session_id, MIN(ts), MAX(ts), COUNT(*) FROM calls GROUP BY platform, session_id"
+                ).fetchall()
+            }
+            for spf, root_sid in ranked_roots:
+                member_map = root_groups[(spf, root_sid)]
+                root_meta = all_sess_meta.get((spf, root_sid), {})
+
+                # Main session's own turns (ordered strictly chronologically; filtered by active client/mod)
+                main_full_raw = con.execute(
+                    "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
+                    (spf, root_sid),
+                ).fetchall()
+                main_full = [dict(r) for r in main_full_raw]
+                if client in ("native", "t3") and main_full:
+                    main_full = [r for r in main_full if r["client"] == client]
+                if mod and main_full:
+                    main_full = [
+                        r
+                        for r in main_full
+                        if r["model_display"] == mod and (not mod_pf or r["platform"] == mod_pf)
+                    ]
+
+                # Build child session entries (all member_sids != root_sid)
+                children_out: list[dict[str, Any]] = []
+                child_sids = [sid for sid in member_map.keys() if sid != root_sid]
+                child_sids.sort(
+                    key=lambda csid: max(float(r["ts"]) for r in member_map[csid]),
+                    reverse=True,
+                )
+                for csid in child_sids:
+                    c_win_rows = member_map[csid]
+                    c_meta = all_sess_meta.get((spf, csid), {})
+                    c_disp_rows = c_win_rows[-40:]
+                    cm_cnt: dict[str, int] = defaultdict(int)
+                    for r in c_win_rows:
+                        cm_cnt[r["model_display"]] += 1
+                    c_dom_model = max(cm_cnt.items(), key=lambda kv: kv[1])[0]
+                    c_own_fit = estimate_ttft_otps(c_win_rows)
+                    c_fit = c_own_fit or mod_fit_cache.get((spf, c_dom_model))
+                    c_fit_map = dict(mod_fit_cache)
+                    if c_own_fit:
+                        c_fit_map[("*", "*")] = c_own_fit
+                    c_turns, _ = _build_turn_list(c_disp_rows, now, fit_map=c_fit_map)
+                    c_in = sum(int(r["total_input"]) for r in c_win_rows)
+                    c_cr = sum(int(r["cache_read"]) for r in c_win_rows)
+                    c_out = sum(int(r["output_tokens"]) for r in c_win_rows)
+                    c_tot = sum(int(r["total_tokens"]) for r in c_win_rows)
+                    c_cost = sum(float(r["cost_usd"]) for r in c_win_rows)
+                    c_vis, c_e2e, c_raw = _aggregate_tps(c_win_rows)
+                    c_ttft_vals = [float(r["ttft_sec"]) for r in c_win_rows if r["ttft_sec"] is not None]
+                    c_ttft: float | None = round(_percentile(c_ttft_vals, 0.5), 2) if c_ttft_vals else None
+                    c_ttft_est = False
+                    c_raw_est = False
+                    if c_ttft is None and c_fit:
+                        c_ttft = c_fit["ttft"]
+                        c_ttft_est = True
+                    if c_raw is None and c_fit:
+                        c_tw_otps, c_tw_est = _compute_bucket_otps(c_win_rows, c_fit_map, allow_local_fit=False)
+                        c_raw = c_tw_otps if c_tw_otps is not None else c_fit["otps"]
+                        c_raw_est = c_tw_est if c_tw_otps is not None else True
+                    if c_raw is not None and c_e2e > 0 and c_raw < c_e2e:
+                        c_raw = c_e2e
+                    c_dur = sum(float(r["duration_sec"] or 0.0) + float(r["tool_sec"] or 0.0) for r in c_win_rows)
+                    cb = sess_bounds.get((spf, csid))
+                    c_first_ts = cb[0] if (cb and cb[0] > 0) else float(c_win_rows[0]["ts"])
+                    c_last_ts = cb[1] if (cb and cb[1] > 0) else float(c_win_rows[-1]["ts"])
+                    c_total_calls = cb[2] if (cb and cb[2] > 0) else len(c_win_rows)
+                    c_cache = round((c_cr / c_in) * 100.0, 1) if c_in > 0 else 0.0
+                    c_role = str(c_meta.get("role_label") or ("安全审查" if c_dom_model == "Codex Auto-Review" else "子会话"))
+                    c_title = str(c_meta.get("title") or f"{c_role} {csid[:8]}")
+                    children_out.append(
+                        {
+                            "id": _dom_id(f"{spf[:3].lower()}-c", csid),
+                            "rawId": csid,
+                            "title": c_title,
+                            "role": c_role,
+                            "pf": spf,
+                            "model": c_dom_model,
+                            "when": format_relative_age(c_last_ts, now),
+                            "startedTs": c_first_ts,
+                            "lastTs": c_last_ts,
+                            "startedAt": _fmt_short_dt(c_first_ts, now),
+                            "lastActiveAt": _fmt_short_dt(c_last_ts, now),
+                            "startedFull": _fmt_full_dt(c_first_ts),
+                            "lastActiveFull": _fmt_full_dt(c_last_ts),
+                            "calls": len(c_win_rows),
+                            "totalCalls": c_total_calls,
+                            "truncated": c_total_calls > len(c_turns),
+                            "totK": round(c_tot / 1000.0, 1),
+                            "outK": round(c_out / 1000.0, 1),
+                            "cache": c_cache,
+                            "ttft": c_ttft,
+                            "ttftEst": c_ttft_est,
+                            "e2eTps": c_e2e,
+                            "visTps": c_vis,
+                            "rawTps": c_raw,
+                            "rawEst": c_raw_est,
+                            "fitR": c_fit["r"] if c_fit else None,
+                            "fitN": c_fit["n"] if c_fit else 0,
+                            "fitSrc": ("本子会话拟合" if c_own_fit else "同模型回归基准") if c_fit else "",
+                            "durSec": round(c_dur, 1),
+                            "cost": round(c_cost, 3),
+                            "turns": c_turns,
+                        }
+                    )
+
+                main_win_rows = member_map.get(root_sid, [])
+                if main_full:
+                    disp_source = main_full
+                elif main_win_rows:
+                    disp_source = main_win_rows
+                else:
+                    disp_source = sorted(
+                        (r for rows in member_map.values() for r in rows),
+                        key=lambda r: (float(r["ts"]), int(r["turn_index"])),
+                    )
+
+                all_member_win_rows = [r for rows in member_map.values() for r in rows]
+                m_cnt: dict[str, int] = defaultdict(int)
+                for r in all_member_win_rows:
+                    m_cnt[r["model_display"]] += 1
+                dom_model = mod if mod else max(m_cnt.items(), key=lambda kv: kv[1])[0]
+
+                s_own_fit = estimate_ttft_otps(disp_source)
+                s_fit = s_own_fit or mod_fit_cache.get((spf, dom_model))
+                s_fit_map = dict(mod_fit_cache)
+                if s_own_fit:
+                    s_fit_map[("*", "*")] = s_own_fit
+
+                disp_rows = disp_source[-60:]
+                turns_out, _ = _build_turn_list(disp_rows, now, fit_map=s_fit_map)
+                sess_gap_bins = _build_session_gap_bins(disp_source)
+
+                first_candidates = [min(float(r["ts"]) for r in all_member_win_rows)]
+                if disp_source:
+                    first_candidates.append(float(disp_source[0]["ts"]))
+                if children_out:
+                    first_candidates.extend(c["startedTs"] for c in children_out if c.get("startedTs", 0) > 0)
+                first_ts = min(first_candidates)
+                last_candidates = [max(float(r["ts"]) for r in all_member_win_rows)]
+                if disp_source:
+                    last_candidates.append(float(disp_source[-1]["ts"]))
+                if children_out:
+                    last_candidates.extend(c["lastTs"] for c in children_out if c.get("lastTs", 0) > 0)
+                last_ts = max(last_candidates)
+                age_h = round(max(0.0, (now - last_ts) / 3600.0), 2)
+                main_own_title = main_win_rows[-1].get("sess_title") if main_win_rows else ""
+                title = str(root_meta.get("title") or main_own_title or f"{spf} 会话 {root_sid[:8]}")
+                s_client = str(root_meta.get("client") or all_member_win_rows[-1].get("client") or "native")
+                extra_tag = str(root_meta.get("extra_tag") or "")
+
+                s_in = sum(int(r["total_input"]) for r in all_member_win_rows)
+                s_cr = sum(int(r["cache_read"]) for r in all_member_win_rows)
+                s_cw = sum(int(r["cache_write"]) for r in all_member_win_rows)
+                s_cache = round((s_cr / s_in) * 100.0, 1) if s_in > 0 else 0.0
+                s_cwrite = round((s_cw / s_in) * 100.0, 1) if (s_in > 0 and s_cw > 0) else None
+                sw_in = sum(int(r["total_input"]) for r in all_member_win_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+                sw_cr = sum(int(r["cache_read"]) for r in all_member_win_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
+                s_warm = round((sw_cr / sw_in) * 100.0, 1) if sw_in > 0 else s_cache
+
+                child_summary = {
+                    "count": len(children_out),
+                    "calls": sum(c["calls"] for c in children_out),
+                    "totK": round(sum(c["totK"] for c in children_out), 1),
+                    "outK": round(sum(c["outK"] for c in children_out), 1),
+                    "cost": round(sum(c["cost"] for c in children_out), 2),
+                }
+
+                roll_tot_k = round(sum(int(r["total_tokens"]) for r in all_member_win_rows) / 1000.0, 1)
+                roll_out_k = round(sum(int(r["output_tokens"]) for r in all_member_win_rows) / 1000.0, 1)
+                roll_cost = round(sum(float(r["cost_usd"]) for r in all_member_win_rows), 2)
+                roll_dur = sum(float(r["duration_sec"] or 0.0) + float(r["tool_sec"] or 0.0) for r in all_member_win_rows)
+                roll_vis, roll_e2e, roll_raw = _aggregate_tps(all_member_win_rows)
+                roll_ttft_vals = [float(r["ttft_sec"]) for r in all_member_win_rows if r["ttft_sec"] is not None]
+                roll_ttft: float | None = round(_percentile(roll_ttft_vals, 0.5), 2) if roll_ttft_vals else None
+                roll_ttft_est = False
+                roll_raw_est = False
+                if roll_ttft is None and s_fit:
+                    roll_ttft = s_fit["ttft"]
+                    roll_ttft_est = True
+                if roll_raw is None and s_fit:
+                    s_tw_otps, s_tw_est = _compute_bucket_otps(all_member_win_rows, s_fit_map, allow_local_fit=False)
+                    roll_raw = s_tw_otps if s_tw_otps is not None else s_fit["otps"]
+                    roll_raw_est = s_tw_est if s_tw_otps is not None else True
+                if roll_raw is not None and roll_e2e > 0 and roll_raw < roll_e2e:
+                    roll_raw = roll_e2e
+
+                tag = extra_tag
+                if not tag:
+                    if children_out:
+                        tag = f"含{len(children_out)}子会话"
+                    elif s_cache >= 96.0:
+                        tag = "高命中"
+                    else:
+                        tag = f"{len(disp_source)}轮"
+
+                sessions_out.append(
+                    {
+                        "id": _dom_id(spf[:3].lower(), root_sid),
+                        "rawId": root_sid,
+                        "ageHours": age_h,
+                        "when": format_relative_age(last_ts, now),
+                        "startedTs": first_ts,
+                        "lastTs": last_ts,
+                        "startedAt": _fmt_short_dt(first_ts, now),
+                        "lastActiveAt": _fmt_short_dt(last_ts, now),
+                        "startedFull": _fmt_full_dt(first_ts),
+                        "lastActiveFull": _fmt_full_dt(last_ts),
+                        "pf": spf,
+                        "client": s_client,
+                        "model": dom_model,
+                        "title": title,
+                        "calls": len(all_member_win_rows),
+                        "mainCalls": len(disp_source),
+                        "truncated": len(disp_source) > len(disp_rows),
+                        "cache": s_cache,
+                        "cacheBreak": {
+                            "read": s_cache,
+                            "write": s_cwrite,
+                            "warm": s_warm,
+                            "note": (
+                                f"主会话 {len(disp_source)} 轮"
+                                + (f" + {len(children_out)} 个子会话" if children_out else "")
+                                + f" · 续轮缓存命中 {s_warm:.1f}%"
+                            ),
+                        },
+                        "tag": tag,
+                        "ttft": roll_ttft,
+                        "ttftEst": roll_ttft_est,
+                        "e2eTps": roll_e2e,
+                        "rawTps": roll_raw,
+                        "rawEst": roll_raw_est,
+                        "fitR": s_fit["r"] if s_fit else None,
+                        "fitN": s_fit["n"] if s_fit else 0,
+                        "fitSrc": ("本会话拟合" if s_own_fit else "同模型回归基准") if s_fit else "",
+                        "rollup": {
+                            "totK": roll_tot_k,
+                            "outK": roll_out_k,
+                            "cache": s_cache,
+                            "ttft": roll_ttft,
+                            "ttftEst": roll_ttft_est,
+                            "e2eTps": roll_e2e,
+                            "visTps": roll_vis,
+                            "rawTps": roll_raw,
+                            "rawEst": roll_raw_est,
+                            "durSec": round(roll_dur, 1),
+                            "cost": roll_cost,
+                        },
+                        "gapBins": sess_gap_bins,
+                        "children": children_out,
+                        "childSummary": child_summary,
+                        "turns": turns_out,
+                    }
+                )
+
+        # 7. Annual 52-week Heatmap + Quotas (reusing the same read-only snapshot transaction!)
+        act_days, month_cols, has_pruned_history = _build_annual_activity(store, client, now, con=con)
+        quotas, latest_q_ts = _build_quotas(store, installed, now, con=con)
+    finally:
+        con.close()
+
+    q_sync_label = format_relative_age(latest_q_ts, now) if latest_q_ts > 0 else "未同步"
+
+    return {
+        "meta": {
+            "mode": "live",
+            "generatedAt": now,
+            "scanMs": store.last_scan_ms,
+            "lastScanTs": store.last_scan_ts,
+            "quotaSyncTime": q_sync_label,
+            "quotaSyncedTs": latest_q_ts,
+            "hasPrunedHistory": has_pruned_history,
+            "rng": rng,
+            "pf": pf,
+            "client": client,
+            "mod": mod,
+            "modPf": mod_pf if mod else None,
+        },
+        "installed": installed,
+        "sources": sources,
+        "quotas": quotas,
+        "actDays": act_days,
+        "actMonthCols": month_cols,
+        "kpi": kpi,
+        "harnesses": harnesses_out,
+        "series": series_out,
+        "models": models_out,
+        "diagnostics": {
+            "lenBins": len_bins_out,
+            "gapBins": gap_bins_out,
+            "hours": hours_out,
+        },
+        "sessions": sessions_out,
+    }

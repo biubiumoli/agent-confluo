@@ -1,0 +1,303 @@
+"""Shared read-only parsing utilities (timestamps, titles, countdown formatting)."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import math
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+_MAX_VALID_TS = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+
+
+def safe_int(val: object, default: int = 0, *, non_negative: bool = True) -> int:
+    """Parse integer safely, preserving exact 64-bit ints and rejecting bool/NaN/Inf."""
+    if val is None or isinstance(val, bool):
+        return default
+    res: int | None = None
+    if isinstance(val, int):
+        res = val
+    elif isinstance(val, float):
+        res = int(val) if math.isfinite(val) else None
+    elif isinstance(val, str):
+        s = val.strip()
+        if s:
+            try:
+                res = int(s)
+            except ValueError:
+                try:
+                    f = float(s)
+                    res = int(f) if math.isfinite(f) else None
+                except ValueError:
+                    res = None
+    if res is None:
+        return default
+    if non_negative and res < 0:
+        return default
+    return res
+
+
+def iter_jsonl_bounded(
+    path: Path,
+    *,
+    max_line_bytes: int = 262_144,
+    head_keep: int = 2048,
+    tail_keep: int = 2048,
+    chunk_size: int = 65_536,
+) -> Iterator[tuple[bytes, bytes, bool]]:
+    """Stream JSONL lines in O(1) memory even if a single line is 100+ MB.
+
+    Yields `(line_or_head, tail_bytes, is_oversized)`:
+      - Normal line (`<= max_line_bytes`): `(full_line, b"", False)`
+      - Oversized line (`> max_line_bytes`): `(first_head_keep_bytes, last_tail_keep_bytes, True)`
+        without ever buffering the middle megabytes in RAM!
+    """
+    buf = bytearray()
+    oversized = False
+    head_buf = b""
+    tail_buf = bytearray()
+
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            start = 0
+            while True:
+                nl = chunk.find(b"\n", start)
+                if nl < 0:
+                    seg = chunk[start:]
+                    if not oversized:
+                        if len(buf) + len(seg) <= max_line_bytes:
+                            buf.extend(seg)
+                        else:
+                            oversized = True
+                            if len(buf) < head_keep:
+                                need = head_keep - len(buf)
+                                head_buf = bytes(buf) + seg[:need]
+                            else:
+                                head_buf = bytes(buf[:head_keep])
+                            tail_buf.clear()
+                            if len(seg) >= tail_keep:
+                                tail_buf.extend(seg[-tail_keep:])
+                            else:
+                                prev_need = tail_keep - len(seg)
+                                tail_buf.extend(buf[-prev_need:] if prev_need > 0 else b"")
+                                tail_buf.extend(seg)
+                            buf.clear()
+                    else:
+                        if len(seg) >= tail_keep:
+                            tail_buf[:] = seg[-tail_keep:]
+                        else:
+                            tail_buf.extend(seg)
+                            if len(tail_buf) > tail_keep:
+                                del tail_buf[:-tail_keep]
+                    break
+
+                seg = chunk[start:nl]
+                if not oversized:
+                    if len(buf) + len(seg) <= max_line_bytes:
+                        if buf:
+                            buf.extend(seg)
+                            yield bytes(buf), b"", False
+                            buf.clear()
+                        else:
+                            yield seg, b"", False
+                    else:
+                        if len(buf) < head_keep:
+                            need = head_keep - len(buf)
+                            hb = bytes(buf) + seg[:need]
+                        else:
+                            hb = bytes(buf[:head_keep])
+                        if len(seg) >= tail_keep:
+                            tb = seg[-tail_keep:]
+                        else:
+                            prev_need = tail_keep - len(seg)
+                            tb = bytes(buf[-prev_need:] if prev_need > 0 else b"") + seg
+                        buf.clear()
+                        yield hb, tb, True
+                else:
+                    if len(seg) >= tail_keep:
+                        tb = seg[-tail_keep:]
+                    else:
+                        tail_buf.extend(seg)
+                        tb = bytes(tail_buf[-tail_keep:])
+                    yield head_buf, tb, True
+                    oversized = False
+                    head_buf = b""
+                    tail_buf.clear()
+                start = nl + 1
+
+    if oversized:
+        yield head_buf, bytes(tail_buf[-tail_keep:]), True
+    elif buf:
+        yield bytes(buf), b"", False
+
+
+def is_safe_regular_file(path: Path, root: Path | None = None) -> bool:
+    """Return True only if `path` is a non-symlink regular file contained within `root`."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if root is not None:
+            resolved_root = root.resolve()
+            resolved_path = path.resolve()
+            if not resolved_path.is_relative_to(resolved_root):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def sqlite_ro_uri(path: Path) -> str:
+    """Build a safe RFC-3986 file:// URI with ?mode=ro (immune to #, ?, % in path)."""
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
+@contextmanager
+def open_third_party_sqlite_ro(
+    db_path: Path,
+    *,
+    root: Path | None = None,
+    max_bytes: int = 128 * 1024 * 1024,
+) -> Iterator[sqlite3.Connection | None]:
+    """Read a third-party SQLite DB with ZERO side effects in the source directory.
+
+    Opening a WAL-mode SQLite file directly (even with `?mode=ro`) allows SQLite to
+    create `-shm` sidecars or contend for locks in the third-party app's directory.
+    Instead, we stream-copy the DB file (and optional `-wal` sidecar) read-only into a
+    private `0o700` temporary directory, open that isolated snapshot with
+    `PRAGMA query_only=ON`, and delete the temporary copy on exit.
+    """
+    if not is_safe_regular_file(db_path, root=root):
+        yield None
+        return
+    try:
+        sz = db_path.stat().st_size
+        if sz <= 0 or sz > max_bytes:
+            yield None
+            return
+    except OSError:
+        yield None
+        return
+
+    con: sqlite3.Connection | None = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="confluo-ro-") as tmp_dir:
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
+            dst_db = Path(tmp_dir) / db_path.name
+            shutil.copyfile(db_path, dst_db)
+            src_wal = db_path.with_name(f"{db_path.name}-wal")
+            if is_safe_regular_file(src_wal, root=root):
+                try:
+                    if src_wal.stat().st_size <= max_bytes:
+                        shutil.copyfile(src_wal, dst_db.with_name(f"{dst_db.name}-wal"))
+                except OSError:
+                    pass
+            con = sqlite3.connect(str(dst_db), timeout=2.0)
+            con.execute("PRAGMA query_only=ON")
+            yield con
+    except Exception:
+        yield None
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
+def parse_ts(val: object) -> float:
+    """Parse ISO-8601 string or numeric epoch (sec or ms) into finite UTC epoch seconds."""
+    if val is None or isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float)):
+        num = float(val)
+        if not math.isfinite(num) or num <= 0:
+            return 0.0
+        if num > 1e12:
+            num = num / 1000.0
+        return num if (0.0 < num <= _MAX_VALID_TS) else 0.0
+    if not isinstance(val, str):
+        return 0.0
+    s = val.strip()
+    if not s:
+        return 0.0
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ts = dt.timestamp()
+        return ts if (math.isfinite(ts) and 0.0 < ts <= _MAX_VALID_TS) else 0.0
+    except (ValueError, OverflowError):
+        try:
+            num = float(s)
+            if not math.isfinite(num) or num <= 0:
+                return 0.0
+            if num > 1e12:
+                num = num / 1000.0
+            return num if (0.0 < num <= _MAX_VALID_TS) else 0.0
+        except ValueError:
+            return 0.0
+
+
+def clean_title(text: str | None, fallback: str = "未命名会话", max_len: int = 48) -> str:
+    """Sanitize a session title into a crisp single-line label."""
+    if not text:
+        return fallback
+    cleaned = _TAG_RE.sub(" ", str(text))
+    cleaned = cleaned.replace("<", " ").replace(">", " ")
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        return fallback
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def format_reset_countdown(reset_ts: float | None, rem_pct: int, now_ts: float | None = None) -> str:
+    """Format an epoch reset timestamp into compact Chinese countdown strings."""
+    now = time.time() if now_ts is None else now_ts
+    if not reset_ts or reset_ts <= 86400:
+        return "满额未消耗" if rem_pct >= 99 else "未知"
+    diff = int(reset_ts - now)
+    if diff <= 0:
+        return "即将重置"
+    days, rem = divmod(diff, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"{days}d {hours:02d}h"
+    if hours > 0:
+        return f"{hours}h {mins:02d}m"
+    return f"{max(1, mins)}m"
+
+
+def format_relative_age(ts: float, now_ts: float | None = None) -> str:
+    """Format a past timestamp into compact Chinese relative age (e.g., 18m前, 3h前, 2天前)."""
+    now = time.time() if now_ts is None else now_ts
+    diff = max(0.0, now - ts)
+    if diff < 90:
+        return "刚刚"
+    if diff < 3600:
+        return f"{int(diff // 60)}m前"
+    if diff < 86400:
+        return f"{int(diff // 3600)}h前"
+    return f"{int(diff // 86400)}天前"

@@ -1,0 +1,79 @@
+"""Command-line entry point for Agent Confluo."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+import webbrowser
+
+from . import __version__
+from .parsers import sync_agy_quota
+from .server import create_server
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agent-confluo",
+        description="Agent Confluo — local-first, zero-ban-risk telemetry dashboard for Antigravity, Claude Code, Codex, Pi & T3 Code.",
+    )
+    p.add_argument("--port", type=int, default=7890, help="Local loopback port (default: 7890)")
+    p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
+    p.add_argument("--demo", action="store_true", help="Serve 100% synthetic demo dataset (zero local logs read)")
+    p.add_argument("--no-open", action="store_true", help="Do not auto-open browser on startup")
+    p.add_argument("--sync-quota", action="store_true", help="Sync official `agy usage --json` once on startup (respects cooldown)")
+    p.add_argument("--themes-dir", default=None, help="Optional directory containing external custom theme packs")
+    p.add_argument("--version", action="version", version=f"agent-confluo {__version__}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    themes_dir = Path(args.themes_dir).expanduser() if args.themes_dir else None
+    try:
+        server, ctx = create_server(host=args.host, port=args.port, demo=args.demo, themes_dir=themes_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"[Agent Confluo] Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.sync_quota and not args.demo and ctx.store is not None:
+        _, _, note = sync_agy_quota(ctx.store.quota_cache_path, force=False, min_cooldown_sec=900)
+        if note == "agy_not_found":
+            print("[Agent Confluo] Quota check: `agy` CLI not found in PATH (install official Antigravity CLI to sync AGY quotas).", flush=True)
+        else:
+            print(f"[Agent Confluo] Quota check: {note}", flush=True)
+
+    actual_port = int(server.server_address[1])
+    host_disp = f"[{args.host}]" if ":" in args.host else args.host
+    url = f"http://{host_disp}:{actual_port}"
+    mode_lbl = "DEMO (100% synthetic)" if args.demo else "LIVE (local read-only)"
+    print(f"[Agent Confluo v{__version__}] Serving {mode_lbl} at {url}", flush=True)
+    if not args.demo and ctx.store is not None:
+        installed, _ = ctx.store.get_source_summary()
+        active = [k for k, v in installed.items() if v]
+        print(
+            f"[Agent Confluo] Indexed local logs in {ctx.store.last_scan_ms:.1f}ms · Detected: {', '.join(active) or 'none'}",
+            flush=True,
+        )
+
+    ext_themes = ctx.get_external_themes().get("themes") or []
+    if ext_themes:
+        print(f"[Agent Confluo] Loaded {len(ext_themes)} external theme(s) from {ctx.themes_dir}", flush=True)
+
+    if not args.no_open:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[Agent Confluo] Stopped.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

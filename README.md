@@ -1,0 +1,167 @@
+<div align="center">
+
+# Agent Confluo
+
+**多平台 AI 编程智能体本地遥测看板**
+
+*Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
+[![零第三方依赖](https://img.shields.io/badge/运行时依赖-仅标准库-16a34a?style=flat-square)](#快速开始)
+[![纯本地隔离](https://img.shields.io/badge/隐私安全-纯本地零外网-0ea5e9?style=flat-square)](#隐私与只读安全设计)
+[![开源协议 MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
+
+</div>
+
+![Agent Confluo 日间艺术主题总览](docs/screenshots/demo_a1_cat.png)
+
+> 说明：本文档中的所有界面截图均在纯演示模式（`--demo`）下使用 100% 合成数据截取，仓库内不包含任何个人真实日志或账号信息。
+
+## 界面与主题展示
+
+看板内置 20 套主题，涵盖 8 套原创艺术插画风格与 12 套日夜极简配色，支持 0% 至 100% 卡片透明度调节与背景铺满或原比例切换。
+
+| 星图观星（暗夜艺术风格） | 晴日石榴（日间极简实底） |
+| :---: | :---: |
+| ![Agent Confluo 星图观星暗夜主题](docs/screenshots/demo_a3_starlight.png) | ![Agent Confluo 晴日石榴极简主题](docs/screenshots/demo_k2d_day.png) |
+| **分模型速度、多维诊断与单会话明细（黑胶咖啡猫风格）** | **单会话逐轮缓存衰减与轮间间隔放大诊断** |
+| ![Agent Confluo 模型用量与诊断图表](docs/screenshots/demo_a4_jazzcat.png) | ![Agent Confluo 单会话逐轮诊断放大弹窗](docs/screenshots/demo_session_zoom.png) |
+
+## 核心特性
+
+### 多平台自动探测与统一汇聚
+
+启动后自动扫描本机已安装的编程智能体日志目录，未安装的平台会在界面中自动隐藏，不展示空白占位卡片。
+
+- **Antigravity**：解析会话日志与元数据摘要，原生提取首字延迟（TTFT）、输出速率、思考内容与工具调用轨迹。
+- **Codex**：支持大体积会话滚动日志的高效扫描，自动读取本地磁盘记录的订阅额度快照（无需联网请求）。
+- **Claude Code**：按消息标识对流式分片精确去重，自动区分主会话与子智能体支线，并兼容被动状态栏额度记录。
+- **Pi Coding Agent**：解析本地会话日志，直接沿用原生的自带密钥费用字段。
+- **T3 Code**：通过只读会话映射表精准识别通过 T3 入口发起的会话，按原生与 T3 分流标注，绝不重复计数。
+
+### 严密指标口径与交互诊断
+
+- **统一 Token 统计口径**：严格区分累加型日志（Antigravity、Claude Code、Pi）与包含型日志（Codex），统一计算总消耗（含缓存输入与思考输出），避免跨平台数据失真。
+- **真实时间分桶趋势**：支持近 1 小时（按分钟）、近 1 天（按 10 分钟）、近 7 天与近 30 天（按天）的真实分桶，折线对空窗断点诚实呈现，不伪造插值。
+- **速度与缓存深度拆解**：将输出速率明确拆分为纯生成速率（OTPS）与端到端速率（E2E）；统计 9 档轮间间隔（30 秒以内至 1 小时以上）与提示词缓存命中率的衰减曲线，并自动排除首轮与上下文压缩轮次。
+- **年度活跃与会话下钻**：提供 52 周全年活动热力图（支持按天、按周与累计总量切换）、24 小时吞吐热力图、子智能体嵌套展开以及全图表独立放大弹窗。
+
+### 轻量常驻与准实时同步
+
+- **3 秒轻量变更探测**：页面处于前台可见状态时，每 3 秒请求一次约 100 字节的版本接口；仅当本地日志确实产生新调用时才自动拉取最新快照并局部刷新，空闲时零重绘，页面切到后台即暂停检测。
+- **常驻低内存流式解析**：全部 4 套 JSONL 解析器均采用分块有界流式读取机制，即使面对超过 600 MB、单行包含超长上下文压缩记录的日志文件，也能在数百毫秒内完成解析且解析峰值堆内存控制在 2 MB 以内。
+- **增量 SQLite 本地缓存**：基于文件路径、修改时间与字节大小做增量索引，结合内存单飞并发缓存，避免重复扫描历史日志。
+
+### 零外网依赖与外置主题扩展
+
+- **零第三方运行时依赖**：直接运行在 Python 3.10 及以上版本标准库之上，无需安装第三方 Python 包，也无需 Node 构建环境。
+- **纯本地静态资源**：前端页面不加载任何外部 CDN、字体或远程脚本，静态样式全部本地内联，并配合服务端动态计算的 SHA-256 内容安全策略（CSP）。
+- **无侵入自定义主题**：无需修改源码或执行打包脚本，将壁纸图片与配置文件放入本机主题目录即可扩展个人或团队专属风格，详见 [自定义主题指南](docs/CUSTOM_THEMES.md)。
+
+## 隐私与只读安全设计
+
+Agent Confluo 严格遵循「只读观察、绝不干扰运行中智能体」的工程原则，完整安全模型可查阅 [SECURITY.md](SECURITY.md)。
+
+1. **第三方目录零副作用**：拒绝跟踪授权目录之外的符号链接；读取第三方 SQLite 数据库时，会先将只读副本拷贝至权限为 `0700` 的隔离临时目录再启用 `PRAGMA query_only=ON` 查询，不会在第三方应用目录中留下锁文件或写事务日志。
+2. **零凭证接触**：绝不读取任何身份认证文件、OAuth 令牌、浏览器 Cookie、系统钥匙串或环境变量中的 API 密钥。
+3. **无后台额度轮询**：看板不会在后台定时请求任何厂商的额度接口。Codex 订阅额度直接从本地日志读取，全程零网络调用；Antigravity 订阅额度同步**需本机预先安装官方 `agy` 命令行工具**，默认仅在打开页面且距上次同步超过 15 分钟时，或手动点击「同步额度」时触发（也可切换为「活跃 10 分钟」或「仅手动」）。若未安装 `agy`，本地日志遥测与图表分析仍可完整运行。
+4. **仅限本机回环访问**：服务端拒绝绑定任何非回环网卡地址，并在接口层校验绑定端口一致的 `Host`、同源 `Origin`、`Sec-Fetch-Site` 与自定义请求头，防范跨站与 DNS 重绑定攻击。
+
+## 快速开始
+
+### 环境要求
+
+- Python 3.10 或更高版本（零外部第三方包依赖）
+- 现代桌面浏览器（Chrome、Safari、Edge 或 Firefox）
+
+### 一行安装为全局命令（推荐）
+
+使用 `uv` 或 `pipx` 安装后，可在电脑任意目录直接输入 `agent-confluo`（或简写 `confluo`）启动看板，自动读取本机日志并打开 `http://127.0.0.1:7890`：
+
+```bash
+# 使用 uv 安装（推荐）
+uv tool install git+https://github.com/biubiumoli/agent-confluo
+
+# 或使用 pipx 安装
+pipx install git+https://github.com/biubiumoli/agent-confluo
+
+# 任意目录直接启动
+agent-confluo
+# 或使用简写命令
+confluo
+```
+
+### 一行免安装直接试跑
+
+如果只想快速体验，不希望写入全局环境，可使用 `uvx` 一行命令临时运行：
+
+```bash
+uvx --from git+https://github.com/biubiumoli/agent-confluo agent-confluo
+```
+
+### 源码克隆运行
+
+```bash
+git clone https://github.com/biubiumoli/agent-confluo.git
+cd agent-confluo
+
+# 方式一：本地安装为全局命令
+pip install -e .
+agent-confluo
+
+# 方式二：零安装直接运行模块
+python3 -m agent_confluo
+```
+
+### 纯演示模式
+
+如果本机尚未产生智能体日志，或希望先用合成数据体验全部图表与主题，可附加 `--demo` 参数（不读取任何本机磁盘日志）：
+
+```bash
+agent-confluo --demo
+# 或源码目录内运行
+python3 -m agent_confluo --demo
+```
+
+## 命令行参数
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--port` | `7890` | 本地回环服务端口，设为 `0` 时自动分配空闲端口 |
+| `--host` | `127.0.0.1` | 绑定地址，仅允许 `127.0.0.1`、`localhost` 或 `::1` |
+| `--demo` | 关闭 | 启用 100% 合成的五平台演示数据集，不读取磁盘日志 |
+| `--no-open` | 关闭 | 启动后不自动打开系统默认浏览器 |
+| `--sync-quota` | 关闭 | 启动时执行一次受冷却保护的 `agy usage --json` 额度同步（需安装官方 `agy` 命令行工具） |
+| `--themes-dir` | 用户配置目录 | 指定外置自定义主题目录，也可通过环境变量 `AGENT_CONFLUO_THEMES_DIR` 配置 |
+| `--version` | 无 | 输出当前版本号并退出 |
+
+<details>
+<summary>查看各平台默认探测路径与本地缓存位置</summary>
+
+| 项目 | 默认路径 |
+| :--- | :--- |
+| Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 |
+| Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` |
+| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话文件 |
+| Pi Coding Agent 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件 |
+| T3 Code 归因库 | `<T3_HOME>/userdata/statev2.sqlite` |
+| 本地增量索引缓存 | macOS 与 Linux：`~/.cache/agent-confluo/index.sqlite`；Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
+| 外置主题默认目录 | macOS 与 Linux：`~/.config/agent-confluo/themes/`；Windows：`%APPDATA%\agent-confluo\themes\` |
+
+</details>
+
+## 运行测试
+
+项目内置完整的单元测试套件，所有用例均在隔离的临时合成夹具上运行，不依赖或触碰你的真实日志：
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+测试覆盖全部 5 套平台解析器、流式分片去重、累加与包含型 Token 口径校验、T3 归因与撤销、逐项汇总核对、SQLite 只读隔离与归属校验、演示模式一致性、命令行异常处理以及本地回环安全边界。
+
+## 参与贡献与开源协议
+
+欢迎提交问题反馈或改进建议，请参阅 [贡献指南](CONTRIBUTING.md)。
+
+本项目基于 [MIT 协议](LICENSE) 开源，前端内联样式的第三方许可证声明详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
