@@ -1,0 +1,169 @@
+<div align="center">
+
+# Agent Confluo
+
+**Local-First Multi-Agent Telemetry Dashboard**
+
+[简体中文](README.md) | English
+
+*Confluo* (Latin: "flowing together") unifies local execution logs from **Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code** into a single strictly read-only, zero-dependency, zero-external-network observability dashboard.
+
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Stdlib%20Only-16a34a?style=flat-square)](#quick-start)
+[![Local Only](https://img.shields.io/badge/Privacy-127.0.0.1%20Air--Gapped-0ea5e9?style=flat-square)](#privacy-and-read-only-architecture)
+[![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
+
+</div>
+
+![Agent Confluo Day Art Overview](docs/screenshots/demo_a1_cat.png)
+
+> Note: Every screenshot in this document is captured strictly in `--demo` mode using 100% synthetic data. No personal logs or account details are included in this repository.
+
+## Interface and Theme Showcase
+
+Agent Confluo ships with 20 built-in themes, including 8 original illustrated art themes and 12 day/night minimalist palettes, with 0% to 100% card transparency controls and `Cover` / `Contain` backdrop fitting.
+
+| Starlight Atlas (Night Art) | Sunlit Pomegranate (Minimalist Day) |
+| :---: | :---: |
+| ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/demo_a3_starlight.png) | ![Agent Confluo Sunlit Pomegranate Minimalist Day Theme](docs/screenshots/demo_k2d_day.png) |
+| **Per-Model Speed, Multi-Axis Diagnostics, and Session Drill-Down (Vinyl Jazz Cat)** | **Single-Session Turn-by-Turn Cache Decay and Gap Zoom Modal** |
+| ![Agent Confluo Models and Diagnostics](docs/screenshots/demo_a4_jazzcat.png) | ![Agent Confluo Session Zoom Modal](docs/screenshots/demo_session_zoom.png) |
+
+## Core Features
+
+### Multi-Platform Discovery and Unified Telemetry
+
+Automatically detects installed coding agents on startup and cleanly hides uninstalled platforms so the dashboard never displays empty placeholder cards.
+
+- **Antigravity**: Parses session transcripts and summary metadata to surface native Time to First Token (TTFT), generation speed, reasoning output, and tool execution traces.
+- **Codex**: Streams large rollout logs efficiently and reads subscription quota snapshots directly from local disk logs without making network calls.
+- **Claude Code**: Deduplicates streaming chunks by message identifier, isolates sidechain subagents from main sessions, and supports passive status-line quota snapshots.
+- **Pi Coding Agent**: Parses local session logs and preserves native bring-your-own-key cost figures.
+- **T3 Code**: Maps sessions initiated through T3 via a read-only attribution table, tagging Native versus T3 usage cleanly without ever double-counting.
+
+### Reconciled Metrics and Interactive Diagnostics
+
+- **Unified Token Accounting**: Faithfully reconciles additive schemas (Antigravity, Claude Code, Pi) and inclusive schemas (Codex) into one consistent Total Token definition covering cached input and reasoning output.
+- **True Time-Bucketed Trends**: Buckets activity accurately across 1 hour (per minute), 1 day (per 10 minutes), 7 days, and 30 days (daily), rendering honest gaps during idle periods without synthetic interpolation.
+- **Speed and Cache Decay Decomposition**: Separates pure Output Tokens Per Second (OTPS) from End-to-End speed (E2E), and tracks prompt-cache hit rates across 9 inter-turn gap intervals (from under 30 seconds to over 1 hour), excluding first and compaction turns.
+- **Annual Activity and Session Drill-Down**: Includes a 52-week annual heatmap (daily, weekly, and cumulative views), a 24-hour throughput heatmap, nested subagent inspection, and full-screen interactive zoom modals for every chart.
+
+### Lightweight Background Daemon and Near-Real-Time Sync
+
+- **3-Second Lightweight Change Detection**: While the dashboard tab is visible, a ~100-byte version endpoint checks local file changes every 3 seconds and refreshes the UI only when new calls arrive (zero idle redraws, paused automatically when the tab is hidden).
+- **Bounded-Memory Streaming Parsers**: All 4 JSONL parsers use chunked bounded-line streaming, parsing 600+ MB log files containing oversized single-line compaction payloads in hundreds of milliseconds with under 2 MB of peak parser heap.
+- **Incremental Local SQLite Cache**: Indexes files incrementally by path, modification timestamp, and byte size, paired with single-flight in-memory snapshot caching to eliminate redundant disk scans.
+
+### Air-Gapped Frontend and External Custom Themes
+
+- **Zero Runtime Dependencies**: Runs directly on Python 3.10+ standard library with zero third-party Python packages and zero Node.js build steps.
+- **100% Local Static Assets**: Loads zero external CDNs, fonts, or remote scripts; static CSS is inlined locally and protected by a dynamically hashed SHA-256 Content Security Policy (CSP).
+- **Non-Invasive Custom Themes**: Drop personal wallpapers, palettes, or private theme packs into your local themes directory without modifying source code or running build scripts. See the [Custom Local Themes Guide](docs/CUSTOM_THEMES.en.md).
+
+## Privacy and Read-Only Architecture
+
+Agent Confluo observes local coding-agent logs strictly read-only without interfering with running agents. See [SECURITY.md](SECURITY.md) for the complete threat model.
+
+1. **Zero Side Effects on Third-Party Directories**: Rejects symlinks outside authorized roots and copies third-party SQLite databases into an isolated `0700` temporary directory with `PRAGMA query_only=ON`, preventing lock contention or stray `-wal` / `-shm` files in third-party app directories.
+2. **Zero Credential Access**: Never reads authentication files, OAuth tokens, browser cookies, OS keychains, or environment API keys.
+3. **No Background Quota Polling**: Never runs background timers against provider quota APIs. Codex limits are read purely from local disk logs with zero network traffic. Antigravity quota sync **requires installing the official `agy` CLI** and runs only on dashboard open past a 15-minute cooldown or when clicking manual sync (configurable to 10-minute active cooldown or manual-only). Without `agy`, all local log telemetry still works completely.
+4. **Loopback-Only Hardened HTTP Server**: Refuses non-loopback bind addresses and enforces exact-port `Host` checks, same-origin `Origin` and `Sec-Fetch-Site` validation, and custom CSRF headers.
+
+## Quick Start
+
+### Requirements
+
+- Python 3.10 or higher (zero third-party package dependencies)
+- A modern desktop browser (Chrome, Safari, Edge, or Firefox)
+
+### Install as a Global CLI Command (Recommended)
+
+Install with `uv` or `pipx` to launch `agent-confluo` (or the shorthand `confluo`) from any directory and open `http://127.0.0.1:7890`:
+
+```bash
+# Install with uv (recommended)
+uv tool install git+https://github.com/biubiumoli/agent-confluo
+
+# Or install with pipx
+pipx install git+https://github.com/biubiumoli/agent-confluo
+
+# Launch from any directory
+agent-confluo
+# Or use the shorthand alias
+confluo
+```
+
+### Run Instantly Without Installing
+
+Try the dashboard immediately in an isolated environment using `uvx`:
+
+```bash
+uvx --from git+https://github.com/biubiumoli/agent-confluo agent-confluo
+```
+
+### Run from Source
+
+```bash
+git clone https://github.com/biubiumoli/agent-confluo.git
+cd agent-confluo
+
+# Option 1: Install editable CLI command
+pip install -e .
+agent-confluo
+
+# Option 2: Run directly without installation
+python3 -m agent_confluo
+```
+
+### Pure Demo Mode
+
+Preview the full dashboard using 100% synthetic data without reading any local agent logs:
+
+```bash
+agent-confluo --demo
+# Or from source
+python3 -m agent_confluo --demo
+```
+
+## CLI Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--port` | `7890` | Local loopback HTTP port (`0` selects an ephemeral free port) |
+| `--host` | `127.0.0.1` | Loopback bind address (`127.0.0.1`, `localhost`, or `::1` only) |
+| `--demo` | Off | Serve the 100% synthetic 5-platform demo dataset without reading disk logs |
+| `--no-open` | Off | Start the local server without automatically opening a browser tab |
+| `--sync-quota` | Off | Run one cooldown-guarded `agy usage --json` sync at startup (requires official `agy` CLI) |
+| `--themes-dir` | User config dir | Override external custom themes directory (also reads `AGENT_CONFLUO_THEMES_DIR`) |
+| `--version` | None | Print the installed version and exit |
+
+<details>
+<summary>Default platform discovery paths and local cache locations</summary>
+
+| Component | Default Path |
+| :--- | :--- |
+| Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database |
+| Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` |
+| Claude Code logs | JSONL session files under `~/.claude/projects/` |
+| Pi Coding Agent logs | JSONL session files under `~/.pi/agent/sessions/` |
+| T3 Code attribution | `<T3_HOME>/userdata/statev2.sqlite` |
+| Incremental SQLite cache | macOS and Linux: `~/.cache/agent-confluo/index.sqlite`; Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
+| External themes directory | macOS and Linux: `~/.config/agent-confluo/themes/`; Windows: `%APPDATA%\agent-confluo\themes\` |
+
+</details>
+
+## Running Tests
+
+All unit tests run against isolated temporary synthetic fixtures without touching real user logs:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The test suite verifies all 5 platform parsers, streaming chunk deduplication, additive versus inclusive token math, T3 attribution and revocation, digit-for-digit metric reconciliation, SQLite read-only isolation and ownership guards, demo parity, CLI error handling, and loopback security boundaries.
+
+## Contributing and License
+
+Issues and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
+
+Licensed under the [MIT License](LICENSE). Third-party embedded CSS license notices are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

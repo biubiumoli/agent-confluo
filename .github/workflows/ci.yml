@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit test suite
+        run: python -m unittest discover -s tests -v
+
+  package-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - name: Clean wheel install & CLI smoke test outside repo
+        run: |
+          python -m venv /tmp/confluo-smoke
+          /tmp/confluo-smoke/bin/pip install --no-deps dist/*.whl
+          cd /tmp
+          /tmp/confluo-smoke/bin/agent-confluo --version
+          /tmp/confluo-smoke/bin/confluo --version
+          /tmp/confluo-smoke/bin/python -c "
+          import http.client, threading
+          from agent_confluo.server import create_server
+          srv, _ = create_server(host='127.0.0.1', port=0, demo=True)
+          port = srv.server_address[1]
+          t = threading.Thread(target=srv.serve_forever, daemon=True)
+          t.start()
+          try:
+              conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+              conn.request('GET', '/', headers={'Host': f'127.0.0.1:{port}'})
+              resp = conn.getresponse()
+              body = resp.read()
+              assert resp.status == 200, resp.status
+              assert b'Agent Confluo' in body and b'<style id=\"tw-static\">' in body
+              assert 'sha256-' in (resp.getheader('Content-Security-Policy') or '')
+          finally:
+              srv.shutdown()
+              srv.server_close()
+          print('Wheel smoke test passed!')
+          "

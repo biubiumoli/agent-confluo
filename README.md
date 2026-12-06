@@ -4,6 +4,8 @@
 
 **多平台 AI 编程智能体本地遥测看板**
 
+简体中文 | [English](README.en.md)
+
 *Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
