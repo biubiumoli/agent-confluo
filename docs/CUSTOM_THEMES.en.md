@@ -58,7 +58,7 @@ External themes support two zero-build formats:
 | `tip` | No | Hover tooltip description (max 120 characters) |
 | `tipEn` | No | Optional English tooltip description shown when the UI is in English (max 160 characters) |
 | `bg` or `bgImage` | No | Relative image path (such as `"bg.webp"`) or inline PNG, JPEG, or WebP Data URL |
-| `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, or `"bubbles"` (defaults to `"none"`) |
+| `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, `"bubbles"`, `"stars"`, `"dandelions"`, or `"butterflies"` (defaults to `"none"`) |
 | `colors` | No | Optional overrides for theme color tokens (validated `#hex`, `rgb()`, or `rgba()` values only) |
 | `stickers` | No | Optional decorative card-edge stickers placed in whitelisted slots |
 

@@ -35,7 +35,7 @@ _SAFE_DATA_IMG_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9
 _MAX_JSON_BYTES = 16 * 1024 * 1024  # allow standalone single-file packs with embedded base64 art
 _MAX_ASSET_BYTES = 12 * 1024 * 1024
 _STICKER_SLOTS = frozenset({"qo", "ac", "ov", "pl", "mo", "dg", "se"})
-_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars"})
+_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars", "dandelions", "butterflies"})
 
 _DAY_DEFAULTS: dict[str, Any] = {
     "mode": "day",

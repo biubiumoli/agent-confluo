@@ -992,6 +992,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
                         "tipEn": "Golden evening watercolor palette",
                         "mode": "day",
                         "bg": "bg.png",
+                        "effect": "dandelions",
                         "colors": {"c": "#2b7fff", "a": "red; background:url(http://evil.com)"},
                         "stickers": {
                             "qo": [{"src": "stickers/icon.png", "top": -18, "right": 32, "height": 34}],
@@ -1008,6 +1009,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(th["id"], "my_sunset")
             self.assertEqual(th["nameEn"], "Warm Sunset")
             self.assertEqual(th["tipEn"], "Golden evening watercolor palette")
+            self.assertEqual(th["effect"], "dandelions")
             self.assertEqual(th["bgUrl"], "/api/themes/asset/my_sunset/bg.png")
             self.assertEqual(th["c"], "#2b7fff")
             # Malicious CSS color injection rejected (fell back to safe default)

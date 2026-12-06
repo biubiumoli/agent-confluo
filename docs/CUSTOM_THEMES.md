@@ -58,7 +58,7 @@ Agent Confluo 支持在开源主仓库之外加载本地自定义主题包，无
 | `tip` | 否 | 鼠标悬停主题按钮时显示的简介文字，最长 120 字符 |
 | `tipEn` | 否 | 英文界面下显示的可选英文简介，最长 160 字符 |
 | `bg` 或 `bgImage` | 否 | 相对路径图片（如 `"bg.webp"`）或 PNG、JPEG、WebP 的内联 Data URL |
-| `effect` | 否 | 可选纯 CSS 氛围动效，支持 `"none"`（无）、`"snow"`（落雪）或 `"bubbles"`（气泡），默认 `"none"` |
+| `effect` | 否 | 可选纯 CSS 氛围动效，支持 `"none"`（无）、`"snow"`（落雪）、`"bubbles"`（气泡）、`"stars"`（星光）、`"dandelions"`（蒲公英）或 `"butterflies"`（蝴蝶），默认 `"none"` |
 | `colors` | 否 | 按需覆盖默认配色参数，仅允许合法的十六进制色值或 `rgb()`、`rgba()` 颜色函数 |
 | `stickers` | 否 | 卡片边缘装饰贴纸，按安全槽位声明图片与坐标 |
 
