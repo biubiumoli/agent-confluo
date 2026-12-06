@@ -15,19 +15,19 @@
 
 </div>
 
-![Agent Confluo Day Art Overview](docs/screenshots/demo_a1_cat.png)
+![Agent Confluo Day Art Overview](docs/screenshots/en/demo_a1_cat.png)
 
 > Note: Every screenshot in this document is captured strictly in `--demo` mode using 100% synthetic data. No personal logs or account details are included in this repository.
 
 ## Interface and Theme Showcase
 
-Agent Confluo ships with 20 built-in themes, including 8 original illustrated art themes and 12 day/night minimalist palettes, with 0% to 100% card transparency controls and `Cover` / `Contain` backdrop fitting.
+Agent Confluo ships with 20 built-in themes (8 original illustrated art themes and 12 day/night minimalist palettes), 0% to 100% card transparency controls, `Cover` / `Contain` backdrop fitting, and built-in English / Chinese (`中 / EN`) UI switching that automatically follows your browser language.
 
 | Starlight Atlas (Night Art) | Sunlit Pomegranate (Minimalist Day) |
 | :---: | :---: |
-| ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/demo_a3_starlight.png) | ![Agent Confluo Sunlit Pomegranate Minimalist Day Theme](docs/screenshots/demo_k2d_day.png) |
+| ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/en/demo_a3_starlight.png) | ![Agent Confluo Sunlit Pomegranate Minimalist Day Theme](docs/screenshots/en/demo_k2d_day.png) |
 | **Per-Model Speed, Multi-Axis Diagnostics, and Session Drill-Down (Vinyl Jazz Cat)** | **Single-Session Turn-by-Turn Cache Decay and Gap Zoom Modal** |
-| ![Agent Confluo Models and Diagnostics](docs/screenshots/demo_a4_jazzcat.png) | ![Agent Confluo Session Zoom Modal](docs/screenshots/demo_session_zoom.png) |
+| ![Agent Confluo Models and Diagnostics](docs/screenshots/en/demo_a4_jazzcat.png) | ![Agent Confluo Session Zoom Modal](docs/screenshots/en/demo_session_zoom.png) |
 
 ## Core Features
 

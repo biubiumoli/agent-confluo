@@ -302,6 +302,10 @@ def _normalize_theme_doc(
         effect = "none"
 
     tip = str(raw.get("tip") or f"自定义本地主题 · {name}").strip()[:120]
+    raw_name_en = raw.get("nameEn") or raw.get("name_en")
+    name_en = str(raw_name_en).strip()[:32] if isinstance(raw_name_en, str) and raw_name_en.strip() else ""
+    raw_tip_en = raw.get("tipEn") or raw.get("tip_en")
+    tip_en = str(raw_tip_en).strip()[:160] if isinstance(raw_tip_en, str) and raw_tip_en.strip() else ""
     swatches_raw = raw.get("sw")
     sw: list[str] = []
     if isinstance(swatches_raw, list):
@@ -312,7 +316,7 @@ def _normalize_theme_doc(
     if len(sw) < 3:
         sw = [base["sfHex"], base["c"], base["a"]]
 
-    return {
+    out: dict[str, Any] = {
         **base,
         "id": tid,
         "grp": grp,
@@ -327,6 +331,11 @@ def _normalize_theme_doc(
         "stickers": stickers,
         "effect": effect,
     }
+    if name_en:
+        out["nameEn"] = name_en
+    if tip_en:
+        out["tipEn"] = tip_en
+    return out
 
 
 def load_external_themes(themes_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Path]]:

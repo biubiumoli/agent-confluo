@@ -52,9 +52,11 @@ External themes support two zero-build formats:
 | :--- | :---: | :--- |
 | `id` | No | Unique identifier (defaults to folder or filename); allows `A-Z`, `a-z`, `0-9`, `_`, and `-` up to 32 characters |
 | `name` | Yes | Display label in the theme bar (recommended 2 to 12 characters, max 24) |
+| `nameEn` | No | Optional English display label shown when the UI is in English (max 32 characters; falls back to `name`) |
 | `mode` | No | `"day"` (light card base) or `"night"` (dark card base), defaults to `"day"`; controls high-contrast defaults and text legibility halos |
 | `grp` | No | Group tab: `"art"`, `"day"`, or `"night"` (defaults to `"art"` when artwork is present, otherwise matches `mode`) |
 | `tip` | No | Hover tooltip description (max 120 characters) |
+| `tipEn` | No | Optional English tooltip description shown when the UI is in English (max 160 characters) |
 | `bg` or `bgImage` | No | Relative image path (such as `"bg.webp"`) or inline PNG, JPEG, or WebP Data URL |
 | `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, or `"bubbles"` (defaults to `"none"`) |
 | `colors` | No | Optional overrides for theme color tokens (validated `#hex`, `rgb()`, or `rgba()` values only) |

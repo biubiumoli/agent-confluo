@@ -988,6 +988,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
                     {
                         "id": "my_sunset",
                         "name": "落日余晖",
+                        "nameEn": "Warm Sunset",
+                        "tipEn": "Golden evening watercolor palette",
                         "mode": "day",
                         "bg": "bg.png",
                         "colors": {"c": "#2b7fff", "a": "red; background:url(http://evil.com)"},
@@ -1004,6 +1006,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(len(themes), 1)
             th = themes[0]
             self.assertEqual(th["id"], "my_sunset")
+            self.assertEqual(th["nameEn"], "Warm Sunset")
+            self.assertEqual(th["tipEn"], "Golden evening watercolor palette")
             self.assertEqual(th["bgUrl"], "/api/themes/asset/my_sunset/bg.png")
             self.assertEqual(th["c"], "#2b7fff")
             # Malicious CSS color injection rejected (fell back to safe default)
@@ -1046,6 +1050,13 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 # Spoofed SVG & path traversal must return 404
                 self.assertEqual(_get("/api/themes/asset/my_sunset/evil.png")[0], 404)
                 self.assertEqual(_get("/api/themes/asset/my_sunset/../theme.json")[0], 404)
+
+                # Built-in EN/ZH language switcher and bilingual Q_TIPS present in rendered HTML
+                st_idx, _, b_idx = _get("/")
+                self.assertEqual(st_idx, 200)
+                self.assertIn(b'id="lang-bar"', b_idx)
+                self.assertIn(b"function syncStaticI18n()", b_idx)
+                self.assertIn(b"const Q_TIPS_EN =", b_idx)
             finally:
                 srv.shutdown()
                 srv.server_close()
