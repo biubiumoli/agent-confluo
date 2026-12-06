@@ -23,7 +23,7 @@ from .codex import (
     load_codex_titles,
     parse_codex_file,
 )
-from .pi_agent import default_pi_root, discover_pi_files, parse_pi_file
+from .pi_agent import default_pi_root, default_pi_sessions_dir, discover_pi_files, parse_pi_file
 from .t3_code import default_t3_db_paths, load_t3_session_map
 
 __all__ = [
@@ -32,6 +32,7 @@ __all__ = [
     "default_claude_root",
     "default_codex_home",
     "default_pi_root",
+    "default_pi_sessions_dir",
     "default_t3_db_paths",
     "discover_agy_files",
     "discover_claude_files",

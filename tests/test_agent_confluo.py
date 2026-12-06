@@ -1061,6 +1061,282 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_claude_pi_t3_realworld_schemas_and_edge_cases(self) -> None:
+        """Exhaustive upstream schema & edge-case tests for Claude Code, Pi, and T3 Code."""
+        import os
+        from unittest import mock
+
+        from agent_confluo.parsers.claude_code import load_claude_statusline_quota
+        from agent_confluo.parsers.pi_agent import discover_pi_files
+        from agent_confluo.parsers.t3_code import default_t3_db_paths
+        from agent_confluo.pricing import format_model_label, lookup_rate
+
+        now = time.time()
+        t0 = now - 2400
+        big_blob = "Y" * 350_000  # > 256 KB
+        cl_main_uuid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+        pi_t3_sid = "pi-custom-sess-99"
+
+        # 0. Model pricing & display labels for Claude 4.5 / 4.1 / Bedrock / Vertex + Pi multi-provider
+        self.assertEqual(format_model_label("claude-sonnet-4-5-20250929", "Claude Code")[0], "Claude Sonnet 4.5")
+        self.assertEqual(format_model_label("claude-haiku-4-5-20251001", "Claude Code")[0], "Claude Haiku 4.5")
+        self.assertEqual(lookup_rate("claude-haiku-4-5-20251001").input_per_1m, 1.0)
+        self.assertEqual(format_model_label("us.anthropic.claude-opus-4-6-v1:0", "Claude Code")[0], "Claude Opus 4.6")
+        self.assertEqual(lookup_rate("us.anthropic.claude-opus-4-6-v1:0").input_per_1m, 5.0)
+        self.assertEqual(format_model_label("claude-opus-4-1@20250805", "Claude Code")[0], "Claude Opus 4.1")
+        self.assertEqual(lookup_rate("claude-opus-4-1@20250805").input_per_1m, 15.0)
+        self.assertEqual(format_model_label("openai/gpt-5.4", "Pi"), ("Pi · GPT-5.4", "byok"))
+        self.assertEqual(format_model_label("google/gemini-2.5-pro", "Pi"), ("Pi · Gemini 2.5 Pro", "byok"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 1. Claude Code realistic main file + subagents/ folder + statusline 5h-only quota
+            cl_root = root / "claude"
+            proj_dir = cl_root / "projects" / "-Users-dev-myapp"
+            proj_dir.mkdir(parents=True)
+            cl_main = proj_dir / f"{cl_main_uuid}.jsonl"
+            cl_main_lines = [
+                # Noisy meta & slash-command lines must NOT hijack session title
+                json.dumps({"type": "user", "sessionId": cl_main_uuid, "isMeta": True, "timestamp": _iso(t0), "message": {"role": "user", "content": "<local-command-caveat>Caveat noise</local-command-caveat>"}}),
+                json.dumps({"type": "user", "sessionId": cl_main_uuid, "timestamp": _iso(t0 + 1), "message": {"role": "user", "content": "<command-name>/model</command-name><local-command-stdout>Switched model</local-command-stdout>"}}),
+                json.dumps({"type": "summary", "summary": "Summary Fallback Title"}),
+                json.dumps({"type": "user", "sessionId": cl_main_uuid, "timestamp": _iso(t0 + 2), "cwd": "/Users/dev/myapp", "message": {"role": "user", "content": "<system-reminder>ignore</system-reminder> Real prompt text"}}),
+                # Subagent progress echo MUST be ignored (no double counting)
+                json.dumps({"type": "progress", "sessionId": cl_main_uuid, "timestamp": _iso(t0 + 5), "message": {"id": "msg_progress_fake", "role": "assistant", "model": "claude-sonnet-4-5-20250929", "usage": {"input_tokens": 9999, "output_tokens": 999}}}),
+                # Streaming chunks without message.id sharing requestId + nested 5m/1h cache_creation TTL
+                json.dumps({"type": "assistant", "sessionId": cl_main_uuid, "requestId": "req_stream_01", "timestamp": _iso(t0 + 6), "message": {"role": "assistant", "model": "claude-sonnet-4-5-20250929", "usage": {"input_tokens": 1000, "cache_read_input_tokens": 20000, "cache_creation": {"ephemeral_5m_input_tokens": 1200, "ephemeral_1h_input_tokens": 800}, "output_tokens": 40}}}),
+                json.dumps({"type": "assistant", "sessionId": cl_main_uuid, "requestId": "req_stream_01", "timestamp": _iso(t0 + 10), "message": {"role": "assistant", "model": "claude-sonnet-4-5-20250929", "usage": {"input_tokens": 1000, "cache_read_input_tokens": 20000, "cache_creation": {"ephemeral_5m_input_tokens": 1200, "ephemeral_1h_input_tokens": 800}, "output_tokens": 350}, "content": [{"type": "text", "text": "done"}]}}),
+                # Inline isSidechain=true turn inside main file MUST NOT flip the main session into a subagent!
+                json.dumps({"type": "user", "sessionId": cl_main_uuid, "isSidechain": True, "timestamp": _iso(t0 + 20), "message": {"role": "user", "content": "/btw quick check"}}),
+                json.dumps({"type": "assistant", "sessionId": cl_main_uuid, "isSidechain": True, "timestamp": _iso(t0 + 24), "message": {"id": "msg_btw_1", "role": "assistant", "model": "claude-haiku-4-5-20251001", "usage": {"input_tokens": 400, "cache_read_input_tokens": 8000, "output_tokens": 120}, "content": [{"type": "text", "text": "quick answer"}]}}),
+                # Oversized (>256 KB) assistant Write tool_use line MUST preserve usage & tool cmd!
+                json.dumps({"type": "user", "sessionId": cl_main_uuid, "timestamp": _iso(t0 + 30), "message": {"role": "user", "content": "Write big file"}}),
+                (
+                    '{"type":"assistant","sessionId":"' + cl_main_uuid + '","timestamp":"' + _iso(t0 + 42) + '",'
+                    '"message":{"id":"msg_big_write","role":"assistant","model":"claude-opus-4-6",'
+                    '"content":[{"type":"tool_use","id":"toolu_1","name":"Write","input":{"content":"' + big_blob + '"}}],'
+                    '"usage":{"input_tokens":500,"cache_read_input_tokens":30000,"cache_creation_input_tokens":1500,"output_tokens":4200}}}'
+                ),
+                json.dumps({"type": "custom-title", "customTitle": "Pinned Claude Title"}),
+            ]
+            cl_main.write_text("\n".join(cl_main_lines) + "\n", encoding="utf-8")
+
+            # Nested subagents/ directory layout (modern Claude Code)
+            cl_sub = proj_dir / cl_main_uuid / "subagents" / "agent-7f9a1b2.jsonl"
+            cl_sub.parent.mkdir(parents=True)
+            cl_sub.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "isSidechain": True, "timestamp": _iso(t0 + 50), "message": {"role": "user", "content": "Explore parser"}}),
+                        json.dumps({"type": "assistant", "isSidechain": True, "timestamp": _iso(t0 + 56), "message": {"id": "msg_sub_1", "role": "assistant", "model": "claude-haiku-4-5-20251001", "usage": {"input_tokens": 300, "cache_read_input_tokens": 5000, "output_tokens": 180}, "content": [{"type": "tool_use", "name": "Grep"}]}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Passive statusLine 5h-only quota snapshot with remaining_percentage fallback
+            (cl_root / "statusline_quota.json").write_text(
+                json.dumps({"plan": "Claude Max", "rate_limits": {"five_hour": {"remaining_percentage": 68, "resets_at": int(now + 7200)}}}),
+                encoding="utf-8",
+            )
+            cl_q = load_claude_statusline_quota(cl_root, now_ts=now)
+            self.assertIsNotNone(cl_q)
+            assert cl_q is not None
+            self.assertIsNone(cl_q.w7d)
+            self.assertIsNotNone(cl_q.w5h)
+            self.assertEqual(cl_q.w5h.rem, 68)
+
+            cl_main_res = parse_claude_file(cl_main)
+            self.assertEqual(cl_main_res.session.session_id, cl_main_uuid)
+            self.assertEqual(cl_main_res.session.parent_session_id, "")  # inline sidechain MUST NOT hijack!
+            self.assertEqual(cl_main_res.session.title, "Pinned Claude Title")
+            self.assertEqual(len(cl_main_res.calls), 3)  # stream dedup + btw + oversized Write (progress ignored!)
+            self.assertEqual(cl_main_res.calls[0].cache_write_tokens, 2000)  # 1200 + 800 nested TTL
+            self.assertEqual(cl_main_res.calls[0].output_tokens, 350)
+            self.assertEqual(cl_main_res.calls[2].cmd, "Write")
+            self.assertEqual(cl_main_res.calls[2].output_tokens, 4200)
+            self.assertEqual(cl_main_res.calls[2].cache_read_tokens, 30000)
+            self.assertAlmostEqual(cl_main_res.calls[2].duration_sec or 0.0, 12.0, delta=0.2)
+
+            cl_sub_res = parse_claude_file(cl_sub)
+            self.assertEqual(cl_sub_res.session.session_id, "agent-7f9a1b2")
+            self.assertEqual(cl_sub_res.session.parent_session_id, cl_main_uuid)  # inferred from subagents/ parent!
+            self.assertEqual(cl_sub_res.session.role_label, "子代理")
+
+            # 2. Pi Coding Agent realistic schema + PI_CODING_AGENT_SESSION_DIR + oversized assistant + explicit reasoning + 0-tok error
+            pi_root = root / "pi"
+            pi_sess_dir = pi_root / "sessions"
+            (pi_sess_dir / "proj-a").mkdir(parents=True)
+            (pi_sess_dir / "proj-b").mkdir(parents=True)
+
+            pi_main = pi_sess_dir / "proj-a" / "2026-12-06T01-00-00Z_pi.jsonl"
+            pi_main_lines = [
+                json.dumps({"type": "session", "id": pi_t3_sid, "cwd": "/Users/dev/pi-app"}),
+                json.dumps({"type": "session_info", "name": "Pi Native Named Thread"}),
+                json.dumps({"type": "model_change", "provider": "openai", "modelId": "gpt-5.4"}),
+                json.dumps({"type": "message", "id": "u1", "timestamp": _iso(t0 + 100), "message": {"role": "user", "content": "Run analysis"}}),
+                # Zero-token API error MUST increment error_count without adding a bogus call!
+                json.dumps({"type": "message", "id": "e1", "timestamp": _iso(t0 + 102), "message": {"role": "assistant", "stopReason": "error", "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}}}),
+                # Assistant omitting msg.model -> inherits model_change + explicit usage.reasoning
+                json.dumps({"type": "message", "id": "a1", "timestamp": _iso(t0 + 108), "message": {"role": "assistant", "stopReason": "stop", "usage": {"input": 1500, "cacheRead": 12000, "cacheWrite": 0, "output": 800, "reasoning": 320, "cost": {"total": 0.15}}}}),
+                # Oversized (>256 KB) Pi assistant write toolCall MUST preserve tokens + native cost + tool cmd!
+                json.dumps({"type": "message", "id": "u2", "timestamp": _iso(t0 + 120), "message": {"role": "user", "content": "Write module"}}),
+                (
+                    '{"type":"message","id":"a2","timestamp":"' + _iso(t0 + 131) + '","message":{"role":"assistant",'
+                    '"content":[{"type":"toolCall","id":"c1","name":"write","arguments":{"content":"' + big_blob + '"}}],'
+                    '"model":"anthropic/claude-sonnet-4-6","usage":{"input":2000,"cacheRead":25000,"cacheWrite":1000,"output":3600,"reasoning":450,"cost":{"total":0.88}},"stopReason":"toolUse"}}'
+                ),
+            ]
+            pi_main.write_text("\n".join(pi_main_lines) + "\n", encoding="utf-8")
+
+            # Two generic nested `session.jsonl` files without session header MUST NOT collide on session_id!
+            pi_gen_a = pi_sess_dir / "proj-a" / "session.jsonl"
+            pi_gen_b = pi_sess_dir / "proj-b" / "session.jsonl"
+            pi_gen_payload = json.dumps({"type": "message", "id": "g1", "timestamp": _iso(t0 + 200), "message": {"role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input": 100, "cacheRead": 0, "output": 50}}}) + "\n"
+            pi_gen_a.write_text(pi_gen_payload, encoding="utf-8")
+            pi_gen_b.write_text(pi_gen_payload, encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"PI_CODING_AGENT_SESSION_DIR": str(pi_sess_dir)}):
+                self.assertEqual(len(discover_pi_files()), 3)
+
+            pi_main_res = parse_pi_file(pi_main)
+            self.assertEqual(pi_main_res.session.title, "Pi Native Named Thread")
+            self.assertEqual(pi_main_res.error_count, 1)  # 0-token API error counted!
+            self.assertEqual(len(pi_main_res.calls), 2)
+            self.assertEqual(pi_main_res.calls[0].model_display, "Pi · GPT-5.4")
+            self.assertEqual(pi_main_res.calls[0].reasoning_tokens, 320)  # explicit usage.reasoning!
+            self.assertEqual(pi_main_res.calls[1].cmd, "write")
+            self.assertEqual(pi_main_res.calls[1].output_tokens, 3600)
+            self.assertEqual(pi_main_res.calls[1].reasoning_tokens, 450)
+            self.assertAlmostEqual(pi_main_res.calls[1].native_cost_usd or 0.0, 0.88)
+            self.assertAlmostEqual(pi_main_res.calls[1].duration_sec or 0.0, 11.0, delta=0.2)
+
+            self.assertNotEqual(parse_pi_file(pi_gen_a).session.session_id, parse_pi_file(pi_gen_b).session.session_id)
+
+            # 3. T3 Code v2 normalized projection tables (join thread_id -> title + JSON resume_cursor) & legacy state.sqlite fallback
+            t3_home = root / "t3_home"
+            t3_ud = t3_home / "userdata"
+            t3_ud.mkdir(parents=True)
+            t3_v1 = t3_ud / "state.sqlite"
+            con_v1 = sqlite3.connect(str(t3_v1))
+            con_v1.execute("CREATE TABLE threads (id TEXT, external_session_id TEXT, title TEXT)")
+            con_v1.execute("INSERT INTO threads VALUES ('legacy-1', ?, 'Legacy V1 Title')", (cl_main_uuid,))
+            con_v1.commit()
+            con_v1.close()
+
+            with mock.patch.dict(os.environ, {"T3CODE_HOME": str(t3_home)}, clear=False):
+                v1_paths = [p for p in default_t3_db_paths() if p.is_relative_to(t3_home)]
+                self.assertEqual(v1_paths, [t3_v1])
+
+            t3_v2 = t3_ud / "statev2.sqlite"
+            con_v2 = sqlite3.connect(str(t3_v2))
+            con_v2.execute("PRAGMA journal_mode=WAL")
+            con_v2.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, model TEXT)")
+            con_v2.execute(
+                "CREATE TABLE orchestration_v2_projection_provider_sessions "
+                "(id TEXT, thread_id TEXT, provider TEXT, provider_session_id TEXT, resume_cursor_json TEXT)"
+            )
+            con_v2.execute("CREATE TABLE orchestration_v2_events (id TEXT, thread_id TEXT, payload_json TEXT)")
+            con_v2.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-cl-1', 'T3 Joined Claude Thread', 'claude-opus-4-6')")
+            con_v2.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-pi-1', 'T3 Joined Pi Thread', 'gpt-5.4')")
+            con_v2.execute(
+                "INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('ps-1', 'th-cl-1', 'claude', '', ?)",
+                (json.dumps({"resume": {"sessionId": cl_main_uuid}}),),
+            )
+            con_v2.execute(
+                "INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('ps-2', 'th-pi-1', 'pi', ?, '{}')",
+                (pi_t3_sid,),
+            )
+            con_v2.execute(
+                "INSERT INTO orchestration_v2_events VALUES ('ev-1', 'th-ev-noise', ?)",
+                (json.dumps({"sessionId": "00000000-0000-0000-0000-000000000000"}),),
+            )
+            con_v2.commit()
+            con_v2.close()
+            for suffix in ("-wal", "-shm"):
+                side = t3_v2.with_name(t3_v2.name + suffix)
+                if side.exists():
+                    side.unlink()
+
+            # When statev2.sqlite exists in the same dir, state.sqlite MUST NOT be loaded alongside it!
+            with mock.patch.dict(os.environ, {"T3CODE_HOME": str(t3_home)}, clear=False):
+                v2_paths = [p for p in default_t3_db_paths() if p.is_relative_to(t3_home)]
+                self.assertEqual(v2_paths, [t3_v2])
+
+            before_t3_files = sorted(p.name for p in t3_ud.iterdir())
+            t3_det, t3_map = load_t3_session_map([t3_v2])
+            after_t3_files = sorted(p.name for p in t3_ud.iterdir())
+            self.assertTrue(t3_det)
+            self.assertEqual(before_t3_files, after_t3_files)  # ZERO -wal/-shm sidecars!
+            self.assertEqual(t3_map.get(cl_main_uuid), "T3 Joined Claude Thread")
+            self.assertEqual(t3_map.get(pi_t3_sid), "T3 Joined Pi Thread")
+            self.assertNotIn("00000000-0000-0000-0000-000000000000", t3_map)  # noisy events table skipped!
+
+            # 4. Full TelemetryStore + bidirectional T3 subagent retention across aux_changed syncs
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=root / "no_cdx",
+                claude_root=cl_root,
+                pi_root=pi_root,
+                t3_db_paths=[t3_v2],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertFalse(snap["installed"]["Antigravity"])
+            self.assertFalse(snap["installed"]["Codex"])
+            self.assertTrue(snap["installed"]["Claude Code"])
+            self.assertTrue(snap["installed"]["Pi"])
+            self.assertTrue(snap["installed"]["T3"])
+            # 3 main Claude calls + 1 subagent Claude call + 2 main Pi calls + 2 generic Pi calls = 8 calls
+            self.assertEqual(snap["kpi"]["calls"], 8)
+            cl_sess_list = [s for s in snap["sessions"] if s["pf"] == "Claude Code"]
+            self.assertEqual(len(cl_sess_list), 1)
+            self.assertEqual(cl_sess_list[0]["client"], "t3")
+            self.assertEqual(len(cl_sess_list[0]["children"]), 1)
+            self.assertEqual(cl_sess_list[0]["children"][0]["rawId"], "agent-7f9a1b2")
+
+            # Mutate T3 DB (adds another thread -> triggers aux_changed!): Claude subagent MUST STAY client='t3'!
+            time.sleep(0.02)
+            con_v2 = sqlite3.connect(str(t3_v2))
+            con_v2.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('th-extra', 'Another Thread', 'gpt-5.4')")
+            con_v2.commit()
+            con_v2.close()
+            store.sync()
+            snap_t3_only = build_live_snapshot(store, rng="7d", client="t3", now_ts=now)
+            # T3-only view must keep ALL 4 Claude calls (3 main + 1 subagent!) + 2 Pi calls = 6!
+            self.assertEqual(snap_t3_only["kpi"]["calls"], 6)
+
+            # Delete T3 DB -> BOTH main & subagent cleanly revoke to client='native' and installed['T3'] == False!
+            t3_v2.unlink()
+            for suffix in ("-wal", "-shm"):
+                side = t3_v2.with_name(t3_v2.name + suffix)
+                if side.exists():
+                    side.unlink()
+            store.sync()
+            snap_revoked = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertFalse(snap_revoked["installed"]["T3"])
+            self.assertTrue(all(s["client"] == "native" for s in snap_revoked["sessions"]))
+
+            # 5. Pi-only installation works cleanly with quotas == [] and zero errors
+            pi_only_store = TelemetryStore(
+                cache_dir=root / "cache_pi_only",
+                agy_root=root / "no_agy",
+                codex_root=root / "no_cdx",
+                claude_root=root / "no_cl",
+                pi_root=pi_root,
+                t3_db_paths=[],
+            )
+            pi_only_store.sync()
+            snap_pi = build_live_snapshot(pi_only_store, rng="7d", now_ts=now)
+            self.assertTrue(snap_pi["installed"]["Pi"])
+            self.assertFalse(snap_pi["installed"]["Claude Code"])
+            self.assertFalse(snap_pi["installed"]["T3"])
+            self.assertEqual(snap_pi["quotas"], [])
+            self.assertEqual(snap_pi["kpi"]["calls"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

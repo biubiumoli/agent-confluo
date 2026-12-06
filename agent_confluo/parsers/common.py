@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import math
 import os
 import re
@@ -143,6 +144,36 @@ def iter_jsonl_bounded(
         yield head_buf, bytes(tail_buf[-tail_keep:]), True
     elif buf:
         yield bytes(buf), b"", False
+
+
+def extract_json_object_after_key(buf: bytes, key: bytes, *, from_end: bool = True) -> dict[str, object] | None:
+    """Safely decode the balanced JSON object immediately following `"<key>":` in a bounded byte slice.
+
+    Designed for O(1)-memory oversized JSONL line tails/heads (e.g. extracting `"usage": {...}`
+    without parsing megabytes of embedded tool_use / base64 payloads).
+    """
+    if not buf or not key:
+        return None
+    needle = b'"' + key + b'"'
+    pos = buf.rfind(needle) if from_end else buf.find(needle)
+    while pos >= 0:
+        colon = buf.find(b":", pos + len(needle))
+        if colon >= 0:
+            brace = buf.find(b"{", colon + 1)
+            # Only accept whitespace between key, colon, and opening brace
+            if brace >= 0 and not buf[pos + len(needle) : colon].strip() and not buf[colon + 1 : brace].strip():
+                try:
+                    text = buf[brace:].decode("utf-8", errors="ignore")
+                    obj, _ = json.JSONDecoder().raw_decode(text)
+                    if isinstance(obj, dict):
+                        return obj
+                except (json.JSONDecodeError, ValueError):
+                    pass
+        if from_end:
+            pos = buf.rfind(needle, 0, pos)
+        else:
+            pos = buf.find(needle, pos + len(needle))
+    return None
 
 
 def is_safe_regular_file(path: Path, root: Path | None = None) -> bool:

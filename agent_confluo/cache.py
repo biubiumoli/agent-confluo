@@ -33,12 +33,13 @@ from .parsers import (
 from .parsers.antigravity import default_agy_root
 from .parsers.claude_code import default_claude_root
 from .parsers.codex import default_codex_home
-from .parsers.pi_agent import default_pi_root
+from .parsers.common import clean_title
+from .parsers.pi_agent import default_pi_sessions_dir
 from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 
@@ -265,7 +266,7 @@ class TelemetryStore:
             agy_base = (self.agy_root or default_agy_root()) / "brain"
             claude_base = (self.claude_root or default_claude_root()) / "projects"
             codex_root = self.codex_root or default_codex_home()
-            pi_base = (self.pi_root or default_pi_root()) / "sessions"
+            pi_base = default_pi_sessions_dir(self.pi_root)
             if self._root_unreadable(agy_base):
                 unreadable_pfs.add("Antigravity")
             if self._root_unreadable(claude_base):
@@ -397,33 +398,61 @@ class TelemetryStore:
                             (pid, cid, pid),
                         )
                         meta_updated += cur.rowcount
-                    # Reconcile T3 attribution bidirectionally (apply newly tagged AND revoke removed)
-                    cur_t3_sids = {
-                        str(r[0])
-                        for r in con.execute("SELECT session_id FROM sessions WHERE client = 't3'").fetchall()
-                    }
+                    # Reconcile T3 attribution bidirectionally (including subagent child sessions!)
+                    cur_t3_rows = [
+                        (str(r[0]), str(r[1]), str(r[2] or ""))
+                        for r in con.execute(
+                            "SELECT platform, session_id, parent_session_id FROM sessions WHERE client = 't3'"
+                        ).fetchall()
+                    ]
                     t3_lower = {k.lower() for k in t3_map}
-                    for t3_sid in t3_map:
-                        cur = con.execute(
-                            "UPDATE sessions SET client = 't3' WHERE LOWER(session_id) = ? AND client != 't3'",
-                            (t3_sid.lower(),),
-                        )
-                        if cur.rowcount:
-                            con.execute(
-                                "UPDATE calls SET client = 't3' WHERE LOWER(session_id) = ? AND client != 't3'",
-                                (t3_sid.lower(),),
-                            )
-                            meta_updated += cur.rowcount
-                    for stale_sid in cur_t3_sids:
-                        if stale_sid.lower() not in t3_lower:
+                    for t3_sid, t3_title in t3_map.items():
+                        t3_key = t3_sid.lower()
+                        matched_rows = [
+                            (str(r[0]), str(r[1]))
+                            for r in con.execute(
+                                """
+                                SELECT platform, session_id FROM sessions
+                                WHERE (LOWER(session_id) = ? OR LOWER(parent_session_id) = ?)
+                                  AND client != 't3'
+                                """,
+                                (t3_key, t3_key),
+                            ).fetchall()
+                        ]
+                        for mpf, msid in matched_rows:
                             cur = con.execute(
-                                "UPDATE sessions SET client = 'native' WHERE session_id = ? AND client = 't3'",
-                                (stale_sid,),
+                                "UPDATE sessions SET client = 't3' WHERE platform = ? AND session_id = ? AND client != 't3'",
+                                (mpf, msid),
                             )
                             if cur.rowcount:
                                 con.execute(
-                                    "UPDATE calls SET client = 'native' WHERE session_id = ? AND client = 't3'",
-                                    (stale_sid,),
+                                    "UPDATE calls SET client = 't3' WHERE platform = ? AND session_id = ? AND client != 't3'",
+                                    (mpf, msid),
+                                )
+                                meta_updated += cur.rowcount
+                        safe_t3_title = clean_title(t3_title, fallback="") if t3_title else ""
+                        if safe_t3_title:
+                            cur_t = con.execute(
+                                """
+                                UPDATE sessions
+                                SET title = ?
+                                WHERE LOWER(session_id) = ?
+                                  AND (title LIKE '%会话 %' OR title = '')
+                                  AND title != ?
+                                """,
+                                (safe_t3_title, t3_key, safe_t3_title),
+                            )
+                            meta_updated += cur_t.rowcount
+                    for stale_pf, stale_sid, stale_pid in cur_t3_rows:
+                        if stale_sid.lower() not in t3_lower and (not stale_pid or stale_pid.lower() not in t3_lower):
+                            cur = con.execute(
+                                "UPDATE sessions SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
+                                (stale_pf, stale_sid),
+                            )
+                            if cur.rowcount:
+                                con.execute(
+                                    "UPDATE calls SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
+                                    (stale_pf, stale_sid),
                                 )
                                 meta_updated += cur.rowcount
 

@@ -15,12 +15,38 @@ from typing import Any
 
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
-from .common import clean_title, format_reset_countdown, is_safe_regular_file, iter_jsonl_bounded, parse_ts, safe_int
+from .common import (
+    clean_title,
+    extract_json_object_after_key,
+    format_reset_countdown,
+    is_safe_regular_file,
+    iter_jsonl_bounded,
+    parse_ts,
+    safe_int,
+)
 
 _CL_LARGE_LINE = 262_144
+_CL_KEEP_BYTES = 4096
 _CL_TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 _CL_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
 _CL_SUBTYPE_RE = re.compile(rb'"subtype"\s*:\s*"([^"]+)"')
+_CL_SID_RE = re.compile(rb'"sessionId"\s*:\s*"([^"]+)"')
+_CL_CWD_RE = re.compile(rb'"cwd"\s*:\s*"([^"]+)"')
+_CL_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"]+)"')
+_CL_REQ_ID_RE = re.compile(rb'"requestId"\s*:\s*"([^"]+)"')
+_CL_MSG_ID_RE = re.compile(rb'"message"\s*:\s*\{.{0,512}?"id"\s*:\s*"([^"]+)"', re.S)
+_CL_ANTH_ID_RE = re.compile(rb'"id"\s*:\s*"(msg_[^"]+)"')
+_CL_TOOL_USE_RE = re.compile(rb'"type"\s*:\s*"tool_use"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
+_CL_IS_META_RE = re.compile(rb'"isMeta"\s*:\s*true\b')
+_CL_API_ERR_RE = re.compile(rb'"isApiErrorMessage"\s*:\s*true\b')
+_CL_NOISE_BLOCK_RE = re.compile(
+    r"<(?:local-command-caveat|local-command-stdout|local-command-stderr|"
+    r"command-name|command-message|command-args|system-reminder|"
+    r"ide_opened_file|ide_selection)>.*?</(?:local-command-caveat|local-command-stdout|"
+    r"local-command-stderr|command-name|command-message|command-args|system-reminder|"
+    r"ide_opened_file|ide_selection)>",
+    re.S | re.I,
+)
 
 
 def default_claude_root() -> Path:
@@ -40,6 +66,38 @@ def discover_claude_files(root: Path | None = None) -> list[Path]:
         return []
 
 
+def _extract_clean_user_prompt(content: Any) -> str:
+    """Return usable user prompt text, stripping Claude Code internal command/caveat XML wrappers."""
+    raw = ""
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                parts.append(str(blk["text"]))
+        raw = "\n".join(parts)
+    if not raw:
+        return ""
+    stripped = _CL_NOISE_BLOCK_RE.sub(" ", raw).strip()
+    return stripped
+
+
+def _extract_claude_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Extract `(uncached_input, cache_read, cache_write, output)` honoring nested 5m/1h TTL buckets."""
+    in_tok = max(0, safe_int(usage.get("input_tokens")))
+    c_read = max(0, safe_int(usage.get("cache_read_input_tokens")))
+    c_write = max(0, safe_int(usage.get("cache_creation_input_tokens")))
+    cc_nested = usage.get("cache_creation")
+    if isinstance(cc_nested, dict):
+        eph_sum = max(0, safe_int(cc_nested.get("ephemeral_5m_input_tokens"))) + max(
+            0, safe_int(cc_nested.get("ephemeral_1h_input_tokens"))
+        )
+        c_write = max(c_write, eph_sum)
+    out_tok = max(0, safe_int(usage.get("output_tokens")))
+    return in_tok, c_read, c_write, out_tok
+
+
 def parse_claude_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
@@ -49,17 +107,26 @@ def parse_claude_file(
     Token accounting invariant for Claude Code:
       - `input_tokens` is UNCACHED input ONLY.
       - `cache_read_input_tokens` and `cache_creation_input_tokens` are additive.
-      - Streaming chunks share `message.id`; merge monotonically per `message.id` preserving thinking/tool blocks.
+      - Streaming chunks share `message.id` (or `requestId`); merge monotonically preserving thinking/tool blocks.
     """
     try:
         st = file_path.stat()
     except OSError:
         return ParsedFileResult(platform="Claude Code", file_path=str(file_path), mtime_ns=0, size_bytes=0, io_error=True)
 
-    is_sidechain_file = file_path.stem.startswith("agent-")
+    is_subagent_path = file_path.stem.startswith("agent-") or "subagents" in file_path.parts
+    is_sidechain_file = is_subagent_path
+    saw_primary_entry = False
     session_id = file_path.stem
     parent_session_id = ""
+    if is_subagent_path and file_path.parent.name == "subagents":
+        cand_parent = file_path.parent.parent.name
+        if cand_parent and cand_parent != file_path.stem:
+            parent_session_id = cand_parent
+
     t3_map = t3_sessions or {}
+    custom_title = ""
+    summary_title = ""
     first_user_prompt = ""
     cwd = ""
     error_count = 0
@@ -67,31 +134,148 @@ def parse_claude_file(
     pending_compaction = False
     last_trigger_ts = 0.0
 
-    # Merge streaming chunks monotonically per message.id preserving encounter order
+    # Merge streaming chunks monotonically per message.id / requestId preserving encounter order
     msg_order: list[str] = []
     msg_map: dict[str, dict[str, Any]] = {}
     fallback_idx = 0
 
+    def _record_assistant(
+        *,
+        raw_mid: str,
+        ev_ts: float,
+        model_raw: str,
+        in_tok: int,
+        c_read: int,
+        c_write: int,
+        out_tok: int,
+        reas_est: int,
+        cmd: str,
+        is_api_err: bool,
+    ) -> None:
+        nonlocal fallback_idx, last_trigger_ts, pending_compaction
+        if not raw_mid:
+            fallback_idx += 1
+            raw_mid = f"anon:{fallback_idx}"
+        ts = ev_ts if ev_ts > 0 else st.st_mtime
+        if raw_mid not in msg_map:
+            trig_ts = last_trigger_ts
+            last_trigger_ts = 0.0
+            meas_dur: float | None = None
+            if trig_ts > 0 and ts > trig_ts:
+                d_cand = ts - trig_ts
+                if 0.35 <= d_cand <= 180.0:
+                    meas_dur = d_cand
+            msg_order.append(raw_mid)
+            msg_map[raw_mid] = {
+                "raw_mid": raw_mid,
+                "ts": ts,
+                "trig_ts": trig_ts,
+                "dur": meas_dur,
+                "model_raw": model_raw or "claude-sonnet-4-6",
+                "uncached": in_tok,
+                "c_read": c_read,
+                "c_write": c_write,
+                "out": out_tok,
+                "reas": min(reas_est, out_tok) if out_tok > 0 else 0,
+                "cmd": cmd,
+                "is_err": is_api_err,
+                "is_comp": pending_compaction,
+            }
+            pending_compaction = False
+        else:
+            prev = msg_map[raw_mid]
+            prev["uncached"] = max(prev["uncached"], in_tok)
+            prev["c_read"] = max(prev["c_read"], c_read)
+            prev["c_write"] = max(prev["c_write"], c_write)
+            prev["out"] = max(prev["out"], out_tok)
+            prev["reas"] = min(max(prev["reas"], reas_est), prev["out"])
+            if model_raw and prev["model_raw"] == "claude-sonnet-4-6":
+                prev["model_raw"] = model_raw
+            if ts > prev["ts"]:
+                prev["ts"] = ts
+                pt = prev["trig_ts"]
+                if pt > 0 and ts > pt and 0.35 <= (ts - pt) <= 180.0:
+                    prev["dur"] = ts - pt
+            if cmd != "final" and prev["cmd"] == "final":
+                prev["cmd"] = cmd
+            prev["is_err"] = prev["is_err"] or is_api_err
+
     try:
-        for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(file_path, max_line_bytes=_CL_LARGE_LINE):
+        for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(
+            file_path,
+            max_line_bytes=_CL_LARGE_LINE,
+            head_keep=_CL_KEEP_BYTES,
+            tail_keep=_CL_KEEP_BYTES,
+        ):
             if not raw_line.strip():
                 continue
-            # Fast-path oversized lines (>256 KB, e.g. pasted screenshots / huge tool_result blobs)
+            # Fast-path oversized lines (>256 KB, e.g. pasted screenshots or huge Write/Edit tool_use calls)
             if is_oversized:
-                head = raw_line[:1024]
-                tm = _CL_TYPE_RE.search(head)
+                head = raw_line
+                tm = _CL_TYPE_RE.search(head) or _CL_TYPE_RE.search(tail_bytes)
                 et_b = tm.group(1) if tm else b""
+                if et_b == b"progress":
+                    continue
+                if not cwd:
+                    cm = _CL_CWD_RE.search(head) or _CL_CWD_RE.search(tail_bytes)
+                    if cm:
+                        cwd = cm.group(1).decode("utf-8", "ignore")
+                sid_m = _CL_SID_RE.search(head) or _CL_SID_RE.search(tail_bytes)
+                if sid_m:
+                    ov_sid = sid_m.group(1).decode("utf-8", "ignore")
+                    if is_sidechain_file:
+                        if ov_sid and ov_sid != file_path.stem:
+                            parent_session_id = ov_sid
+                    elif ov_sid and not saw_primary_entry and not is_subagent_path:
+                        session_id = ov_sid
                 if et_b == b"user":
-                    tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
-                    if tsm:
-                        ts_v = parse_ts(tsm.group(1).decode("utf-8", "ignore"))
-                        if ts_v > 0:
-                            last_trigger_ts = ts_v
+                    if not _CL_IS_META_RE.search(head):
+                        tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
+                        if tsm:
+                            ts_v = parse_ts(tsm.group(1).decode("utf-8", "ignore"))
+                            if ts_v > 0:
+                                last_trigger_ts = ts_v
                 elif et_b == b"system":
-                    sm = _CL_SUBTYPE_RE.search(head)
+                    sm = _CL_SUBTYPE_RE.search(head) or _CL_SUBTYPE_RE.search(tail_bytes)
                     if sm and sm.group(1) in (b"compact_boundary", b"microcompact_boundary"):
                         pending_compaction = True
                         checkpoint_count += 1
+                elif et_b == b"assistant":
+                    is_api_err = bool(_CL_API_ERR_RE.search(head) or _CL_API_ERR_RE.search(tail_bytes))
+                    if is_api_err:
+                        error_count += 1
+                    usage_ov = extract_json_object_after_key(
+                        tail_bytes, b"usage", from_end=True
+                    ) or extract_json_object_after_key(head, b"usage", from_end=False)
+                    if isinstance(usage_ov, dict):
+                        in_tok, c_read, c_write, out_tok = _extract_claude_usage(usage_ov)
+                        if in_tok or c_read or c_write or out_tok:
+                            mm_id = (
+                                _CL_MSG_ID_RE.search(head)
+                                or _CL_ANTH_ID_RE.search(head)
+                                or _CL_ANTH_ID_RE.search(tail_bytes)
+                                or _CL_REQ_ID_RE.search(tail_bytes)
+                                or _CL_REQ_ID_RE.search(head)
+                            )
+                            ov_mid = mm_id.group(1).decode("utf-8", "ignore") if mm_id else ""
+                            mm_mod = _CL_MODEL_RE.search(head) or _CL_MODEL_RE.search(tail_bytes)
+                            ov_mod = mm_mod.group(1).decode("utf-8", "ignore") if mm_mod else "claude-sonnet-4-6"
+                            tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
+                            ov_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
+                            tm_tool = _CL_TOOL_USE_RE.search(head)
+                            ov_cmd = tm_tool.group(1).decode("utf-8", "ignore")[:64] if tm_tool else "final"
+                            _record_assistant(
+                                raw_mid=ov_mid,
+                                ev_ts=ov_ts,
+                                model_raw=ov_mod,
+                                in_tok=in_tok,
+                                c_read=c_read,
+                                c_write=c_write,
+                                out_tok=out_tok,
+                                reas_est=0,
+                                cmd=ov_cmd,
+                                is_api_err=is_api_err,
+                            )
                 continue
             try:
                 obj = json.loads(raw_line)
@@ -100,17 +284,41 @@ def parse_claude_file(
             if not isinstance(obj, dict):
                 continue
 
+            etype = obj.get("type")
+            if etype == "progress":
+                continue
+
+            if etype == "summary":
+                s_txt = obj.get("summary")
+                if isinstance(s_txt, str) and s_txt.strip():
+                    summary_title = s_txt.strip()
+                continue
+
+            if etype == "custom-title":
+                ct_txt = obj.get("customTitle") or obj.get("title")
+                if isinstance(ct_txt, str) and ct_txt.strip():
+                    custom_title = ct_txt.strip()
+                continue
+
             sid = obj.get("sessionId")
-            if obj.get("isSidechain") or is_sidechain_file:
-                is_sidechain_file = True
+            entry_is_sidechain = bool(obj.get("isSidechain"))
+            if is_sidechain_file:
                 if isinstance(sid, str) and sid and sid != file_path.stem:
                     parent_session_id = sid
-            elif isinstance(sid, str) and sid:
-                session_id = sid
+            elif entry_is_sidechain:
+                # Only treat the whole file as a subagent if no primary turns were seen AND sid differs from filename
+                if not saw_primary_entry and isinstance(sid, str) and sid and sid != file_path.stem:
+                    is_sidechain_file = True
+                    parent_session_id = sid
+            else:
+                if etype in ("user", "assistant") or (isinstance(sid, str) and sid):
+                    saw_primary_entry = True
+                if isinstance(sid, str) and sid:
+                    session_id = sid
+
             if not cwd and isinstance(obj.get("cwd"), str):
                 cwd = obj["cwd"]
 
-            etype = obj.get("type")
             subtype = str(obj.get("subtype") or "")
             ev_ts = parse_ts(obj.get("timestamp"))
             if etype == "system" and subtype in ("compact_boundary", "microcompact_boundary"):
@@ -119,22 +327,19 @@ def parse_claude_file(
                 continue
 
             if etype == "user":
-                if ev_ts > 0:
-                    last_trigger_ts = ev_ts
-                if not first_user_prompt:
-                    msg = obj.get("message")
-                    if isinstance(msg, dict):
-                        content = msg.get("content")
-                        if isinstance(content, str):
-                            first_user_prompt = content.strip()
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
-                                    first_user_prompt = str(blk["text"]).strip()
-                                    break
+                if not obj.get("isMeta"):
+                    if ev_ts > 0:
+                        last_trigger_ts = ev_ts
+                    if not first_user_prompt:
+                        msg = obj.get("message")
+                        if isinstance(msg, dict):
+                            cand = _extract_clean_user_prompt(msg.get("content"))
+                            if cand:
+                                first_user_prompt = cand
                 continue
 
-            if obj.get("isApiErrorMessage"):
+            is_api_err = bool(obj.get("isApiErrorMessage"))
+            if is_api_err:
                 error_count += 1
 
             msg = obj.get("message")
@@ -144,18 +349,11 @@ def parse_claude_file(
             if not isinstance(usage, dict):
                 continue
 
-            in_tok = max(0, safe_int(usage.get("input_tokens")))
-            c_read = max(0, safe_int(usage.get("cache_read_input_tokens")))
-            c_write = max(0, safe_int(usage.get("cache_creation_input_tokens")))
-            out_tok = max(0, safe_int(usage.get("output_tokens")))
+            in_tok, c_read, c_write, out_tok = _extract_claude_usage(usage)
             if in_tok == 0 and c_read == 0 and c_write == 0 and out_tok == 0:
                 continue
 
-            raw_mid = str(msg.get("id") or "")
-            if not raw_mid:
-                fallback_idx += 1
-                raw_mid = f"anon:{fallback_idx}"
-
+            raw_mid = str(msg.get("id") or obj.get("requestId") or "")
             cmd = "final"
             thinking_chars = 0
             content = msg.get("content")
@@ -169,48 +367,19 @@ def parse_claude_file(
                     elif btype == "thinking" and isinstance(blk.get("thinking"), str):
                         thinking_chars += len(blk["thinking"])
 
-            ts = ev_ts if ev_ts > 0 else st.st_mtime
             reas_est = min(int(thinking_chars / 3.6), int(out_tok * 0.78)) if thinking_chars else 0
-            if raw_mid not in msg_map:
-                trig_ts = last_trigger_ts
-                last_trigger_ts = 0.0
-                meas_dur: float | None = None
-                if trig_ts > 0 and ts > trig_ts:
-                    d_cand = ts - trig_ts
-                    if 0.35 <= d_cand <= 180.0:
-                        meas_dur = d_cand
-                msg_order.append(raw_mid)
-                msg_map[raw_mid] = {
-                    "raw_mid": raw_mid,
-                    "ts": ts,
-                    "trig_ts": trig_ts,
-                    "dur": meas_dur,
-                    "model_raw": str(msg.get("model") or "claude-sonnet-4-6"),
-                    "uncached": in_tok,
-                    "c_read": c_read,
-                    "c_write": c_write,
-                    "out": out_tok,
-                    "reas": reas_est,
-                    "cmd": cmd,
-                    "is_err": bool(obj.get("isApiErrorMessage")),
-                    "is_comp": pending_compaction,
-                }
-                pending_compaction = False
-            else:
-                prev = msg_map[raw_mid]
-                prev["uncached"] = max(prev["uncached"], in_tok)
-                prev["c_read"] = max(prev["c_read"], c_read)
-                prev["c_write"] = max(prev["c_write"], c_write)
-                prev["out"] = max(prev["out"], out_tok)
-                prev["reas"] = min(max(prev["reas"], reas_est), prev["out"])
-                if ts > prev["ts"]:
-                    prev["ts"] = ts
-                    pt = prev["trig_ts"]
-                    if pt > 0 and ts > pt and 0.35 <= (ts - pt) <= 180.0:
-                        prev["dur"] = ts - pt
-                if cmd != "final" and prev["cmd"] == "final":
-                    prev["cmd"] = cmd
-                prev["is_err"] = prev["is_err"] or bool(obj.get("isApiErrorMessage"))
+            _record_assistant(
+                raw_mid=raw_mid,
+                ev_ts=ev_ts,
+                model_raw=str(msg.get("model") or "claude-sonnet-4-6"),
+                in_tok=in_tok,
+                c_read=c_read,
+                c_write=c_write,
+                out_tok=out_tok,
+                reas_est=reas_est,
+                cmd=cmd,
+                is_api_err=is_api_err,
+            )
     except OSError:
         return ParsedFileResult(
             platform="Claude Code",
@@ -261,7 +430,11 @@ def parse_claude_file(
         prev_ts = ts
 
     title = clean_title(
-        t3_map.get(session_id.lower()) or first_user_prompt or (Path(cwd).name if cwd else ""),
+        t3_map.get(session_id.lower())
+        or custom_title
+        or summary_title
+        or first_user_prompt
+        or (Path(cwd).name if cwd else ""),
         fallback=f"Claude 会话 {session_id[:8]}",
     )
     session = SessionMeta(
@@ -288,6 +461,22 @@ def parse_claude_file(
     )
 
 
+def _extract_quota_remaining_pct(win: dict[str, Any]) -> int | None:
+    used = win.get("used_percentage")
+    if used is not None and not isinstance(used, bool):
+        try:
+            return max(0, min(100, int(round(100.0 - float(used)))))
+        except (TypeError, ValueError):
+            pass
+    rem = win.get("remaining_percentage")
+    if rem is not None and not isinstance(rem, bool):
+        try:
+            return max(0, min(100, int(round(float(rem)))))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def load_claude_statusline_quota(root: Path | None = None, now_ts: float | None = None) -> QuotaColumn | None:
     """Read optional passive Claude Code statusLine quota snapshot from disk."""
     base = root or default_claude_root()
@@ -295,7 +484,7 @@ def load_claude_statusline_quota(root: Path | None = None, now_ts: float | None 
         base / "statusline_quota.json",
         base / "quota_snapshot.json",
     ):
-        if not cand.is_file():
+        if not is_safe_regular_file(cand, root=base):
             continue
         try:
             raw = json.loads(cand.read_text(encoding="utf-8"))
@@ -304,26 +493,37 @@ def load_claude_statusline_quota(root: Path | None = None, now_ts: float | None 
                 continue
             w7 = rl.get("seven_day") or rl.get("weekly")
             w5 = rl.get("five_hour")
-            if not isinstance(w7, dict):
-                continue
-            rem7 = max(0, min(100, int(round(100.0 - float(w7.get("used_percentage") or 0.0)))))
-            rts7 = parse_ts(w7.get("resets_at"))
-            w5_obj = None
+            w7_obj: QuotaWindow | None = None
+            w5_obj: QuotaWindow | None = None
+            if isinstance(w7, dict):
+                rem7 = _extract_quota_remaining_pct(w7)
+                if rem7 is not None:
+                    rts7 = parse_ts(w7.get("resets_at"))
+                    w7_obj = QuotaWindow(
+                        rem=rem7,
+                        est=rem7,
+                        reset=format_reset_countdown(rts7, rem7, now_ts=now_ts),
+                        reset_ts=rts7,
+                    )
             if isinstance(w5, dict):
-                rem5 = max(0, min(100, int(round(100.0 - float(w5.get("used_percentage") or 0.0)))))
-                rts5 = parse_ts(w5.get("resets_at"))
-                w5_obj = QuotaWindow(
-                    rem=rem5, est=rem5, reset=format_reset_countdown(rts5, rem5, now_ts=now_ts), reset_ts=rts5
-                )
+                rem5 = _extract_quota_remaining_pct(w5)
+                if rem5 is not None:
+                    rts5 = parse_ts(w5.get("resets_at"))
+                    w5_obj = QuotaWindow(
+                        rem=rem5,
+                        est=rem5,
+                        reset=format_reset_countdown(rts5, rem5, now_ts=now_ts),
+                        reset_ts=rts5,
+                    )
+            if w7_obj is None and w5_obj is None:
+                continue
             return QuotaColumn(
                 id="claude-main",
                 platform="Claude Code",
                 label="Claude Code",
                 plan=str(raw.get("plan") or "Claude"),
                 source="被动快照：Claude Code 官方 statusLine 本地落盘（零网络）",
-                w7d=QuotaWindow(
-                    rem=rem7, est=rem7, reset=format_reset_countdown(rts7, rem7, now_ts=now_ts), reset_ts=rts7
-                ),
+                w7d=w7_obj,
                 w5h=w5_obj,
                 can_sync=False,
                 live_local=True,

@@ -58,8 +58,16 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     # Anthropic / Claude family (explicit 1.25x 5m cache-write pricing; 95% read on 5.x, 90% on 3/4.x)
     ("claude-opus-5", ModelRate(5.00, 0.25, 6.25, 25.00)),
     ("claude-sonnet-5", ModelRate(3.00, 0.15, 3.75, 15.00)),
+    ("claude-opus-4-6", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4.6", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4-5", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4.5", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4-1", ModelRate(15.00, 1.50, 18.75, 75.00)),
+    ("claude-opus-4.1", ModelRate(15.00, 1.50, 18.75, 75.00)),
     ("claude-opus-4", ModelRate(5.00, 0.50, 6.25, 25.00)),
     ("claude-sonnet-4", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-haiku-4-5", ModelRate(1.00, 0.10, 1.25, 5.00)),
+    ("claude-haiku-4.5", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude-haiku-4", ModelRate(0.80, 0.08, 1.00, 4.00)),
     ("claude-3-opus", ModelRate(15.00, 1.50, 18.75, 75.00)),
     ("claude-3-7-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
@@ -79,8 +87,8 @@ def lookup_rate(model_raw: str) -> ModelRate:
     for prefix, rate in _PRICING_RULES:
         if m.startswith(prefix):
             return rate
-        # Boundary-safe match so e.g. "o3" never hijacks "qwen-pro3"
-        if len(prefix) >= 3 and re.search(rf"(?:^|[-_.]){re.escape(prefix)}(?:$|[-_.0-9])", m):
+        # Boundary-safe match so e.g. "o3" never hijacks "qwen-pro3", while supporting Bedrock/Vertex delimiters
+        if len(prefix) >= 3 and re.search(rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:0-9])", m):
             return rate
     return _DEFAULT_RATE
 
@@ -125,54 +133,75 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
     if "/" in raw:
         raw = raw.rsplit("/", 1)[-1]
     low = raw.lower()
+    is_pi = platform == "Pi"
+
+    def _finish(label: str, default_sub: str) -> tuple[str, str]:
+        if is_pi:
+            pi_lbl = label if label.startswith("Pi · ") else f"Pi · {label}"
+            return pi_lbl, effort or "byok"
+        return label, effort or default_sub
 
     # Antigravity / Gemini
     if low.startswith("gemini-4-neon"):
         sub = "xhigh" if "xhigh" in low else "high" if "high" in low else "std"
-        return "Gemini 4 Neon", effort or sub
+        return _finish("Gemini 4 Neon", sub)
     if low.startswith("gemini-4-hydrogen"):
         sub = "tiered-high" if "tiered" in low else "high" if "high" in low else "std"
-        return "Gemini 4 Hydrogen", effort or sub
+        return _finish("Gemini 4 Hydrogen", sub)
     if low.startswith("gemini-4-carbon"):
-        return "Gemini 4 Carbon", effort or ("high" if "high" in low else "std")
+        return _finish("Gemini 4 Carbon", "high" if "high" in low else "std")
     if low.startswith("gemini-4-argon"):
-        return "Gemini 4 Argon", effort or "fast"
+        return _finish("Gemini 4 Argon", "fast")
     if low.startswith("gemini-3"):
-        return raw.replace("-", " ").title(), effort or "std"
+        return _finish(raw.replace("-", " ").title(), "std")
     if low.startswith("gemini-2.5-pro"):
-        return "Gemini 2.5 Pro", effort or "pro"
+        return _finish("Gemini 2.5 Pro", "pro")
     if low.startswith("gemini-2.5-flash"):
-        return "Gemini 2.5 Flash", effort or "flash"
+        return _finish("Gemini 2.5 Flash", "flash")
 
     # Codex / OpenAI
     if low == "gpt-6.2-astra":
-        return "GPT-6.2-Astra", effort or "high"
+        return _finish("GPT-6.2-Astra", "high")
     if low == "gpt-6.2-sol":
-        return "GPT-6.2-Sol", effort or "std"
+        return _finish("GPT-6.2-Sol", "std")
     if low == "codex-auto-review":
-        return "Codex Auto-Review", "guardian"
+        return _finish("Codex Auto-Review", "guardian")
     if low.startswith("gpt-"):
         pretty = "GPT-" + raw[4:]
-        return pretty, effort or "std"
+        return _finish(pretty, "std")
 
-    # Claude
+    # Claude (handles direct Anthropic, Bedrock, and Vertex model IDs)
     if "claude-opus-5-5" in low or "claude-opus-5.5" in low:
         sub = "high" if "high" in low else "max"
-        return ("Pi · Opus 5.5" if platform == "Pi" else "Claude Opus 5.5"), effort or ("byok" if platform == "Pi" else sub)
+        return ("Pi · Opus 5.5" if is_pi else "Claude Opus 5.5"), effort or ("byok" if is_pi else sub)
     if "claude-sonnet-5-5" in low or "claude-sonnet-5.5" in low:
         sub = "high" if "high" in low else "std"
-        return ("Pi · Sonnet 5.5" if platform == "Pi" else "Claude Sonnet 5.5"), effort or ("byok" if platform == "Pi" else sub)
+        return ("Pi · Sonnet 5.5" if is_pi else "Claude Sonnet 5.5"), effort or ("byok" if is_pi else sub)
     if "claude-opus-4-6" in low or "claude-opus-4.6" in low:
-        return ("Pi · Opus 4.6" if platform == "Pi" else "Claude Opus 4.6"), effort or ("byok" if platform == "Pi" else "max")
+        return ("Pi · Opus 4.6" if is_pi else "Claude Opus 4.6"), effort or ("byok" if is_pi else "max")
     if "claude-sonnet-4-6" in low or "claude-sonnet-4.6" in low:
-        return ("Pi · Sonnet 4.6" if platform == "Pi" else "Claude Sonnet 4.6"), effort or ("byok" if platform == "Pi" else "std")
+        return ("Pi · Sonnet 4.6" if is_pi else "Claude Sonnet 4.6"), effort or ("byok" if is_pi else "std")
+    if "claude-opus-4-5" in low or "claude-opus-4.5" in low:
+        return ("Pi · Opus 4.5" if is_pi else "Claude Opus 4.5"), effort or ("byok" if is_pi else "max")
+    if "claude-sonnet-4-5" in low or "claude-sonnet-4.5" in low:
+        return ("Pi · Sonnet 4.5" if is_pi else "Claude Sonnet 4.5"), effort or ("byok" if is_pi else "std")
+    if "claude-haiku-4-5" in low or "claude-haiku-4.5" in low:
+        return ("Pi · Haiku 4.5" if is_pi else "Claude Haiku 4.5"), effort or ("byok" if is_pi else "fast")
+    if "claude-opus-4-1" in low or "claude-opus-4.1" in low:
+        return ("Pi · Opus 4.1" if is_pi else "Claude Opus 4.1"), effort or ("byok" if is_pi else "max")
     if "claude-opus-4" in low:
-        return ("Pi · Opus 4" if platform == "Pi" else "Claude Opus 4"), effort or ("byok" if platform == "Pi" else "max")
+        return ("Pi · Opus 4" if is_pi else "Claude Opus 4"), effort or ("byok" if is_pi else "max")
     if "claude-sonnet-4" in low:
-        return ("Pi · Sonnet 4" if platform == "Pi" else "Claude Sonnet 4"), effort or ("byok" if platform == "Pi" else "std")
+        return ("Pi · Sonnet 4" if is_pi else "Claude Sonnet 4"), effort or ("byok" if is_pi else "std")
     if "claude-haiku-4" in low:
-        return ("Pi · Haiku 4" if platform == "Pi" else "Claude Haiku 4"), effort or ("byok" if platform == "Pi" else "fast")
+        return ("Pi · Haiku 4" if is_pi else "Claude Haiku 4"), effort or ("byok" if is_pi else "fast")
+    if "claude-3-7-sonnet" in low or "claude-3.7-sonnet" in low:
+        return ("Pi · Sonnet 3.7" if is_pi else "Claude Sonnet 3.7"), effort or ("byok" if is_pi else "std")
+    if "claude-3-5-sonnet" in low or "claude-3.5-sonnet" in low:
+        return ("Pi · Sonnet 3.5" if is_pi else "Claude Sonnet 3.5"), effort or ("byok" if is_pi else "std")
+    if "claude-3-5-haiku" in low or "claude-3.5-haiku" in low:
+        return ("Pi · Haiku 3.5" if is_pi else "Claude Haiku 3.5"), effort or ("byok" if is_pi else "fast")
+    if "claude-3-opus" in low:
+        return ("Pi · Opus 3" if is_pi else "Claude Opus 3"), effort or ("byok" if is_pi else "max")
 
-    if platform == "Pi" and not raw.startswith("Pi ·"):
-        return f"Pi · {raw}", effort or "byok"
-    return raw, effort or "std"
+    return _finish(raw, "std")

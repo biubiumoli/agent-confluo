@@ -144,9 +144,9 @@ python3 -m agent_confluo --demo
 | :--- | :--- |
 | Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 |
 | Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` |
-| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话文件 |
-| Pi Coding Agent 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件 |
-| T3 Code 归因库 | `<T3_HOME>/userdata/statev2.sqlite` |
+| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子代理文件（支持 `CLAUDE_CONFIG_DIR`） |
+| Pi Coding Agent 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件（支持 `PI_CODING_AGENT_DIR` 与 `PI_CODING_AGENT_SESSION_DIR`） |
+| T3 Code 归因库 | `~/.t3/userdata/statev2.sqlite` 或桌面端应用数据目录（兼容旧版 `state.sqlite`，支持 `T3CODE_HOME` 与 `T3_HOME`） |
 | 本地增量索引缓存 | macOS 与 Linux：`~/.cache/agent-confluo/index.sqlite`；Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
 | 外置主题默认目录 | macOS 与 Linux：`~/.config/agent-confluo/themes/`；Windows：`%APPDATA%\agent-confluo\themes\` |
 

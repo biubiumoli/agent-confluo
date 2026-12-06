@@ -144,9 +144,9 @@ python3 -m agent_confluo --demo
 | :--- | :--- |
 | Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database |
 | Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` |
-| Claude Code logs | JSONL session files under `~/.claude/projects/` |
-| Pi Coding Agent logs | JSONL session files under `~/.pi/agent/sessions/` |
-| T3 Code attribution | `<T3_HOME>/userdata/statev2.sqlite` |
+| Claude Code logs | JSONL session and subagent files under `~/.claude/projects/` (respects `CLAUDE_CONFIG_DIR`) |
+| Pi Coding Agent logs | JSONL session files under `~/.pi/agent/sessions/` (respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) |
+| T3 Code attribution | `~/.t3/userdata/statev2.sqlite` or desktop userdata dir (falls back to legacy `state.sqlite`; respects `T3CODE_HOME` and `T3_HOME`) |
 | Incremental SQLite cache | macOS and Linux: `~/.cache/agent-confluo/index.sqlite`; Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
 | External themes directory | macOS and Linux: `~/.config/agent-confluo/themes/`; Windows: `%APPDATA%\agent-confluo\themes\` |
 
