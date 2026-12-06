@@ -1077,7 +1077,13 @@ class TestParsersAndReconciliation(unittest.TestCase):
         cl_main_uuid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
         pi_t3_sid = "pi-custom-sess-99"
 
-        # 0. Model pricing & display labels for Claude 4.5 / 4.1 / Bedrock / Vertex + Pi multi-provider
+        # 0. Model pricing & display labels for Claude 5.x / 4.x / Bedrock / Vertex + Pi vs AGY distinction
+        self.assertEqual(format_model_label("claude-opus-5-2-20260901", "Claude Code"), ("Claude Opus 5.2", "max"))
+        self.assertEqual(format_model_label("claude-opus-5-2", "Pi"), ("Pi · Opus 5.2", "byok"))
+        self.assertEqual(format_model_label("claude-opus-5-5", "Antigravity"), ("Claude Opus 5.5", "max"))
+        self.assertEqual(lookup_rate("claude-opus-5-5").input_per_1m, 4.0)
+        self.assertEqual(lookup_rate("claude-sonnet-5-2").input_per_1m, 2.0)
+        self.assertEqual(format_model_label("claude-opus-4-7", "Claude Code"), ("Claude Opus 4.7", "max"))
         self.assertEqual(format_model_label("claude-sonnet-4-5-20250929", "Claude Code")[0], "Claude Sonnet 4.5")
         self.assertEqual(format_model_label("claude-haiku-4-5-20251001", "Claude Code")[0], "Claude Haiku 4.5")
         self.assertEqual(lookup_rate("claude-haiku-4-5-20251001").input_per_1m, 1.0)

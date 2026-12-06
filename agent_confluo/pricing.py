@@ -55,9 +55,12 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("o4-mini", ModelRate(1.10, 0.275, 1.10, 4.40)),
     ("gpt-4o-mini", ModelRate(0.15, 0.075, 0.15, 0.60)),
     ("gpt-4o", ModelRate(2.50, 1.25, 2.50, 10.00)),
-    # Anthropic / Claude family (explicit 1.25x 5m cache-write pricing; 95% read on 5.x, 90% on 3/4.x)
-    ("claude-opus-5", ModelRate(5.00, 0.25, 6.25, 25.00)),
-    ("claude-sonnet-5", ModelRate(3.00, 0.15, 3.75, 15.00)),
+    # Anthropic / Claude family (explicit 1.25x 5m cache-write pricing; 90% cache-read discount)
+    ("claude-opus-5-5", ModelRate(4.00, 0.40, 5.00, 20.00)),
+    ("claude-opus-5.5", ModelRate(4.00, 0.40, 5.00, 20.00)),
+    ("claude-opus-5", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-sonnet-5", ModelRate(2.00, 0.20, 2.50, 10.00)),
+    ("claude-haiku-5", ModelRate(0.80, 0.08, 1.00, 4.00)),
     ("claude-opus-4-6", ModelRate(5.00, 0.50, 6.25, 25.00)),
     ("claude-opus-4.6", ModelRate(5.00, 0.50, 6.25, 25.00)),
     ("claude-opus-4-5", ModelRate(5.00, 0.50, 6.25, 25.00)),
@@ -73,6 +76,9 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("claude-3-7-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-3-5-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-3-5-haiku", ModelRate(0.80, 0.08, 1.00, 4.00)),
+    ("claude-opus", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-haiku", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude", ModelRate(3.00, 0.30, 3.75, 15.00)),
 ]
 
@@ -170,38 +176,20 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         pretty = "GPT-" + raw[4:]
         return _finish(pretty, "std")
 
-    # Claude (handles direct Anthropic, Bedrock, and Vertex model IDs)
-    if "claude-opus-5-5" in low or "claude-opus-5.5" in low:
-        sub = "high" if "high" in low else "max"
-        return ("Pi · Opus 5.5" if is_pi else "Claude Opus 5.5"), effort or ("byok" if is_pi else sub)
-    if "claude-sonnet-5-5" in low or "claude-sonnet-5.5" in low:
-        sub = "high" if "high" in low else "std"
-        return ("Pi · Sonnet 5.5" if is_pi else "Claude Sonnet 5.5"), effort or ("byok" if is_pi else sub)
-    if "claude-opus-4-6" in low or "claude-opus-4.6" in low:
-        return ("Pi · Opus 4.6" if is_pi else "Claude Opus 4.6"), effort or ("byok" if is_pi else "max")
-    if "claude-sonnet-4-6" in low or "claude-sonnet-4.6" in low:
-        return ("Pi · Sonnet 4.6" if is_pi else "Claude Sonnet 4.6"), effort or ("byok" if is_pi else "std")
-    if "claude-opus-4-5" in low or "claude-opus-4.5" in low:
-        return ("Pi · Opus 4.5" if is_pi else "Claude Opus 4.5"), effort or ("byok" if is_pi else "max")
-    if "claude-sonnet-4-5" in low or "claude-sonnet-4.5" in low:
-        return ("Pi · Sonnet 4.5" if is_pi else "Claude Sonnet 4.5"), effort or ("byok" if is_pi else "std")
-    if "claude-haiku-4-5" in low or "claude-haiku-4.5" in low:
-        return ("Pi · Haiku 4.5" if is_pi else "Claude Haiku 4.5"), effort or ("byok" if is_pi else "fast")
-    if "claude-opus-4-1" in low or "claude-opus-4.1" in low:
-        return ("Pi · Opus 4.1" if is_pi else "Claude Opus 4.1"), effort or ("byok" if is_pi else "max")
-    if "claude-opus-4" in low:
-        return ("Pi · Opus 4" if is_pi else "Claude Opus 4"), effort or ("byok" if is_pi else "max")
-    if "claude-sonnet-4" in low:
-        return ("Pi · Sonnet 4" if is_pi else "Claude Sonnet 4"), effort or ("byok" if is_pi else "std")
-    if "claude-haiku-4" in low:
-        return ("Pi · Haiku 4" if is_pi else "Claude Haiku 4"), effort or ("byok" if is_pi else "fast")
-    if "claude-3-7-sonnet" in low or "claude-3.7-sonnet" in low:
-        return ("Pi · Sonnet 3.7" if is_pi else "Claude Sonnet 3.7"), effort or ("byok" if is_pi else "std")
-    if "claude-3-5-sonnet" in low or "claude-3.5-sonnet" in low:
-        return ("Pi · Sonnet 3.5" if is_pi else "Claude Sonnet 3.5"), effort or ("byok" if is_pi else "std")
-    if "claude-3-5-haiku" in low or "claude-3.5-haiku" in low:
-        return ("Pi · Haiku 3.5" if is_pi else "Claude Haiku 3.5"), effort or ("byok" if is_pi else "fast")
-    if "claude-3-opus" in low:
-        return ("Pi · Opus 3" if is_pi else "Claude Opus 3"), effort or ("byok" if is_pi else "max")
+    # Claude (generic version parser covering 4.x / 5.x / future releases + Bedrock/Vertex IDs)
+    m_cl = re.search(r"claude-(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2})(?=$|[-_.@:]))?", low)
+    if m_cl:
+        fam = m_cl.group(1).title()
+        ver = f"{m_cl.group(2)}.{m_cl.group(3)}" if m_cl.group(3) else m_cl.group(2)
+        default_sub = "high" if "high" in low else ("max" if fam == "Opus" else "fast" if fam == "Haiku" else "std")
+        label = f"Pi · {fam} {ver}" if is_pi else f"Claude {fam} {ver}"
+        return label, effort or ("byok" if is_pi else default_sub)
+    m_cl3 = re.search(r"claude-3(?:[-.](\d{1,2}))?-(opus|sonnet|haiku)", low)
+    if m_cl3:
+        fam = m_cl3.group(2).title()
+        ver = f"3.{m_cl3.group(1)}" if m_cl3.group(1) else "3"
+        default_sub = "max" if fam == "Opus" else "fast" if fam == "Haiku" else "std"
+        label = f"Pi · {fam} {ver}" if is_pi else f"Claude {fam} {ver}"
+        return label, effort or ("byok" if is_pi else default_sub)
 
     return _finish(raw, "std")
