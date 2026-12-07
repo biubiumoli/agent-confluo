@@ -38,7 +38,7 @@ _STICKER_SLOTS = frozenset({
     "qo", "ac", "ov", "pl", "mo", "dg", "se",
     "actMid", "verMid", "ovMid", "modMid", "sessMid", "sessFoot",
 })
-_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars", "dandelions", "butterflies", "feathers"})
+_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "jellyfish", "stars", "dandelions", "butterflies", "feathers"})
 _ALLOWED_MOTIFS = frozenset({
     "cat", "pastel", "star", "lofi", "prince", "whale", "forest", "dream", "totoro", "winter",
 })

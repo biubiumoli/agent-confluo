@@ -59,7 +59,7 @@ External themes support two zero-build formats:
 | `tipEn` | No | Optional English tooltip description shown when the UI is in English (max 160 characters) |
 | `bg` or `bgImage` | No | Relative image path (such as `"bg.webp"`) or inline PNG, JPEG, or WebP Data URL |
 | `bgOverlays` | No | Optional pixel-locked backdrop overlay array (up to 6 items, supporting static or animated transparent WebP/PNG); each item specifies `src`, 6-decimal normalized backdrop coordinates (`x`, `y`, `w`, `h`), and optional `opacity` / `desktopOnly`, staying pixel-aligned across `Cover` / `Contain` and any viewport resize |
-| `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, `"bubbles"`, `"stars"`, `"dandelions"`, `"butterflies"`, or `"feathers"` (defaults to `"none"`) |
+| `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, `"bubbles"`, `"jellyfish"` (bubbles + rising luminous jellyfish), `"stars"`, `"dandelions"`, `"butterflies"`, or `"feathers"` (defaults to `"none"`) |
 | `motif` | No | Optional immersive vector motif suite: `"cat"`, `"pastel"`, `"star"`, `"lofi"`, `"prince"`, `"whale"`, `"forest"`, `"dream"`, `"totoro"`, or `"winter"`; automatically adds matched low-opacity card watermarks, chapter ornaments, bespoke long card-edge trims, and adaptive open-header linear accents |
 | `colors` | No | Optional overrides for theme color tokens (validated `#hex`, `rgb()`, or `rgba()` values only) |
 | `stickers` | No | Optional card-edge and interior-whitespace decorative stickers in whitelisted slots, with optional click-interactive hero presets (`pet`) |

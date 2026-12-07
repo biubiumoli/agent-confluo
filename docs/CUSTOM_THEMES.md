@@ -59,7 +59,7 @@ Agent Confluo 支持在开源主仓库之外加载本地自定义主题包，无
 | `tipEn` | 否 | 英文界面下显示的可选英文简介，最长 160 字符 |
 | `bg` 或 `bgImage` | 否 | 相对路径图片（如 `"bg.webp"`）或 PNG、JPEG、WebP 的内联 Data URL |
 | `bgOverlays` | 否 | 可选背景像素锁定微动叠层数组（最多 6 项），支持静态或透明动态 WebP / PNG；每项声明 `src` 与相对原图宽高的归一化坐标 `x`、`y`、`w`、`h`（保留 6 位小数）及可选 `opacity`、`desktopOnly`，在铺满/原比例与任意窗口缩放下均与底图像素级对齐 |
-| `effect` | 否 | 可选纯 CSS 氛围动效，支持 `"none"`（无）、`"snow"`（落雪）、`"bubbles"`（气泡）、`"stars"`（星光）、`"dandelions"`（蒲公英）、`"butterflies"`（蝴蝶）或 `"feathers"`（水彩飘羽），默认 `"none"` |
+| `effect` | 否 | 可选纯 CSS 氛围动效，支持 `"none"`（无）、`"snow"`（落雪）、`"bubbles"`（气泡）、`"jellyfish"`（气泡+上浮发光水母）、`"stars"`（星光）、`"dandelions"`（蒲公英）、`"butterflies"`（蝴蝶）或 `"feathers"`（水彩飘羽），默认 `"none"` |
 | `motif` | 否 | 可选沉浸式矢量装饰套件，支持 `"cat"`、`"pastel"`、`"star"`、`"lofi"`、`"prince"`、`"whale"`、`"forest"`、`"dream"`、`"totoro"` 或 `"winter"`；启用后自动配置配套的卡片底层绘本水印、章节分割饰线、长幅卡片边饰以及空档标题区主题线纹 |
 | `colors` | 否 | 按需覆盖默认配色参数，仅允许合法的十六进制色值或 `rgb()`、`rgba()` 颜色函数 |
 | `stickers` | 否 | 卡片外沿与内部留白区装饰贴纸，按安全槽位声明图片、坐标及可选点击交互主角类型（`pet`） |
