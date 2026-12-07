@@ -38,7 +38,7 @@ _STICKER_SLOTS = frozenset({
     "qo", "ac", "ov", "pl", "mo", "dg", "se",
     "actMid", "verMid", "ovMid", "modMid", "sessMid", "sessFoot",
 })
-_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars", "dandelions", "butterflies"})
+_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars", "dandelions", "butterflies", "feathers"})
 _ALLOWED_MOTIFS = frozenset({
     "cat", "pastel", "star", "lofi", "prince", "whale", "forest", "dream", "totoro", "winter",
 })
@@ -173,7 +173,7 @@ def _sanitize_color(val: Any) -> str | None:
     return s if _SAFE_COLOR_RE.fullmatch(s) else None
 
 
-def _clamp_num(val: Any, lo: float, hi: float) -> float | None:
+def _clamp_num(val: Any, lo: float, hi: float, ndigits: int = 2) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     f = float(val)
@@ -181,7 +181,7 @@ def _clamp_num(val: Any, lo: float, hi: float) -> float | None:
         return lo
     if f > hi:
         return hi
-    return round(f, 2)
+    return round(f, ndigits)
 
 
 def _resolve_img_ref(
@@ -269,6 +269,37 @@ def _sanitize_stickers(
     return out
 
 
+def _sanitize_bg_overlays(
+    raw_overlays: Any,
+    *,
+    theme_id: str,
+    theme_folder: Path | None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_overlays, list):
+        return out
+    for item in raw_overlays[:6]:
+        if not isinstance(item, dict):
+            continue
+        src = _resolve_img_ref(item.get("src"), theme_id=theme_id, theme_folder=theme_folder)
+        if not src:
+            continue
+        x = _clamp_num(item.get("x"), -0.2, 1.2, 6)
+        y = _clamp_num(item.get("y"), -0.2, 1.2, 6)
+        w = _clamp_num(item.get("w"), 0.01, 1.2, 6)
+        h = _clamp_num(item.get("h"), 0.01, 1.2, 6)
+        if x is None or y is None or w is None or h is None:
+            continue
+        entry: dict[str, Any] = {"src": src, "x": x, "y": y, "w": w, "h": h}
+        op = _clamp_num(item.get("opacity"), 0.05, 1.0, 2)
+        if op is not None:
+            entry["opacity"] = op
+        if item.get("desktopOnly") is True:
+            entry["desktopOnly"] = True
+        out.append(entry)
+    return out
+
+
 def _normalize_theme_doc(
     raw: dict[str, Any],
     *,
@@ -293,7 +324,8 @@ def _normalize_theme_doc(
 
     bg_url = _resolve_img_ref(raw_bg_img, theme_id=tid, theme_folder=theme_folder)
     stickers = _sanitize_stickers(raw.get("stickers"), theme_id=tid, theme_folder=theme_folder)
-    has_art = bool(bg_url or stickers)
+    bg_overlays = _sanitize_bg_overlays(raw.get("bgOverlays"), theme_id=tid, theme_folder=theme_folder)
+    has_art = bool(bg_url or stickers or bg_overlays)
 
     raw_grp = str(raw.get("grp") or ("art" if has_art else mode)).strip().lower()
     grp = raw_grp if raw_grp in ("art", "day", "night") else ("art" if has_art else mode)
@@ -350,6 +382,8 @@ def _normalize_theme_doc(
         "stickers": stickers,
         "effect": effect,
     }
+    if bg_overlays:
+        out["bgOverlays"] = bg_overlays
     if motif:
         out["motif"] = motif
     if name_en:

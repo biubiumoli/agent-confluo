@@ -992,7 +992,12 @@ class TestParsersAndReconciliation(unittest.TestCase):
                         "tipEn": "Golden evening watercolor palette",
                         "mode": "day",
                         "bg": "bg.png",
-                        "effect": "dandelions",
+                        "bgOverlays": [
+                            {"src": "stickers/icon.png", "x": 0.860465, "y": 0.523438, "w": 0.133721, "h": 0.130208, "opacity": 0.95},
+                            {"src": "evil.png", "x": 0.1, "y": 0.1, "w": 0.1, "h": 0.1},
+                            {"src": "stickers/icon.png", "x": 0.2, "y": 0.2},
+                        ],
+                        "effect": "feathers",
                         "motif": "totoro",
                         "colors": {"c": "#2b7fff", "a": "red; background:url(http://evil.com)"},
                         "stickers": {
@@ -1012,9 +1017,14 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(th["id"], "my_sunset")
             self.assertEqual(th["nameEn"], "Warm Sunset")
             self.assertEqual(th["tipEn"], "Golden evening watercolor palette")
-            self.assertEqual(th["effect"], "dandelions")
+            self.assertEqual(th["effect"], "feathers")
             self.assertEqual(th["motif"], "totoro")
             self.assertEqual(th["bgUrl"], "/api/themes/asset/my_sunset/bg.png")
+            self.assertEqual(len(th.get("bgOverlays", [])), 1)
+            self.assertEqual(th["bgOverlays"][0]["src"], "/api/themes/asset/my_sunset/stickers/icon.png")
+            self.assertAlmostEqual(th["bgOverlays"][0]["x"], 0.860465, places=6)
+            self.assertAlmostEqual(th["bgOverlays"][0]["h"], 0.130208, places=6)
+            self.assertEqual(th["bgOverlays"][0]["opacity"], 0.95)
             self.assertEqual(th["c"], "#2b7fff")
             # Malicious CSS color injection rejected (fell back to safe default)
             self.assertNotIn("evil.com", th["a"])

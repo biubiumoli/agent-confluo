@@ -620,6 +620,13 @@
       isolation: isolate;
       transform: translateZ(0);
     }
+    .art-bg-stage {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
     .art-bg-img {
       position: absolute;
       inset: 0;
@@ -630,9 +637,23 @@
       opacity: 1;
       user-select: none;
     }
+    .art-bg-overlays {
+      position: absolute;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .art-bg-overlay-img {
+      position: absolute;
+      pointer-events: none;
+      user-select: none;
+      max-width: none;
+      max-height: none;
+    }
     #app.bg-contain .art-bg-img {
       object-fit: contain;
       object-position: center bottom;
+    }
+    #app.bg-contain .art-bg-stage {
       -webkit-mask-image: radial-gradient(ellipse 96% 96% at 50% 54%, black 78%, transparent 100%);
       mask-image: radial-gradient(ellipse 96% 96% at 50% 54%, black 78%, transparent 100%);
     }
@@ -640,6 +661,8 @@
       .art-bg-img {
         object-fit: contain;
         object-position: center bottom;
+      }
+      .art-bg-stage {
         -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 18%, black 100%);
         mask-image: linear-gradient(to bottom, transparent 0%, black 18%, black 100%);
       }
@@ -813,8 +836,87 @@
       0%   { transform: scaleX(1); }
       100% { transform: scaleX(0.26); }
     }
+    /* A1 Sketchbook Cat: gliding watercolor feathers + interactive hanging teaser wand */
+    .cat-feather {
+      position: absolute;
+      top: -36px;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: featherGlide var(--fd, 19s) ease-in-out var(--fdl, 0s) infinite;
+    }
+    @keyframes featherGlide {
+      0%   { transform: translate3d(0, 0, 0) rotate(-18deg); opacity: 0; }
+      11%  { opacity: var(--fop, 0.72); }
+      28%  { transform: translate3d(var(--fx, 26px), 26vh, 0) rotate(22deg); opacity: var(--fop, 0.72); }
+      55%  { transform: translate3d(calc(var(--fx, 26px) * -0.68), 55vh, 0) rotate(-19deg); opacity: var(--fop, 0.70); }
+      82%  { transform: translate3d(calc(var(--fx, 26px) * 0.75), 84vh, 0) rotate(17deg); opacity: calc(var(--fop, 0.72) * 0.82); }
+      100% { transform: translate3d(calc(var(--fx, 26px) * -0.18), 108vh, 0) rotate(-10deg); opacity: 0; }
+    }
+    .cat-wand-btn {
+      position: fixed;
+      left: 0;
+      top: 84px;
+      width: 96px;
+      height: 238px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      pointer-events: auto;
+      cursor: pointer;
+      user-select: none;
+      -webkit-user-select: none;
+      transition: opacity 0.25s ease;
+    }
+    .cat-wand-btn:hover { opacity: 1; }
+    .cat-wand-btn:focus-visible { outline: 2px dashed rgba(214, 122, 86, 0.65); outline-offset: 2px; border-radius: 10px; }
+    @media (max-width: 1259px) {
+      .cat-wand-btn { display: none; }
+    }
+    .wand-rod-sway {
+      transform-origin: 0px 16px;
+      animation: wandRodSway 7.6s ease-in-out infinite;
+    }
+    @keyframes wandRodSway {
+      0%, 100% { transform: rotate(-1.8deg); }
+      50%      { transform: rotate(2.4deg); }
+    }
+    .wand-tassel-sway {
+      transform-origin: 60px 54px;
+      animation: wandTasselSway 4.8s ease-in-out -1.1s infinite;
+    }
+    @keyframes wandTasselSway {
+      0%, 100% { transform: rotate(-5.2deg); }
+      50%      { transform: rotate(5.6deg); }
+    }
+    .cat-wand-btn.wand-jingle .wand-tassel-sway {
+      animation: wandJingle 0.85s cubic-bezier(0.28, 0.84, 0.42, 1) 1, wandTasselSway 4.8s ease-in-out 0.85s infinite;
+    }
+    @keyframes wandJingle {
+      0%   { transform: rotate(0deg); }
+      16%  { transform: rotate(17deg); }
+      34%  { transform: rotate(-14deg); }
+      54%  { transform: rotate(10deg); }
+      74%  { transform: rotate(-6deg); }
+      90%  { transform: rotate(3deg); }
+      100% { transform: rotate(0deg); }
+    }
+    .wand-shed-feather {
+      position: fixed;
+      pointer-events: none;
+      z-index: 25;
+      backface-visibility: hidden;
+      animation: featherShed var(--sd, 4.4s) ease-in-out forwards;
+    }
+    @keyframes featherShed {
+      0%   { transform: translate3d(0, 0, 0) rotate(var(--sr0, -14deg)) scale(0.76); opacity: 0; }
+      10%  { opacity: 0.94; }
+      32%  { transform: translate3d(var(--sx1, 28px), 92px, 0) rotate(var(--sr1, 24deg)) scale(1); opacity: 0.92; }
+      66%  { transform: translate3d(var(--sx2, -16px), 215px, 0) rotate(var(--sr2, -22deg)) scale(0.98); opacity: 0.80; }
+      100% { transform: translate3d(var(--sx3, 18px), 340px, 0) rotate(var(--sr3, 14deg)) scale(0.90); opacity: 0; }
+    }
     @media (prefers-reduced-motion: reduce) {
-      .snow-flake, .ocean-bubble, .twinkle-star, .puff-drift, .forest-bfly, .bfly-wing-l, .bfly-wing-r { animation: none !important; }
+      .snow-flake, .ocean-bubble, .twinkle-star, .puff-drift, .forest-bfly, .bfly-wing-l, .bfly-wing-r,
+      .cat-feather, .wand-rod-sway, .wand-tassel-sway, .wand-shed-feather { animation: none !important; }
     }
 
     .washi-l { background: repeating-linear-gradient(-45deg, rgba(142,214,190,0.42) 0 5px, rgba(110,180,223,0.40) 5px 10px); border-radius: 2px; }
@@ -839,9 +941,13 @@
 <div id="app" class="min-h-screen pb-10 relative overflow-x-hidden">
   <!-- AMBIENT SUPPORTING-ROLE BACKDROP LAYER (z-0, pointer-events-none, ZERO layout impact!) -->
   <div id="ambient-layer" class="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
-    <img id="ambient-bg-img" class="art-bg-img hidden" alt="" decoding="async" />
+    <div id="ambient-bg-stage" class="art-bg-stage">
+      <img id="ambient-bg-img" class="art-bg-img hidden" alt="" decoding="async" />
+      <div id="ambient-bg-overlays" class="art-bg-overlays hidden"></div>
+    </div>
     <div id="ambient-fx" class="absolute inset-0 pointer-events-none"></div>
   </div>
+  <div id="ambient-interactive" class="fixed inset-0 pointer-events-none z-20 overflow-hidden"></div>
 
   <!-- UNIFIED TOP BAR -->
   <header id="top-hdr" class="sticky top-0 z-30 backdrop-blur-md">
@@ -2236,6 +2342,7 @@ function applyThemeTokens(t) {
   hdr.style.background = `color-mix(in srgb, ${t.bg} ${hdrPct}%, transparent)`;
   hdr.style.borderBottom = `1px solid ${t.edge}`;
   syncAlphaUI(t);
+  syncAmbientBgOverlays();
 }
 
 /* =====================================================================
@@ -2244,12 +2351,68 @@ function applyThemeTokens(t) {
 let _lastArtRenderKey = null;
 let _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
 const _bgDecodeCache = new Map();
-function setAmbientBackdrop(src) {
+let _bgImgLoadBound = false;
+function syncAmbientBgOverlays() {
+  const ovWrap = document.getElementById('ambient-bg-overlays');
+  const bgEl = document.getElementById('ambient-bg-img');
+  const amb = document.getElementById('ambient-layer');
+  if (!ovWrap || !bgEl || !amb || !ovWrap.childElementCount || bgEl.classList.contains('hidden')) {
+    if (ovWrap) ovWrap.classList.add('hidden');
+    return;
+  }
+  const iw = bgEl.naturalWidth;
+  const ih = bgEl.naturalHeight;
+  const vw = amb.clientWidth || window.innerWidth;
+  const vh = amb.clientHeight || window.innerHeight;
+  if (!iw || !ih || !vw || !vh) return;
+  const isContain = getComputedStyle(bgEl).objectFit === 'contain';
+  const scale = isContain ? Math.min(vw / iw, vh / ih) : Math.max(vw / iw, vh / ih);
+  const rw = iw * scale;
+  const rh = ih * scale;
+  // Exact geometric parity with object-position: center bottom (50% 100%)
+  ovWrap.style.left = `${(vw - rw) / 2}px`;
+  ovWrap.style.top = `${vh - rh}px`;
+  ovWrap.style.width = `${rw}px`;
+  ovWrap.style.height = `${rh}px`;
+  ovWrap.classList.remove('hidden');
+}
+
+function setAmbientBgOverlays(overlays) {
+  const ovWrap = document.getElementById('ambient-bg-overlays');
+  if (!ovWrap) return;
+  ovWrap.innerHTML = '';
+  if (!Array.isArray(overlays) || !overlays.length) {
+    ovWrap.classList.add('hidden');
+    return;
+  }
+  overlays.forEach(ov => {
+    if (!ov || !ov.src) return;
+    const img = document.createElement('img');
+    img.src = ov.src;
+    img.alt = '';
+    img.decoding = 'async';
+    img.className = `${ov.desktopOnly ? 'hidden sm:block ' : ''}art-bg-overlay-img`;
+    img.style.left = `${(Number(ov.x) * 100).toFixed(4)}%`;
+    img.style.top = `${(Number(ov.y) * 100).toFixed(4)}%`;
+    img.style.width = `${(Number(ov.w) * 100).toFixed(4)}%`;
+    img.style.height = `${(Number(ov.h) * 100).toFixed(4)}%`;
+    if (ov.opacity !== undefined) img.style.opacity = String(Number(ov.opacity));
+    ovWrap.appendChild(img);
+  });
+  syncAmbientBgOverlays();
+}
+
+function setAmbientBackdrop(src, overlays = null) {
   const bgEl = document.getElementById('ambient-bg-img');
   if (!bgEl) return;
+  if (!_bgImgLoadBound) {
+    _bgImgLoadBound = true;
+    bgEl.addEventListener('load', syncAmbientBgOverlays);
+  }
   if (!src) {
     bgEl.classList.add('hidden');
     if (bgEl.hasAttribute('src')) bgEl.removeAttribute('src');
+    setAmbientBgOverlays(null);
     return;
   }
   if (!_bgDecodeCache.has(src)) {
@@ -2264,6 +2427,8 @@ function setAmbientBackdrop(src) {
     if (bgEl.decode) bgEl.decode().catch(() => {});
   }
   bgEl.classList.remove('hidden');
+  setAmbientBgOverlays(overlays);
+  if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
 }
 
 function resolveThemeMotif(t) {
@@ -2276,6 +2441,7 @@ function resolveThemeMotif(t) {
   if (t.effect === 'snow') return 'winter';
   if (t.effect === 'bubbles') return 'whale';
   if (t.effect === 'butterflies') return 'forest';
+  if (t.effect === 'feathers') return 'cat';
   if (t.effect === 'stars') return 'prince';
   return 'pastel';
 }
@@ -2998,6 +3164,7 @@ function spawnPetBurst(cx, cy, kind, t) {
     cat:       [['♥','🐾','✦','♥'], [t.a||'#e87a6b', t.c||'#5aa9d6', t.w||'#e8b24c']],
     sleep:     [['z','Z','z','☾'], [t.c||'#6ea8de', t.r||'#a78bfa', t.a||'#f59e0b']],
     yarn:      [['♥','✦','🐾','✿'], [t.a||'#e87a6b', t.g||'#62b89a', t.c||'#5aa9d6']],
+    wand:      [['♪','✦','🐾','✧'], [t.a||'#e88b6d', t.w||'#e2b548', t.c||'#6eaed4']],
     garden:    [['✿','❀','✦','✿'], [t.a||'#e08a78', t.w||'#e5b84b', t.g||'#89b36b']],
     butterfly: [['✿','✧','❀','✦'], [t.w||'#f0be4a', t.a||'#e68a73', t.r||'#a47eb8']],
     star:      [['✦','✧','★','✦'], [t.a||'#f2c96b', t.c||'#62befa', '#ffffff']],
@@ -3095,6 +3262,16 @@ function getPetQuote(motif, kind) {
     ],
   };
   const arr = banks[motif] || banks.cat;
+  if (kind === 'wand') {
+    const wQuotes = [
+      L(`叮铃～抖落小羽毛！缓存命中 ${cache}% 🐾`, `Jingle~ Feathers fluttering! ${cache}% cache hit 🐾`),
+      L(`哗啦～${calls.toLocaleString()} 次调用全抓稳啦 ✨`, `Swish~ Caught all ${calls.toLocaleString()} calls ✨`),
+      L(`叮铃铃～省下 $${saved} 给主子加根逗猫棒 ✿`, `Ring-a-ling~ $${saved} saved for cat treats ✿`),
+    ];
+    const msg = wQuotes[_petQuoteIdx % wQuotes.length];
+    _petQuoteIdx += 1;
+    return msg;
+  }
   if (kind === 'sleep') return L(`zZz… 缓存命中 ${cache}%，放心打个盹吧 ☾`, `zZz… ${cache}% cache hit, safe for a cozy nap ☾`);
   if (kind === 'coffee') return L(`热拿铁端来啦～已省下 $${saved}，继续冲！`, `Warm latte served~ $${saved} saved so far!`);
   const msg = arr[_petQuoteIdx % arr.length];
@@ -3117,12 +3294,67 @@ function showPetBubble(anchorRect, text) {
   window.__petBubbleTimer = setTimeout(() => b.classList.remove('show'), 2800);
 }
 
+function buildFeatherSvg(c1, c2, strokeCol, w, h) {
+  return `<svg viewBox="0 0 28 40" width="${w}" height="${h}" fill="none">
+    <path d="M14 4 C19 8, 23 16, 21.5 24 C20.5 28.5, 17 31, 14 31.5 C10.5 31, 7.5 27.5, 7 22.5 C6.2 15.5, 9.5 8.2, 14 4 Z" fill="${c1}" fill-opacity="0.88" stroke="${strokeCol}" stroke-width="0.9" stroke-opacity="0.52"/>
+    <path d="M14 6.5 C17.8 10.5, 19.6 17, 18.2 24 C17.2 27.2, 15.4 29.2, 14 29.6 Z" fill="${c2}" fill-opacity="0.58"/>
+    <path d="M8 17.5 L11.5 16.5 M20.6 15 L16.8 16.4 M8.8 24.5 L12.2 23.2" stroke="#ffffff" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/>
+    <path d="M14.2 5.5 Q13.4 19 14.5 37.5" stroke="${strokeCol}" stroke-width="1.05" stroke-linecap="round" opacity="0.62"/>
+  </svg>`;
+}
+
+function spawnWandFeathers(tipX, tipY) {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const palettes = [
+    ['#f5b59b', '#fce4d8', '#8d5b49'],
+    ['#a7d4ea', '#e3f3fb', '#527c96'],
+    ['#b7e2d0', '#e3f6ee', '#4e7f6d'],
+  ];
+  for (let i = 0; i < 3; i++) {
+    const [c1, c2, st] = palettes[i % palettes.length];
+    const el = document.createElement('span');
+    el.className = 'wand-shed-feather';
+    const w = 18 + (i % 2) * 4;
+    const h = Math.round(w * 1.42);
+    el.innerHTML = buildFeatherSvg(c1, c2, st, w, h);
+    el.style.left = `${Math.round(tipX + (i - 1) * 10)}px`;
+    el.style.top = `${Math.round(tipY + i * 6)}px`;
+    const dir = i === 1 ? -1 : 1;
+    el.style.setProperty('--sd', `${(4.0 + i * 0.45).toFixed(2)}s`);
+    el.style.setProperty('--sr0', `${dir * -16}deg`);
+    el.style.setProperty('--sr1', `${dir * 24}deg`);
+    el.style.setProperty('--sr2', `${dir * -20}deg`);
+    el.style.setProperty('--sr3', `${dir * 14}deg`);
+    el.style.setProperty('--sx1', `${dir * (20 + i * 8)}px`);
+    el.style.setProperty('--sx2', `${dir * (-14 - i * 4)}px`);
+    el.style.setProperty('--sx3', `${dir * (14 + i * 5)}px`);
+    el.style.animationDelay = `${i * 110}ms`;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 5200);
+  }
+}
+
 function initArtPetInteractions() {
   if (_petInited) return;
   _petInited = true;
   const app = document.getElementById('app');
   if (!app) return;
   app.addEventListener('click', (e) => {
+    const wand = e.target && e.target.closest ? e.target.closest('.cat-wand-btn') : null;
+    if (wand) {
+      e.stopPropagation();
+      wand.classList.remove('wand-jingle');
+      void wand.offsetWidth;
+      wand.classList.add('wand-jingle');
+      const r = wand.getBoundingClientRect();
+      const tipX = r.left + 60;
+      const tipY = r.top + 148;
+      const t = THEMES[ST.theme] || {};
+      spawnWandFeathers(tipX, tipY);
+      spawnPetBurst(tipX, r.top + 128, 'wand', t);
+      showPetBubble({ left: r.left + 50, top: r.bottom + 36, width: 20, bottom: r.bottom + 36 }, getPetQuote('cat', 'wand'));
+      return;
+    }
     const pet = e.target && e.target.closest ? e.target.closest('.art-pet') : null;
     if (!pet) return;
     e.stopPropagation();
@@ -3136,15 +3368,26 @@ function initArtPetInteractions() {
     spawnPetBurst(r.left + r.width / 2, r.top + r.height * 0.45, kind, t);
     showPetBubble(r, getPetQuote(motif, kind));
   });
-  window.addEventListener('resize', () => requestAnimationFrame(fitArtMidSlots), { passive: true });
+  window.addEventListener('resize', () => requestAnimationFrame(() => {
+    fitArtMidSlots();
+    syncAmbientBgOverlays();
+  }), { passive: true });
 }
 
 function renderSupportingArt(t) {
-  const artKey = t.art ? `${t.id}|${t.bgUrl || t.art}|${t.effect || ''}|${t.custom ? 'c' : 'b'}` : 'none';
+  const wandBtn = document.querySelector('.cat-wand-btn');
+  if (wandBtn) {
+    wandBtn.setAttribute('aria-label', L('摇一摇逗猫棒', 'Wiggle cat teaser wand'));
+    wandBtn.title = L('点一下逗逗小猫～', 'Click to wiggle the cat wand~');
+  }
+  const ovSig = Array.isArray(t.bgOverlays) ? t.bgOverlays.map(o => `${o.src}:${o.x},${o.y}`).join(';') : '';
+  const artKey = t.art ? `${t.id}|${t.bgUrl || t.art}|${t.effect || ''}|${ovSig}|${t.custom ? 'c' : 'b'}` : 'none';
   if (artKey === _lastArtRenderKey) return;
   _lastArtRenderKey = artKey;
+  document.querySelectorAll('.wand-shed-feather, .pet-burst').forEach(el => el.remove());
 
   const ambFx = document.getElementById('ambient-fx');
+  const ambInt = document.getElementById('ambient-interactive');
   const drape = document.getElementById('header-drape');
   const qo = document.getElementById('quota-ornament');
   const ac = document.getElementById('act-ornament');
@@ -3164,7 +3407,7 @@ function renderSupportingArt(t) {
   const diagCard = document.querySelector('.diag-4grid');
   const seCard = document.getElementById('sess-card');
 
-  [ambFx, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
+  [ambFx, ambInt, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
   [qCard, actCard, ovCard, plCard, diagCard, seCard].forEach(c => { if (c) { c.style.marginTop = ''; c.style.marginBottom = ''; } });
   _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
   renderCardImmersiveArt(t);
@@ -3257,8 +3500,81 @@ function renderSupportingArt(t) {
     </svg>`;
   };
 
+  const buildCatFeathers = () => {
+    // 8 delicate watercolor feathers gliding ONLY inside left/right open margins (never over center telemetry cards)
+    const specs = [
+      [1.8, 22, 18.5, 1.4,  24, 0.68, '#f5b59b', '#fce4d8', '#8d5b49'],
+      [5.4, 19, 22.0, 9.6, -20, 0.58, '#a7d4ea', '#e3f3fb', '#527c96'],
+      [8.6, 21, 20.2, 15.2, 22, 0.62, '#f6db96', '#fdf6dd', '#96773d'],
+      [3.2, 18, 24.0, 18.8, 18, 0.54, '#b7e2d0', '#e3f6ee', '#4e7f6d'],
+      [88.6, 21, 19.4, 4.2, -24, 0.64, '#f5b59b', '#fce4d8', '#8d5b49'],
+      [91.8, 23, 17.8, 11.4, 22, 0.70, '#b7e2d0', '#e3f6ee', '#4e7f6d'],
+      [94.8, 19, 21.6, 6.8, -18, 0.60, '#a7d4ea', '#e3f3fb', '#527c96'],
+      [96.6, 20, 23.2, 16.5, -20, 0.56, '#f6db96', '#fdf6dd', '#96773d'],
+    ];
+    return specs.map(([lx, sz, dur, del, dx, op, c1, c2, st]) => `
+      <span class="cat-feather" style="left:${lx}%;width:${sz}px;height:${Math.round(sz*1.42)}px;--fd:${dur}s;--fdl:-${del}s;--fx:${dx}px;--fop:${op}">
+        ${buildFeatherSvg(c1, c2, st, sz, Math.round(sz * 1.42))}
+      </span>`).join('');
+  };
+
+  const buildCatTeaserWand = () => `
+    <button type="button" class="cat-wand-btn" aria-label="${L('摇一摇逗猫棒', 'Wiggle cat teaser wand')}" title="${L('点一下逗逗小猫～', 'Click to wiggle the cat wand~')}">
+      <svg viewBox="0 0 96 238" width="96" height="238" fill="none" overflow="visible">
+        <defs>
+          <linearGradient id="cwWood" x1="0" y1="14" x2="64" y2="56" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#ebd0a7"/>
+            <stop offset="55%" stop-color="#d7ae7b"/>
+            <stop offset="100%" stop-color="#c3925e"/>
+          </linearGradient>
+          <radialGradient id="cwBell" cx="38%" cy="32%" r="65%">
+            <stop offset="0%" stop-color="#fff4bf"/>
+            <stop offset="58%" stop-color="#f2c861"/>
+            <stop offset="100%" stop-color="#c9902d"/>
+          </radialGradient>
+        </defs>
+        <g class="wand-rod-sway">
+          <!-- Slender sketchbook birch wand entering from top-left margin -->
+          <path d="M-4 14 L62 53.5" stroke="#7d5c43" stroke-width="5.6" stroke-linecap="round" opacity="0.45"/>
+          <path d="M-4 14 L62 53.5" stroke="url(#cwWood)" stroke-width="3.8" stroke-linecap="round"/>
+          <path d="M12 23.5 L20 28.4 M32 35.5 L40 40.3" stroke="#fff6e6" stroke-width="0.95" stroke-linecap="round" opacity="0.65"/>
+          <!-- Soft coral ribbon tie at wand tip -->
+          <path d="M56 50 C57.8 46.8, 62.5 47.6, 63 51.4 C63.6 54.4, 60 56.6, 57.6 55 Z" fill="#f3a68c" stroke="#8c5846" stroke-width="0.88" stroke-opacity="0.58"/>
+          <path d="M58.2 54.2 Q52 60 50 66.5 M61.6 55 Q67 60.5 68 67.5" stroke="#f3a68c" stroke-width="1.8" stroke-linecap="round" opacity="0.82"/>
+          <!-- Hanging elastic cord + brass jingle bell + 3 watercolor feathers -->
+          <g class="wand-tassel-sway">
+            <path d="M60 54 Q57 92 60 128" stroke="#9b7b60" stroke-width="1.3" stroke-linecap="round" opacity="0.72"/>
+            <!-- Small brass jingle bell -->
+            <circle cx="60" cy="131.5" r="6.2" fill="url(#cwBell)" stroke="#8c6222" stroke-width="0.95" stroke-opacity="0.68"/>
+            <circle cx="58" cy="129.4" r="1.5" fill="#ffffff" opacity="0.80"/>
+            <path d="M56.8 134.4 Q60 136.2 63.2 134.4" stroke="#7a5118" stroke-width="0.95" stroke-linecap="round" opacity="0.72"/>
+            <circle cx="60" cy="135" r="1.15" fill="#7a5118" opacity="0.72"/>
+            <!-- Left coral watercolor feather -->
+            <g transform="translate(56.5,137) rotate(22)">
+              <path d="M0 0 C-7.5 11, -11 28, -6.5 44 C-3.8 50, 0.5 52, 2.2 49 C5.5 41, 6.5 22, 0 0 Z" fill="#f5b398" fill-opacity="0.90" stroke="#8d5b49" stroke-width="0.9" stroke-opacity="0.55"/>
+              <path d="M0 3 C-4.6 14, -6 28, -2.8 46" stroke="#fce2d4" stroke-width="1.25" stroke-linecap="round" opacity="0.72"/>
+              <path d="M0 1 Q-2.4 24 -1.3 50" stroke="#8d5b49" stroke-width="0.9" stroke-linecap="round" opacity="0.52"/>
+            </g>
+            <!-- Right mint-sage watercolor feather -->
+            <g transform="translate(63.5,137) rotate(-21)">
+              <path d="M0 0 C7.5 11, 11 27, 6.8 43 C4.2 49, -0.5 51, -2.2 48 C-5.5 40, -6.2 22, 0 0 Z" fill="#b4e0ce" fill-opacity="0.90" stroke="#4d7c6a" stroke-width="0.9" stroke-opacity="0.55"/>
+              <path d="M0 3 C4.6 14, 5.8 28, 2.6 45" stroke="#e4f7ef" stroke-width="1.25" stroke-linecap="round" opacity="0.72"/>
+              <path d="M0 1 Q2.2 23 1.3 49" stroke="#4d7c6a" stroke-width="0.9" stroke-linecap="round" opacity="0.52"/>
+            </g>
+            <!-- Center cream-gold & sky-blue main feather -->
+            <g transform="translate(60,137)">
+              <path d="M0 0 C7.2 12, 9.6 32, 5.2 54 C3 61, -3 61, -5.2 54 C-9.6 32, -7.2 12, 0 0 Z" fill="#fff3d6" fill-opacity="0.95" stroke="#7f6348" stroke-width="0.95" stroke-opacity="0.55"/>
+              <path d="M-5.2 37 C-2.2 39.5, 2.2 39.5, 5.2 37 C6 44, 5.2 50, 4.2 54.5 C2.4 60, -2.4 60, -4.2 54.5 C-5.2 50, -6 44, -5.2 37 Z" fill="#a2d2ea" fill-opacity="0.82"/>
+              <path d="M-6 24 L-1.8 23 M6.2 29 L2 27.5 M-5.5 43 L-1.6 41.5" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round" opacity="0.78"/>
+              <path d="M0 1 Q-0.7 30 0.5 60" stroke="#7f6348" stroke-width="1.0" stroke-linecap="round" opacity="0.58"/>
+            </g>
+          </g>
+        </g>
+      </svg>
+    </button>`;
+
   if (t.custom) {
-    setAmbientBackdrop(t.bgUrl || '');
+    setAmbientBackdrop(t.bgUrl || '', t.bgOverlays || null);
     if (t.effect === 'snow') {
       const flakes = Array.from({length: 36}, (_, idx) => {
         const x = (idx * 2.8 + (idx % 5) * 1.1) % 98 + 1;
@@ -3282,6 +3598,8 @@ function renderSupportingArt(t) {
       if (ambFx) ambFx.innerHTML = buildDandelionPuffs();
     } else if (t.effect === 'butterflies') {
       if (ambFx) ambFx.innerHTML = buildForestButterflies();
+    } else if (t.effect === 'feathers') {
+      if (ambFx) ambFx.innerHTML = buildCatFeathers();
     } else if (t.effect === 'stars') {
       if (ambFx) ambFx.innerHTML = buildCustomStars(t);
     }
@@ -3352,10 +3670,12 @@ function renderSupportingArt(t) {
   }
 
   // Full-bleed scenic painting backdrop matched to this Art Theme (reuses persistent <img> + decode cache!)
-  setAmbientBackdrop(BG[t.art] || '');
+  setAmbientBackdrop(BG[t.art] || '', t.bgOverlays || null);
 
   if (t.art === 'cat') {
-    // A1 Sketchbook Cat: breathable layout + 3 living cat heroes (cat_sleep, cat_hero, cat_laptop) + long washi/yarn trims
+    // A1 Sketchbook Cat: breathable layout + 3 living cat heroes + gliding margin feathers + interactive top-left cat wand
+    if (ambFx) ambFx.innerHTML = buildCatFeathers();
+    if (ambInt) ambInt.innerHTML = buildCatTeaserWand();
     qo.innerHTML = `<img src="${ART.cat_banner}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:20%;height:34px;" />`;
     ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="bottom:-16px;left:14px;height:28px;" />`;
     ov.innerHTML = `
