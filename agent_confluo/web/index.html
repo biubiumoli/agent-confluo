@@ -6294,11 +6294,14 @@ function render() {
                       <div class="flex items-center gap-1.5 min-w-0">
                         <span class="l5 w-3 shrink-0">${cOpen?'▾':'▸'}</span>
                         <span class="p-lbl px-1.5 py-0.5 rounded shrink-0" style="background:var(--pill-bg);color:${ch.role==='安全审查'?wTx:tx}">${escHtml(trDyn(ch.role))}</span>
-                        <span class="l5b font-semibold truncate" style="color:var(--ink)">${escHtml(trDyn(ch.title))}</span>
+                        <span class="l5b font-semibold truncate" style="color:var(--ink)" title="${escHtml(trDyn(ch.title))}">${escHtml(trDyn(ch.title))}</span>
                       </div>
                       ${cSpanTxt ? `<div class="pl-4 mt-0.5 p-lbl truncate ${cTimeTip?'q-tip-host':''}" ${cTimeTip?`data-tip="${encodeURIComponent(cTimeTip)}"`:''}>${L('起止','Span')} ${escHtml(cSpanTxt)}</div>` : ''}
                     </div>
-                    <div class="col-span-3 sm:col-span-2 l5 truncate">${escHtml(ch.model)} · ${L(`${chTotalCalls}轮`, `${chTotalCalls} turns`)}</div>
+                    <div class="col-span-3 sm:col-span-2 min-w-0">
+                      <div class="l5 font-medium truncate" style="color:var(--ink2)" title="${escHtml(ch.model)}">${escHtml(ch.model)}</div>
+                      <div class="p-lbl mt-0.5 truncate">${L(`${chTotalCalls}轮`, `${chTotalCalls} turns`)}</div>
+                    </div>
                     <div class="hidden sm:block sm:col-span-2 text-right l5b whitespace-nowrap">${fmtK(ch.totK)} / ${fmtK(ch.outK)}</div>
                     <div class="col-span-2 sm:col-span-1 text-right l5b whitespace-nowrap" style="color:${ch.cache<85?wTx:tx}">${ch.cache.toFixed(1)}%</div>
                     <div class="col-span-2 sm:col-span-2 text-right l5b whitespace-nowrap">${fmtSec(ch.durSec)} · <strong style="color:var(--ink)">$${ch.cost.toFixed(2)}</strong></div>
@@ -6472,7 +6475,7 @@ function render() {
             <div class="flex items-center gap-1.5 min-w-0">
               <span class="l5 w-3 shrink-0">${open?'▾':'▸'}</span>
               <i class="w-2 h-2 rounded-full shrink-0" style="background:${col}"></i>
-              <span class="l4 font-semibold truncate">${escHtml(trDyn(s.title))}</span>
+              <span class="l4 font-semibold truncate" title="${escHtml(trDyn(s.title))}">${escHtml(trDyn(s.title))}</span>
               ${s.client==='t3' && ST.installed.T3 ? `<span class="t3-badge shrink-0">T3</span>` : ''}
               <span class="hidden xl:inline l5 px-1.5 py-0.5 rounded shrink-0" style="background:var(--pill-bg)">${escHtml(trDyn(s.tag))}</span>
             </div>
@@ -6481,7 +6484,10 @@ function render() {
               ${(s.startedAt && s.lastActiveAt) ? `<span class="shrink-0 opacity-75">(${escHtml(trDyn(s.when))})</span>` : ''}
             </div>
           </div>
-          <div class="hidden lg:block lg:col-span-2 l5 truncate">${escHtml(s.model)} · ${escHtml(rowRoundsTxt)}</div>
+          <div class="hidden lg:block lg:col-span-2 min-w-0">
+            <div class="l5 font-medium truncate" style="color:var(--ink2)" title="${escHtml(s.model)}">${escHtml(s.model)}</div>
+            <div class="p-lbl mt-0.5 truncate" title="${escHtml(rowRoundsTxt)}">${escHtml(rowRoundsTxt)}</div>
+          </div>
           <div class="hidden sm:block sm:col-span-2 lg:col-span-2 text-right l5b whitespace-nowrap">${rowSt.totStr} / ${rowSt.outStr}</div>
           <div class="col-span-2 sm:col-span-1 lg:col-span-1 text-right l5b whitespace-nowrap q-tip-host" data-tip="${encodeURIComponent(buildCacheBreakdownTip({ title:`${L('会话缓存细分','Session Cache Breakdown')} · ${s.pf}`, ...s.cacheBreak, read:rowSt.cache }))}" style="color:${rowSt.cache<85?wTx:tx}"><span class="underline decoration-dotted">${rowSt.cache.toFixed(1)}%</span></div>
           <div class="hidden sm:block sm:col-span-1 lg:col-span-1 text-right l5b whitespace-nowrap pr-2">${sTtftCell}</div>
