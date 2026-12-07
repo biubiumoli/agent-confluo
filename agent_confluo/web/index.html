@@ -816,12 +816,10 @@
     }
     .twinkle-star {
       animation: starTwinkle var(--td, 3.8s) ease-in-out var(--tdl, 0s) infinite;
-      transform-box: fill-box;
-      transform-origin: center;
     }
     @keyframes starTwinkle {
-      0%, 100% { opacity: 0.38; transform: scale(0.86); }
-      50%      { opacity: 0.96; transform: scale(1.12); }
+      0%, 100% { opacity: 0.28; }
+      50%      { opacity: 0.96; }
     }
     .puff-drift {
       position: absolute;
@@ -1051,6 +1049,8 @@
       z-index: 1;
       pointer-events: none;
       overflow: hidden;
+      contain: strict;
+      transform: translateZ(0);
     }
     .star-hero-back {
       position: fixed;
@@ -1071,20 +1071,26 @@
       filter: drop-shadow(0 0 14px rgba(255, 224, 142, 0.56));
     }
     .orrery-sidereal {
-      transform-box: fill-box;
-      transform-origin: center;
+      position: absolute;
+      inset: 0;
+      backface-visibility: hidden;
       animation: orrerySlowDrift 180s linear infinite;
     }
     @keyframes orrerySlowDrift {
       from { transform: rotate(0deg); }
       to   { transform: rotate(360deg); }
     }
-    .orrery-r1, .orrery-r2, .orrery-r3 {
+    .orrery-r1-wrap {
+      position: absolute;
+      inset: 0;
+      transition: transform 0.95s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .star-hero-back.is-lit .orrery-r1-wrap { transform: rotate(16deg); }
+    .orrery-r2, .orrery-r3 {
       transform-box: fill-box;
       transform-origin: center;
       transition: transform 0.95s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
     }
-    .star-hero-back.is-lit .orrery-r1 { transform: rotate(16deg); }
     .star-hero-back.is-lit .orrery-r2 { transform: rotate(-20deg); }
     .star-hero-back.is-lit .orrery-r3 { transform: scale(1.075); }
     .star-hero-back .orrery-rays { opacity: 0.62; transition: opacity 0.45s ease; }
@@ -3759,7 +3765,7 @@ function renderSupportingArt(t) {
       [7.2,  44, 34.5, 16.4, -18, 0.72, 'wh_jelly_aqua'],
       [4.2,  32, 41.0, 28.0,  14, 0.56, 'wh_jelly_coral'],
       [89.6, 68, 26.5,  9.5, -22, 0.92, 'wh_jelly_coral'],
-      [85.2, 46, 32.8, 21.8,  18, 0.74, 'wh_jelly_aqua'],
+      [86.8, 46, 32.8, 21.8,  18, 0.74, 'wh_jelly_aqua'],
       [93.6, 34, 39.2,  1.6, -14, 0.58, 'wh_jelly_lavender'],
     ];
     return specs.map(([lx, w, dur, del, dx, op, key]) => {
@@ -3934,23 +3940,22 @@ function renderSupportingArt(t) {
 
     const heroBackHtml = `
       <div id="star-hero-back" class="star-hero-back">
-        <svg viewBox="0 0 540 540" width="540" height="540" fill="none">
+        <!-- Layer 1: Outer Graduated Zodiac & Horary Ring in its own GPU-composited SVG layer (0 SVG layouts!) -->
+        <div class="orrery-r1-wrap">
+          <svg class="orrery-sidereal" viewBox="0 0 540 540" width="540" height="540" fill="none">
+            <circle cx="${cx}" cy="${cy}" r="254" stroke="currentColor" stroke-width="0.65" stroke-dasharray="3 5" opacity="0.72"/>
+            <circle cx="${cx}" cy="${cy}" r="244" stroke="currentColor" stroke-width="0.95" opacity="0.95"/>
+            <circle cx="${cx}" cy="${cy}" r="232" stroke="currentColor" stroke-width="0.72" opacity="0.84"/>
+            <circle cx="${cx}" cy="${cy}" r="206" stroke="currentColor" stroke-width="0.88" opacity="0.92"/>
+            ${tickMarks(cx, cy, 236, 244, 5, 30)}
+            ${zodiacSpokes}
+            ${star4(cx - 254, cy, 6.2, '')}${star4(cx, cy - 254, 5.4, '')}${star4(cx, cy + 254, 5.4, '')}
+          </svg>
+        </div>
+        <svg class="absolute inset-0" viewBox="0 0 540 540" width="540" height="540" fill="none">
           <!-- Vertical celestial meridian axis extending above & below the Grand Orrery -->
           <line x1="${cx}" y1="6" x2="${cx}" y2="534" stroke="currentColor" stroke-width="0.55" stroke-dasharray="2 4.5" opacity="0.52"/>
           <line x1="6" y1="${cy}" x2="534" y2="${cy}" stroke="currentColor" stroke-width="0.55" stroke-dasharray="2 4.5" opacity="0.48"/>
-          <!-- Layer 1: Outer Graduated Zodiac & Horary Ring (sidereal drift + hover +16deg) -->
-          <g class="orrery-r1">
-            <g class="orrery-sidereal">
-              <circle cx="${cx}" cy="${cy}" r="254" stroke="currentColor" stroke-width="0.65" stroke-dasharray="3 5" opacity="0.72"/>
-              <circle cx="${cx}" cy="${cy}" r="244" stroke="currentColor" stroke-width="0.95" opacity="0.95"/>
-              <circle cx="${cx}" cy="${cy}" r="232" stroke="currentColor" stroke-width="0.72" opacity="0.84"/>
-              <circle cx="${cx}" cy="${cy}" r="206" stroke="currentColor" stroke-width="0.88" opacity="0.92"/>
-              ${tickMarks(cx, cy, 236, 244, 5, 30)}
-              ${zodiacSpokes}
-              <!-- Delicate outer orbital crown stars -->
-              ${star4(cx - 254, cy, 6.2, '')}${star4(cx, cy - 254, 5.4, '')}${star4(cx, cy + 254, 5.4, '')}
-            </g>
-          </g>
           <!-- Layer 2: Middle Lunar-Phase Band & Intersecting Ecliptic Orbits (hover counter-rotates -20deg!) -->
           <g class="orrery-r2">
             <circle cx="${cx}" cy="${cy}" r="186" stroke="currentColor" stroke-width="0.62" stroke-dasharray="2 4" opacity="0.72"/>
