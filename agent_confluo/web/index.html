@@ -938,7 +938,7 @@
       66%  { transform: translate3d(var(--sx2, -16px), 215px, 0) rotate(var(--sr2, -22deg)) scale(0.98); opacity: 0.80; }
       100% { transform: translate3d(var(--sx3, 18px), 340px, 0) rotate(var(--sr3, 14deg)) scale(0.90); opacity: 0; }
     }
-    /* A3 Starlight Atlas: ultra-fine hairline champagne-gold celestial zones (hover-to-illuminate) */
+    /* A3 Starlight Atlas: luminous hairline champagne-gold celestial zones + 540px Grand Celestial Orrery hero */
     .star-atlas-root {
       position: fixed;
       inset: 0;
@@ -948,7 +948,7 @@
       position: fixed;
       top: 90px;
       bottom: 24px;
-      width: 170px;
+      width: 168px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -956,9 +956,8 @@
       pointer-events: none;
     }
     .star-atlas-rail.rail-l { left: clamp(8px, calc((100vw - 1320px) * 0.14), 68px); }
-    .star-atlas-rail.rail-r { right: clamp(8px, calc((100vw - 1320px) * 0.14), 68px); }
-    @media (max-width: 1319px) {
-      .star-atlas-rail { display: none; }
+    @media (max-width: 1279px) {
+      .star-atlas-rail, .star-hero-back, .star-hero-hit { display: none !important; }
     }
     .star-zone {
       position: relative;
@@ -966,26 +965,27 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      width: 168px;
+      width: 164px;
       padding: 4px;
       border: 0;
       background: transparent;
-      color: #e4ce98;
-      opacity: 0.30;
+      color: #eedba7;
+      opacity: 0.46;
       pointer-events: auto;
       cursor: pointer;
       user-select: none;
       -webkit-user-select: none;
       transition: opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1), transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), color 0.35s ease, filter 0.38s ease;
     }
-    .star-atlas-root:has(.star-zone:hover) .star-zone:not(:hover) {
-      opacity: 0.15;
+    .star-atlas-root:has(.star-zone:hover) .star-zone:not(:hover),
+    .star-atlas-root.is-hero-lit .star-zone {
+      opacity: 0.22;
     }
     .star-zone:hover, .star-zone:focus-visible {
-      opacity: 0.98;
-      color: #ffe7ac;
-      transform: scale(1.035);
-      filter: drop-shadow(0 0 8px rgba(255, 224, 146, 0.48));
+      opacity: 1;
+      color: #fff0be;
+      transform: scale(1.04);
+      filter: drop-shadow(0 0 10px rgba(255, 226, 150, 0.58));
       outline: none;
     }
     .star-zone .sz-spin {
@@ -993,14 +993,14 @@
       transform-origin: center;
       transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .star-zone:hover .sz-spin { transform: rotate(15deg); }
+    .star-zone:hover .sz-spin { transform: rotate(16deg); }
     .star-zone .sz-rays {
       transform-box: fill-box;
       transform-origin: center;
-      opacity: 0.55;
+      opacity: 0.65;
       transition: transform 0.6s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.38s ease;
     }
-    .star-zone:hover .sz-rays { opacity: 1; transform: scale(1.07); }
+    .star-zone:hover .sz-rays { opacity: 1; transform: scale(1.08); }
     .star-zone .sz-node {
       transform-box: fill-box;
       transform-origin: center;
@@ -1011,7 +1011,7 @@
       margin-top: 2px;
       font-size: 9.5px;
       letter-spacing: 0.14em;
-      color: #ffe8b0;
+      color: #fff0be;
       white-space: nowrap;
       opacity: 0;
       transform: translateY(3px);
@@ -1019,26 +1019,106 @@
       pointer-events: none;
     }
     .star-zone:hover .sz-lbl, .star-zone:focus-visible .sz-lbl {
-      opacity: 0.88;
+      opacity: 0.92;
+      transform: translateY(0);
+    }
+    /* Right-side Hero Centerpiece ("Grand Celestial Orrery"): visual layer sits strictly at z-1 (under frosted cards z-10!) */
+    #ambient-back-art {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .star-hero-back {
+      position: fixed;
+      top: 52%;
+      right: clamp(-248px, calc(-266px + (100vw - 1440px) * 0.42), -86px);
+      width: 540px;
+      height: 540px;
+      transform: translateY(-50%);
+      color: #eedba7;
+      opacity: 0.48;
+      pointer-events: none;
+      transition: opacity 0.45s cubic-bezier(0.22, 1, 0.36, 1), color 0.4s ease, filter 0.45s ease;
+    }
+    .star-hero-back.is-dimmed { opacity: 0.24; }
+    .star-hero-back.is-lit {
+      opacity: 1;
+      color: #fff2c4;
+      filter: drop-shadow(0 0 14px rgba(255, 224, 142, 0.56));
+    }
+    .orrery-sidereal {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: orrerySlowDrift 180s linear infinite;
+    }
+    @keyframes orrerySlowDrift {
+      from { transform: rotate(0deg); }
+      to   { transform: rotate(360deg); }
+    }
+    .orrery-r1, .orrery-r2, .orrery-r3 {
+      transform-box: fill-box;
+      transform-origin: center;
+      transition: transform 0.95s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.45s ease;
+    }
+    .star-hero-back.is-lit .orrery-r1 { transform: rotate(16deg); }
+    .star-hero-back.is-lit .orrery-r2 { transform: rotate(-20deg); }
+    .star-hero-back.is-lit .orrery-r3 { transform: scale(1.075); }
+    .star-hero-back .orrery-rays { opacity: 0.62; transition: opacity 0.45s ease; }
+    .star-hero-back.is-lit .orrery-rays { opacity: 1; }
+    /* Invisible hover/click corridor strictly inside the open right margin (never overlaps card buttons!) */
+    .star-hero-hit {
+      position: fixed;
+      top: 120px;
+      bottom: 60px;
+      right: 0;
+      width: clamp(162px, calc((100vw - 1100px) * 0.44), 340px);
+      padding: 0;
+      border: 0;
+      background: transparent;
+      pointer-events: auto;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      align-items: center;
+      padding-bottom: 14px;
+    }
+    .star-hero-hit:focus-visible { outline: none; }
+    .star-hero-lbl {
+      font-size: 10px;
+      letter-spacing: 0.16em;
+      color: #fff2c4;
+      text-shadow: 0 1px 8px rgba(6, 11, 24, 0.9);
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 0.35s ease, transform 0.35s ease;
+      pointer-events: none;
+    }
+    .star-hero-hit:hover .star-hero-lbl,
+    .star-hero-hit:focus-visible .star-hero-lbl {
+      opacity: 0.94;
       transform: translateY(0);
     }
     #app.tex-star .art-mid-slot .art-motif-svg {
-      opacity: 0.60;
+      opacity: 0.72;
       transition: opacity 0.35s ease, filter 0.35s ease;
     }
     #app.tex-star .card:hover .art-mid-slot .art-motif-svg {
-      opacity: 0.98;
-      filter: drop-shadow(0 0 5px rgba(242, 201, 107, 0.42));
+      opacity: 1;
+      filter: drop-shadow(0 0 6px rgba(242, 201, 107, 0.48));
     }
     #app.tex-star .art-edge-trim {
-      opacity: 0.52;
+      opacity: 0.62;
       transition: opacity 0.35s ease;
     }
-    #app.tex-star .card:hover .art-edge-trim { opacity: 0.92; }
+    #app.tex-star .card:hover .art-edge-trim { opacity: 0.96; }
     @media (prefers-reduced-motion: reduce) {
       .snow-flake, .ocean-bubble, .twinkle-star, .puff-drift, .forest-bfly, .bfly-wing-l, .bfly-wing-r,
-      .cat-feather, .wand-rod-sway, .wand-tassel-sway, .wand-shed-feather { animation: none !important; }
-      .star-zone, .star-zone .sz-spin, .star-zone .sz-rays, .star-zone .sz-node { transition: none !important; }
+      .cat-feather, .wand-rod-sway, .wand-tassel-sway, .wand-shed-feather, .orrery-sidereal { animation: none !important; }
+      .star-zone, .star-zone .sz-spin, .star-zone .sz-rays, .star-zone .sz-node,
+      .star-hero-back, .orrery-r1, .orrery-r2, .orrery-r3 { transition: none !important; }
     }
 
     .washi-l { background: repeating-linear-gradient(-45deg, rgba(142,214,190,0.42) 0 5px, rgba(110,180,223,0.40) 5px 10px); border-radius: 2px; }
@@ -1069,6 +1149,7 @@
     </div>
     <div id="ambient-fx" class="absolute inset-0 pointer-events-none"></div>
   </div>
+  <div id="ambient-back-art" aria-hidden="true"></div>
   <div id="ambient-interactive" class="fixed inset-0 pointer-events-none z-20 overflow-hidden"></div>
 
   <!-- UNIFIED TOP BAR -->
@@ -3395,6 +3476,7 @@ function getPetQuote(motif, kind) {
     return msg;
   }
   const szQuotes = {
+    'sz-orrery':    L(`天球星盘共振 ✦ 缓存命中 ${cache}%，本窗口累计省下 $${saved}`, `Grand Orrery in resonance ✦ ${cache}% cache hit, $${saved} saved`),
     'sz-astrolabe': L(`星盘经纬校准 ✦ 缓存命中 ${cache}%，轨道零偏移`, `Astrolabe aligned ✦ ${cache}% cache hit, zero drift`),
     'sz-ursa':      L(`北极星恒定指引 ✧ 已稳健记录 ${calls.toLocaleString()} 次调用`, `Polaris steady ✧ ${calls.toLocaleString()} calls charted`),
     'sz-phases':    L(`月相盈亏流转 ☾ 缓存累计为你省下 $${saved}`, `Lunar phases turning ☾ $${saved} saved via cache`),
@@ -3462,6 +3544,15 @@ function initArtPetInteractions() {
   const app = document.getElementById('app');
   if (!app) return;
   app.addEventListener('click', (e) => {
+    const heroHit = e.target && e.target.closest ? e.target.closest('.star-hero-hit') : null;
+    if (heroHit) {
+      e.stopPropagation();
+      const t = THEMES[ST.theme] || {};
+      const r = heroHit.getBoundingClientRect();
+      spawnPetBurst(r.left + r.width * 0.48, r.top + r.height * 0.45, 'star', t);
+      showPetBubble({ left: r.left, top: r.top + r.height * 0.42, width: r.width, bottom: r.top + r.height * 0.55 }, getPetQuote('star', 'sz-orrery'));
+      return;
+    }
     const sz = e.target && e.target.closest ? e.target.closest('.star-zone') : null;
     if (sz) {
       e.stopPropagation();
@@ -3516,6 +3607,8 @@ function renderSupportingArt(t) {
     const lbl = el.querySelector('.sz-lbl');
     if (lbl) lbl.textContent = L(el.dataset.zh, el.dataset.en);
   });
+  const heroLbl = document.querySelector('.star-hero-lbl');
+  if (heroLbl) heroLbl.textContent = L('天球星盘 · Grand Orrery', 'Grand Celestial Orrery');
   const ovSig = Array.isArray(t.bgOverlays) ? t.bgOverlays.map(o => `${o.src}:${o.x},${o.y}`).join(';') : '';
   const artKey = t.art ? `${t.id}|${t.bgUrl || t.art}|${t.effect || ''}|${ovSig}|${t.custom ? 'c' : 'b'}` : 'none';
   if (artKey === _lastArtRenderKey) return;
@@ -3523,6 +3616,7 @@ function renderSupportingArt(t) {
   document.querySelectorAll('.wand-shed-feather, .pet-burst').forEach(el => el.remove());
 
   const ambFx = document.getElementById('ambient-fx');
+  const ambBack = document.getElementById('ambient-back-art');
   const ambInt = document.getElementById('ambient-interactive');
   const drape = document.getElementById('header-drape');
   const qo = document.getElementById('quota-ornament');
@@ -3543,7 +3637,7 @@ function renderSupportingArt(t) {
   const diagCard = document.querySelector('.diag-4grid');
   const seCard = document.getElementById('sess-card');
 
-  [ambFx, ambInt, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
+  [ambFx, ambBack, ambInt, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
   [qCard, actCard, ovCard, plCard, diagCard, seCard].forEach(c => { if (c) { c.style.marginTop = ''; c.style.marginBottom = ''; } });
   _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
   renderCardImmersiveArt(t);
@@ -3663,158 +3757,220 @@ function renderSupportingArt(t) {
     </button>`;
 
   const buildStarlightAtlas = () => {
-    // 6 ultra-fine engraved champagne-gold celestial zones (hover-to-illuminate, zero idle CPU!)
-    const tickMarks = (cx, cy, r1, r2, step) => {
+    // Luminous hairline champagne-gold celestial system:
+    // Left rail: 3 refined supporting zones | Right side: 540px Grand Celestial Orrery centerpiece ("王炸")!
+    const tickMarks = (cx, cy, r1, r2, step, majorStep = 45) => {
       let s = '';
       for (let deg = 0; deg < 360; deg += step) {
         const rad = deg * Math.PI / 180;
-        const x1 = (cx + Math.cos(rad) * r1).toFixed(1), y1 = (cy + Math.sin(rad) * r1).toFixed(1);
+        const maj = deg % majorStep === 0;
+        const rr1 = maj ? (r1 - 3.5) : r1;
+        const x1 = (cx + Math.cos(rad) * rr1).toFixed(1), y1 = (cy + Math.sin(rad) * rr1).toFixed(1);
         const x2 = (cx + Math.cos(rad) * r2).toFixed(1), y2 = (cy + Math.sin(rad) * r2).toFixed(1);
-        s += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="currentColor" stroke-width="${deg % 45 === 0 ? '0.85' : '0.5'}" opacity="${deg % 45 === 0 ? '0.9' : '0.55'}"/>`;
+        s += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="currentColor" stroke-width="${maj ? '0.95' : '0.55'}" opacity="${maj ? '0.95' : '0.62'}"/>`;
       }
       return s;
     };
-    const star4 = (x, y, r) => `<path class="sz-node" d="M${x} ${y-r} L${x+r*0.2} ${y-r*0.2} L${x+r} ${y} L${x+r*0.2} ${y+r*0.2} L${x} ${y+r} L${x-r*0.2} ${y+r*0.2} L${x-r} ${y} L${x-r*0.2} ${y-r*0.2} Z" fill="currentColor"/>`;
+    const star4 = (x, y, r, cls = 'sz-node') => `<path${cls ? ` class="${cls}"` : ''} d="M${x} ${y-r} L${x+r*0.2} ${y-r*0.2} L${x+r} ${y} L${x+r*0.2} ${y+r*0.2} L${x} ${y+r} L${x-r*0.2} ${y+r*0.2} L${x-r} ${y} L${x-r*0.2} ${y-r*0.2} Z" fill="currentColor"/>`;
     const sunRays = (cx, cy, r1, r2, n) => {
       let s = '';
       for (let i = 0; i < n; i++) {
         const rad = (i * 360 / n) * Math.PI / 180;
         const long = i % 2 === 0;
-        const rr = long ? r2 : (r1 + (r2 - r1) * 0.58);
-        s += `<line x1="${(cx + Math.cos(rad)*r1).toFixed(1)}" y1="${(cy + Math.sin(rad)*r1).toFixed(1)}" x2="${(cx + Math.cos(rad)*rr).toFixed(1)}" y2="${(cy + Math.sin(rad)*rr).toFixed(1)}" stroke="currentColor" stroke-width="0.52" opacity="${long ? '0.85' : '0.48'}"/>`;
+        const rr = long ? r2 : (r1 + (r2 - r1) * 0.56);
+        s += `<line x1="${(cx + Math.cos(rad)*r1).toFixed(1)}" y1="${(cy + Math.sin(rad)*r1).toFixed(1)}" x2="${(cx + Math.cos(rad)*rr).toFixed(1)}" y2="${(cy + Math.sin(rad)*rr).toFixed(1)}" stroke="currentColor" stroke-width="${long ? '0.68' : '0.48'}" opacity="${long ? '0.90' : '0.52'}"/>`;
       }
       return s;
     };
 
-    // 1. Left-Top: Fine Hairline Astrolabe Dial (replaces chunky brass wheel!)
+    // 1. Left-Top: Corner Astrolabe & Polaris Arc
     const zAstrolabe = `
       <button type="button" class="star-zone" data-sz="sz-astrolabe" data-zh="星盘经纬 · Astrolabe" data-en="Astrolabe Dial">
-        <svg viewBox="0 0 160 160" width="154" height="154" fill="none">
-          <path d="M10 46 A36 36 0 0 1 46 10 M10 34 A24 24 0 0 1 34 10" stroke="currentColor" stroke-width="0.65" opacity="0.6"/>
-          <path d="M10 10 L58 10 M10 10 L10 58" stroke="currentColor" stroke-width="0.55" opacity="0.45"/>
+        <svg viewBox="0 0 160 160" width="150" height="150" fill="none">
+          <path d="M10 48 A38 38 0 0 1 48 10 M10 35 A25 25 0 0 1 35 10" stroke="currentColor" stroke-width="0.72" opacity="0.68"/>
+          <path d="M10 10 L62 10 M10 10 L10 62" stroke="currentColor" stroke-width="0.6" opacity="0.52"/>
           <g class="sz-spin">
-            <circle cx="84" cy="84" r="60" stroke="currentColor" stroke-width="0.7" stroke-dasharray="2.5 3.5" opacity="0.82"/>
-            <circle cx="84" cy="84" r="52" stroke="currentColor" stroke-width="0.75" opacity="0.9"/>
-            <circle cx="84" cy="84" r="41" stroke="currentColor" stroke-width="0.55" opacity="0.68"/>
-            ${tickMarks(84, 84, 47, 52, 15)}
+            <circle cx="84" cy="84" r="58" stroke="currentColor" stroke-width="0.78" stroke-dasharray="2.5 3.5" opacity="0.86"/>
+            <circle cx="84" cy="84" r="50" stroke="currentColor" stroke-width="0.85" opacity="0.95"/>
+            <circle cx="84" cy="84" r="39" stroke="currentColor" stroke-width="0.6" opacity="0.72"/>
+            ${tickMarks(84, 84, 45, 50, 15, 45)}
           </g>
-          <circle cx="84" cy="84" r="26" stroke="currentColor" stroke-width="0.65" opacity="0.78"/>
-          <ellipse cx="84" cy="84" rx="52" ry="17" transform="rotate(-24 84 84)" stroke="currentColor" stroke-width="0.6" stroke-dasharray="1.8 3" opacity="0.65"/>
-          <line x1="84" y1="16" x2="84" y2="152" stroke="currentColor" stroke-width="0.5" opacity="0.5"/>
-          <line x1="16" y1="84" x2="152" y2="84" stroke="currentColor" stroke-width="0.5" opacity="0.5"/>
+          <circle cx="84" cy="84" r="24" stroke="currentColor" stroke-width="0.72" opacity="0.82"/>
+          <ellipse cx="84" cy="84" rx="50" ry="16" transform="rotate(-24 84 84)" stroke="currentColor" stroke-width="0.65" stroke-dasharray="2 3" opacity="0.72"/>
+          <line x1="84" y1="18" x2="84" y2="150" stroke="currentColor" stroke-width="0.55" opacity="0.55"/>
+          <line x1="18" y1="84" x2="150" y2="84" stroke="currentColor" stroke-width="0.55" opacity="0.55"/>
           <g class="sz-rays">${sunRays(84, 84, 8.5, 19, 16)}</g>
-          <circle cx="84" cy="84" r="5.5" stroke="currentColor" stroke-width="0.8" fill="none"/>
-          ${star4(84, 84, 3.6)}${star4(84, 24, 3.2)}${star4(144, 84, 3.0)}${star4(36, 126, 2.8)}
+          <circle cx="84" cy="84" r="5.5" stroke="currentColor" stroke-width="0.85" fill="none"/>
+          ${star4(84, 84, 3.8)}${star4(84, 26, 3.4)}${star4(142, 84, 3.2)}${star4(36, 126, 3.0)}
         </svg>
         <span class="sz-lbl">${L('星盘经纬 · Astrolabe', 'Astrolabe Dial')}</span>
       </button>`;
 
-    // 2. Left-Mid: Etched Ursa Minor / Polaris Constellation
+    // 2. Left-Mid: Etched Ursa Minor & Cassiopeia Twin Star-Chart
     const zUrsa = `
-      <button type="button" class="star-zone" data-sz="sz-ursa" data-zh="小熊座 · Ursa Minor" data-en="Ursa Minor · Polaris">
-        <svg viewBox="0 0 160 150" width="154" height="144" fill="none">
-          <path d="M18 118 Q76 12 142 36" stroke="currentColor" stroke-width="0.55" stroke-dasharray="1.5 3.5" opacity="0.48"/>
-          <polyline points="34,26 62,48 84,66 94,94 128,96 134,122 102,118 94,94" stroke="currentColor" stroke-width="0.78" opacity="0.88"/>
-          <g class="sz-rays">${sunRays(34, 26, 4.5, 11, 8)}</g>
-          ${star4(34, 26, 5.2)}${star4(62, 48, 3.2)}${star4(84, 66, 3.0)}${star4(94, 94, 3.4)}${star4(128, 96, 3.6)}${star4(134, 122, 4.2)}${star4(102, 118, 3.2)}
-          <circle cx="42" cy="108" r="7.5" stroke="currentColor" stroke-width="0.65" opacity="0.75"/>
-          <ellipse cx="42" cy="108" rx="14" ry="4" transform="rotate(-18 42 108)" stroke="currentColor" stroke-width="0.6" opacity="0.72"/>
-          <circle cx="116" cy="40" r="1.1" fill="currentColor" opacity="0.7"/><circle cx="24" cy="72" r="1.0" fill="currentColor" opacity="0.65"/>
+      <button type="button" class="star-zone" data-sz="sz-ursa" data-zh="极星图谱 · Polaris Atlas" data-en="Polaris Star Atlas">
+        <svg viewBox="0 0 164 166" width="158" height="160" fill="none">
+          <path d="M16 126 Q74 14 148 40" stroke="currentColor" stroke-width="0.6" stroke-dasharray="1.8 3.6" opacity="0.56"/>
+          <polyline points="32,26 60,48 84,64 94,92 128,94 134,120 102,116 94,92" stroke="currentColor" stroke-width="0.88" opacity="0.92"/>
+          <polyline points="20,144 46,130 68,148 92,134 114,152" stroke="currentColor" stroke-width="0.72" opacity="0.76"/>
+          <g class="sz-rays">${sunRays(32, 26, 5, 12.5, 8)}</g>
+          ${star4(32, 26, 5.6)}${star4(60, 48, 3.5)}${star4(84, 64, 3.2)}${star4(94, 92, 3.6)}${star4(128, 94, 4.0)}${star4(134, 120, 4.5)}${star4(102, 116, 3.4)}
+          ${star4(20, 144, 3.0)}${star4(46, 130, 3.4)}${star4(68, 148, 3.2)}${star4(92, 134, 3.0)}${star4(114, 152, 3.4)}
+          <circle cx="42" cy="96" r="8" stroke="currentColor" stroke-width="0.72" opacity="0.82"/>
+          <ellipse cx="42" cy="96" rx="15" ry="4.4" transform="rotate(-18 42 96)" stroke="currentColor" stroke-width="0.68" opacity="0.78"/>
         </svg>
-        <span class="sz-lbl">${L('小熊座 · Ursa Minor', 'Ursa Minor · Polaris')}</span>
+        <span class="sz-lbl">${L('极星图谱 · Polaris Atlas', 'Polaris Star Atlas')}</span>
       </button>`;
 
-    // 3. Left-Bottom: Vertical Hairline Lunar Phase Pendant
+    // 3. Left-Bottom: Vertical Hairline Lunar Phase Drop
     const zPhases = `
       <button type="button" class="star-zone" data-sz="sz-phases" data-zh="月相轨迹 · Lunar Phases" data-en="Lunar Phases">
-        <svg viewBox="0 0 160 176" width="154" height="168" fill="none">
-          <line x1="80" y1="8" x2="80" y2="164" stroke="currentColor" stroke-width="0.55" stroke-dasharray="1.6 3.2" opacity="0.65"/>
-          <path d="M52 44 A42 42 0 0 1 108 44 M46 132 A46 46 0 0 0 114 132" stroke="currentColor" stroke-width="0.55" opacity="0.55"/>
-          ${star4(80, 12, 3.6)}
-          <!-- Waxing crescent -->
-          <path class="sz-node" d="M80 28 A8 8 0 1 1 80 44 A5.6 8 0 1 0 80 28 Z" stroke="currentColor" stroke-width="0.75" fill="currentColor" fill-opacity="0.16"/>
-          <!-- First quarter -->
-          <circle class="sz-node" cx="80" cy="62" r="7" stroke="currentColor" stroke-width="0.7"/>
-          <path d="M80 55 A7 7 0 0 1 80 69 Z" fill="currentColor" fill-opacity="0.28"/>
-          <!-- Full moon with fine starburst halo -->
-          <g class="sz-rays">${sunRays(80, 92, 12, 23, 20)}</g>
-          <circle class="sz-node" cx="80" cy="92" r="10.5" stroke="currentColor" stroke-width="0.85" fill="currentColor" fill-opacity="0.10"/>
-          <circle cx="80" cy="92" r="7.5" stroke="currentColor" stroke-width="0.45" stroke-dasharray="1.5 2.5" opacity="0.6"/>
-          <!-- Waning crescent -->
-          <path class="sz-node" d="M80 116 A8 8 0 1 0 80 132 A5.6 8 0 1 1 80 116 Z" stroke="currentColor" stroke-width="0.75" fill="currentColor" fill-opacity="0.16"/>
-          ${star4(80, 152, 4.0)}
-          <path d="M12 126 A34 34 0 0 0 46 160 M12 138 A22 22 0 0 0 34 160" stroke="currentColor" stroke-width="0.6" opacity="0.55"/>
+        <svg viewBox="0 0 160 176" width="152" height="168" fill="none">
+          <line x1="80" y1="8" x2="80" y2="164" stroke="currentColor" stroke-width="0.62" stroke-dasharray="1.8 3.2" opacity="0.72"/>
+          <path d="M52 44 A42 42 0 0 1 108 44 M46 132 A46 46 0 0 0 114 132" stroke="currentColor" stroke-width="0.62" opacity="0.62"/>
+          ${star4(80, 12, 4.0)}
+          <path class="sz-node" d="M80 28 A8 8 0 1 1 80 44 A5.6 8 0 1 0 80 28 Z" stroke="currentColor" stroke-width="0.82" fill="currentColor" fill-opacity="0.22"/>
+          <circle class="sz-node" cx="80" cy="62" r="7" stroke="currentColor" stroke-width="0.78"/>
+          <path d="M80 55 A7 7 0 0 1 80 69 Z" fill="currentColor" fill-opacity="0.34"/>
+          <g class="sz-rays">${sunRays(80, 92, 12, 24, 20)}</g>
+          <circle class="sz-node" cx="80" cy="92" r="10.5" stroke="currentColor" stroke-width="0.92" fill="currentColor" fill-opacity="0.14"/>
+          <circle cx="80" cy="92" r="7.5" stroke="currentColor" stroke-width="0.5" stroke-dasharray="1.5 2.5" opacity="0.68"/>
+          <path class="sz-node" d="M80 116 A8 8 0 1 0 80 132 A5.6 8 0 1 1 80 116 Z" stroke="currentColor" stroke-width="0.82" fill="currentColor" fill-opacity="0.22"/>
+          ${star4(80, 152, 4.4)}
+          <path d="M12 124 A36 36 0 0 0 48 160 M12 137 A23 23 0 0 0 35 160" stroke="currentColor" stroke-width="0.68" opacity="0.62"/>
         </svg>
         <span class="sz-lbl">${L('月相轨迹 · Lunar Phases', 'Lunar Phases')}</span>
       </button>`;
 
-    // 4. Right-Top: Ultra-Fine Hollow Filigree Crescent & Halo (replaces bulky yellow moon!)
-    const zCrescent = `
-      <button type="button" class="star-zone" data-sz="sz-crescent" data-zh="纤月星芒 · Crescent Halo" data-en="Crescent Halo">
-        <svg viewBox="0 0 160 168" width="154" height="162" fill="none">
-          <path d="M114 10 A36 36 0 0 1 150 46 M126 10 A24 24 0 0 1 150 34" stroke="currentColor" stroke-width="0.65" opacity="0.6"/>
-          <path d="M150 10 L102 10 M150 10 L150 58" stroke="currentColor" stroke-width="0.55" opacity="0.45"/>
-          <g class="sz-spin">
-            <circle cx="76" cy="78" r="54" stroke="currentColor" stroke-width="0.6" stroke-dasharray="1.8 4" opacity="0.72"/>
-            <circle cx="76" cy="78" r="44" stroke="currentColor" stroke-width="0.55" opacity="0.55"/>
-            <circle cx="76" cy="24" r="2.2" fill="currentColor" opacity="0.85"/>
-            <circle cx="130" cy="78" r="1.8" fill="currentColor" opacity="0.75"/>
-            <circle cx="22" cy="78" r="1.8" fill="currentColor" opacity="0.75"/>
+    // 4. RIGHT HERO CENTERPIECE ("王炸"): 540x540 Grand Celestial Orrery & Lunar-Phase Mandala!
+    // Built with 4 counter-rotating ultra-fine engraved champagne-gold layers:
+    //  - Outer Graduated Zodiac & Horary Wheel (R=248/232/206, 72 degree ticks + 12 sector spokes + 12 zodiac diamonds)
+    //  - Middle Lunar-Phase Orbital Band (R=178, 7 curved lunar phases along the visible left hemisphere + constellations)
+    //  - Inner Filigree Crescent Sanctuary + 36-ray gossamer sunburst + 8-point hollow astronomical compass rose!
+    const cx = 270, cy = 270;
+    const zodiacSpokes = Array.from({length: 12}, (_, k) => {
+      const deg = k * 30;
+      const rad = deg * Math.PI / 180;
+      const x1 = (cx + Math.cos(rad) * 206).toFixed(1), y1 = (cy + Math.sin(rad) * 206).toFixed(1);
+      const x2 = (cx + Math.cos(rad) * 232).toFixed(1), y2 = (cy + Math.sin(rad) * 232).toFixed(1);
+      const midRad = (deg + 15) * Math.PI / 180;
+      const mx = (cx + Math.cos(midRad) * 219).toFixed(1), my = (cy + Math.sin(midRad) * 219).toFixed(1);
+      return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="currentColor" stroke-width="0.75" opacity="0.85"/>`
+        + (k % 2 === 0
+          ? star4(Number(mx), Number(my), 4.2, '')
+          : `<circle cx="${mx}" cy="${my}" r="2.6" stroke="currentColor" stroke-width="0.72" fill="none" opacity="0.88"/>`);
+    }).join('');
+
+    // 7 graduated lunar phases arranged symmetrically along the visible left hemisphere (120deg..240deg)
+    const lunarArcPhases = [
+      [126, 'new'], [144, 'waxC'], [162, 'firstQ'], [180, 'full'], [198, 'lastQ'], [216, 'wanC'], [234, 'new']
+    ].map(([deg, kind]) => {
+      const rad = deg * Math.PI / 180;
+      const px = +(cx + Math.cos(rad) * 168).toFixed(1);
+      const py = +(cy + Math.sin(rad) * 168).toFixed(1);
+      if (kind === 'full') {
+        return `<g>
+          ${sunRays(px, py, 14, 26, 20)}
+          <circle cx="${px}" cy="${py}" r="12" stroke="currentColor" stroke-width="1.05" fill="currentColor" fill-opacity="0.18"/>
+          <circle cx="${px}" cy="${py}" r="8.2" stroke="currentColor" stroke-width="0.55" stroke-dasharray="1.6 2.6" opacity="0.75"/>
+          ${star4(px, py, 3.6, '')}
+        </g>`;
+      }
+      if (kind === 'firstQ' || kind === 'lastQ') {
+        const sweep = kind === 'firstQ' ? 1 : 0;
+        return `<g>
+          <circle cx="${px}" cy="${py}" r="9.5" stroke="currentColor" stroke-width="0.88" fill="none"/>
+          <path d="M${px} ${py-9.5} A9.5 9.5 0 0 ${sweep} ${px} ${py+9.5} Z" fill="currentColor" fill-opacity="0.32"/>
+        </g>`;
+      }
+      if (kind === 'waxC' || kind === 'wanC') {
+        const s1 = kind === 'waxC' ? 1 : 0, s2 = kind === 'waxC' ? 0 : 1;
+        return `<path d="M${px} ${py-8.5} A8.5 8.5 0 1 ${s1} ${px} ${py+8.5} A5.5 8.5 0 1 ${s2} ${px} ${py-8.5} Z" stroke="currentColor" stroke-width="0.88" fill="currentColor" fill-opacity="0.24"/>`;
+      }
+      return `<g>
+        <circle cx="${px}" cy="${py}" r="6.5" stroke="currentColor" stroke-width="0.75" stroke-dasharray="1.8 2.2" fill="none" opacity="0.85"/>
+        <circle cx="${px}" cy="${py}" r="1.8" fill="currentColor" opacity="0.85"/>
+      </g>`;
+    }).join('');
+
+    const heroBackHtml = `
+      <div id="star-hero-back" class="star-hero-back">
+        <svg viewBox="0 0 540 540" width="540" height="540" fill="none">
+          <!-- Vertical celestial meridian axis extending above & below the Grand Orrery -->
+          <line x1="${cx}" y1="6" x2="${cx}" y2="534" stroke="currentColor" stroke-width="0.55" stroke-dasharray="2 4.5" opacity="0.52"/>
+          <line x1="6" y1="${cy}" x2="534" y2="${cy}" stroke="currentColor" stroke-width="0.55" stroke-dasharray="2 4.5" opacity="0.48"/>
+          <!-- Layer 1: Outer Graduated Zodiac & Horary Ring (sidereal drift + hover +16deg) -->
+          <g class="orrery-r1">
+            <g class="orrery-sidereal">
+              <circle cx="${cx}" cy="${cy}" r="254" stroke="currentColor" stroke-width="0.65" stroke-dasharray="3 5" opacity="0.72"/>
+              <circle cx="${cx}" cy="${cy}" r="244" stroke="currentColor" stroke-width="0.95" opacity="0.95"/>
+              <circle cx="${cx}" cy="${cy}" r="232" stroke="currentColor" stroke-width="0.72" opacity="0.84"/>
+              <circle cx="${cx}" cy="${cy}" r="206" stroke="currentColor" stroke-width="0.88" opacity="0.92"/>
+              ${tickMarks(cx, cy, 236, 244, 5, 30)}
+              ${zodiacSpokes}
+              <!-- Delicate outer orbital crown stars -->
+              ${star4(cx - 254, cy, 6.2, '')}${star4(cx, cy - 254, 5.4, '')}${star4(cx, cy + 254, 5.4, '')}
+            </g>
           </g>
-          <g class="sz-rays">${sunRays(76, 78, 25, 40, 28)}</g>
-          <!-- Slender hollow engraved crescent moon (delicate filigree, never a heavy solid blob) -->
-          <path class="sz-node" d="M84 54 A24 24 0 1 0 98 92 A19 20 0 1 1 84 54 Z" stroke="currentColor" stroke-width="0.95" fill="currentColor" fill-opacity="0.14"/>
-          <path d="M81 58 A20 20 0 0 0 88 91" stroke="currentColor" stroke-width="0.5" stroke-dasharray="1.5 2.5" opacity="0.7"/>
-          ${star4(87, 74, 4.4)}
-          <line x1="76" y1="122" x2="76" y2="154" stroke="currentColor" stroke-width="0.55" opacity="0.65"/>
-          ${star4(76, 156, 3.8)}
-          <circle cx="76" cy="138" r="3.2" stroke="currentColor" stroke-width="0.65" fill="none"/>
-        </svg>
-        <span class="sz-lbl">${L('纤月星芒 · Crescent Halo', 'Crescent Halo')}</span>
-      </button>`;
-
-    // 5. Right-Mid: Etched Cassiopeia W-Constellation
-    const zCassiopeia = `
-      <button type="button" class="star-zone" data-sz="sz-cassiopeia" data-zh="仙后座 · Cassiopeia" data-en="Cassiopeia">
-        <svg viewBox="0 0 160 144" width="154" height="138" fill="none">
-          <ellipse cx="82" cy="74" rx="64" ry="26" transform="rotate(-14 82 74)" stroke="currentColor" stroke-width="0.55" stroke-dasharray="2 4" opacity="0.52"/>
-          <polyline points="22,52 50,94 82,66 112,96 140,46" stroke="currentColor" stroke-width="0.8" opacity="0.88"/>
-          <g class="sz-rays">${sunRays(82, 66, 4.5, 11, 8)}</g>
-          ${star4(22, 52, 4.0)}${star4(50, 94, 4.5)}${star4(82, 66, 5.0)}${star4(112, 96, 3.8)}${star4(140, 46, 4.2)}
-          <circle cx="38" cy="34" r="1.2" fill="currentColor" opacity="0.72"/>
-          <circle cx="122" cy="116" r="1.3" fill="currentColor" opacity="0.68"/>
-          <circle cx="68" cy="118" r="1.0" fill="currentColor" opacity="0.6"/>
-          <path d="M98 30 L124 22" stroke="currentColor" stroke-width="0.5" opacity="0.45"/>
-          ${star4(126, 21, 2.4)}
-        </svg>
-        <span class="sz-lbl">${L('仙后座 · Cassiopeia', 'Cassiopeia')}</span>
-      </button>`;
-
-    // 6. Right-Bottom: Celestial Compass Rose & Corner Fan
-    const zCompass = `
-      <button type="button" class="star-zone" data-sz="sz-compass" data-zh="天球罗盘 · Celestial Rose" data-en="Celestial Rose">
-        <svg viewBox="0 0 160 160" width="154" height="154" fill="none">
-          <g class="sz-spin">
-            <circle cx="76" cy="78" r="56" stroke="currentColor" stroke-width="0.65" stroke-dasharray="2 3.5" opacity="0.75"/>
-            <circle cx="76" cy="78" r="44" stroke="currentColor" stroke-width="0.75" opacity="0.85"/>
-            ${tickMarks(76, 78, 40, 44, 15)}
+          <!-- Layer 2: Middle Lunar-Phase Band & Intersecting Ecliptic Orbits (hover counter-rotates -20deg!) -->
+          <g class="orrery-r2">
+            <circle cx="${cx}" cy="${cy}" r="186" stroke="currentColor" stroke-width="0.62" stroke-dasharray="2 4" opacity="0.72"/>
+            <circle cx="${cx}" cy="${cy}" r="168" stroke="currentColor" stroke-width="0.82" opacity="0.88"/>
+            <circle cx="${cx}" cy="${cy}" r="146" stroke="currentColor" stroke-width="0.58" opacity="0.65"/>
+            <!-- Tilted intersecting elliptical planetary tracks -->
+            <ellipse cx="${cx}" cy="${cy}" rx="196" ry="74" transform="rotate(-28 ${cx} ${cy})" stroke="currentColor" stroke-width="0.68" stroke-dasharray="2.2 3.8" opacity="0.72"/>
+            <ellipse cx="${cx}" cy="${cy}" rx="196" ry="74" transform="rotate(28 ${cx} ${cy})" stroke="currentColor" stroke-width="0.62" stroke-dasharray="2.2 3.8" opacity="0.62"/>
+            <!-- Subtle constellation arcs woven in the upper-left and lower-left visible quadrants -->
+            <polyline points="118,176 146,158 176,164 196,144" stroke="currentColor" stroke-width="0.78" opacity="0.82"/>
+            ${star4(118, 176, 3.8, '')}${star4(146, 158, 3.2, '')}${star4(176, 164, 4.2, '')}${star4(196, 144, 3.4, '')}
+            <polyline points="116,362 148,384 182,374 204,398" stroke="currentColor" stroke-width="0.78" opacity="0.82"/>
+            ${star4(116, 362, 3.6, '')}${star4(148, 384, 4.2, '')}${star4(182, 374, 3.2, '')}${star4(204, 398, 3.8, '')}
+            <!-- 7 Graduated Lunar-Phase Medallions curving along the visible left arc -->
+            ${lunarArcPhases}
           </g>
-          <!-- Slender 8-point hollow astronomical compass rose -->
-          <path class="sz-node" d="M76 26 L82 72 L128 78 L82 84 L76 130 L70 84 L24 78 L70 72 Z" stroke="currentColor" stroke-width="0.82" fill="currentColor" fill-opacity="0.10"/>
-          <path d="M46 48 L73 75 M106 48 L79 75 M106 108 L79 81 M46 108 L73 81" stroke="currentColor" stroke-width="0.65" opacity="0.75"/>
-          <circle cx="76" cy="78" r="5" stroke="currentColor" stroke-width="0.8" fill="none"/>
-          <circle cx="76" cy="78" r="1.8" fill="currentColor"/>
-          ${star4(76, 22, 3.0)}${star4(132, 78, 2.8)}
-          <path d="M114 150 A36 36 0 0 0 150 114 M126 150 A24 24 0 0 0 150 126" stroke="currentColor" stroke-width="0.6" opacity="0.58"/>
-          <path d="M150 150 L104 150 M150 150 L150 104" stroke="currentColor" stroke-width="0.55" opacity="0.45"/>
+          <!-- Layer 3: Inner Sacred Sunburst, Filigree Crescent & Astronomical Rose (hover blooms!) -->
+          <g class="orrery-r3">
+            <circle cx="${cx}" cy="${cy}" r="118" stroke="currentColor" stroke-width="0.82" opacity="0.88"/>
+            <circle cx="${cx}" cy="${cy}" r="106" stroke="currentColor" stroke-width="0.55" stroke-dasharray="1.8 3" opacity="0.72"/>
+            <g class="orrery-rays">${sunRays(cx, cy, 62, 102, 36)}</g>
+            <!-- Hollow filigree crescent cradling the inner star sanctuary -->
+            <path d="M292 206 A66 66 0 1 0 292 334 A50 56 0 1 1 292 206 Z" stroke="currentColor" stroke-width="1.1" fill="currentColor" fill-opacity="0.14"/>
+            <path d="M284 214 A56 56 0 0 0 284 326" stroke="currentColor" stroke-width="0.6" stroke-dasharray="2 3" opacity="0.78"/>
+            <!-- Slender 8-point astronomical compass rose at center -->
+            <path d="M${cx} 214 L277 263 L326 ${cy} L277 277 L${cx} 326 L263 277 L214 ${cy} L263 263 Z" stroke="currentColor" stroke-width="0.85" fill="currentColor" fill-opacity="0.10"/>
+            <circle cx="${cx}" cy="${cy}" r="10" stroke="currentColor" stroke-width="0.88" fill="none"/>
+            ${star4(cx, cy, 5.5, '')}
+          </g>
         </svg>
-        <span class="sz-lbl">${L('天球罗盘 · Celestial Rose', 'Celestial Rose')}</span>
-      </button>`;
+      </div>`;
 
-    return `<div class="star-atlas-root">
+    const interactiveHtml = `<div id="star-atlas-root" class="star-atlas-root">
       <div class="star-atlas-rail rail-l">${zAstrolabe}${zUrsa}${zPhases}</div>
-      <div class="star-atlas-rail rail-r">${zCrescent}${zCassiopeia}${zCompass}</div>
+      <button type="button" id="star-hero-hit" class="star-hero-hit" aria-label="${L('天球星盘 · 点击查看星象状态', 'Grand Celestial Orrery')}">
+        <span class="star-hero-lbl">${L('天球星盘 · Grand Orrery', 'Grand Celestial Orrery')}</span>
+      </button>
     </div>`;
+
+    return { heroBackHtml, interactiveHtml };
+  };
+
+  const bindStarHeroHover = () => {
+    const hit = document.getElementById('star-hero-hit');
+    const back = document.getElementById('star-hero-back');
+    const root = document.getElementById('star-atlas-root');
+    if (!hit || !back || !root) return;
+    const setHeroLit = (lit) => {
+      back.classList.toggle('is-lit', lit);
+      root.classList.toggle('is-hero-lit', lit);
+    };
+    hit.addEventListener('mouseenter', () => setHeroLit(true));
+    hit.addEventListener('mouseleave', () => setHeroLit(false));
+    hit.addEventListener('focus', () => setHeroLit(true));
+    hit.addEventListener('blur', () => setHeroLit(false));
+    root.querySelectorAll('.star-zone').forEach(z => {
+      z.addEventListener('mouseenter', () => back.classList.add('is-dimmed'));
+      z.addEventListener('mouseleave', () => back.classList.remove('is-dimmed'));
+    });
   };
 
   if (t.custom) {
@@ -3964,7 +4120,10 @@ function renderSupportingArt(t) {
           <path class="twinkle-star" style="--td:${(3.8+(idx%4)*0.9).toFixed(1)}s;--tdl:${(idx*0.52).toFixed(2)}s" d="M${x} ${y-4} L${x+0.9} ${y-0.9} L${x+4} ${y} L${x+0.9} ${y+0.9} L${x} ${y+4} L${x-0.9} ${y+0.9} L${x-4} ${y} L${x-0.9} ${y-0.9} Z" fill="${col}" opacity="0.78"/>
         `).join('')}
       </svg>`;
-    if (ambInt) ambInt.innerHTML = buildStarlightAtlas();
+    const starAtlas = buildStarlightAtlas();
+    if (ambBack) ambBack.innerHTML = starAtlas.heroBackHtml;
+    if (ambInt) ambInt.innerHTML = starAtlas.interactiveHtml;
+    bindStarHeroHover();
     drape.innerHTML = `
       <svg class="w-full h-[46px] max-w-[1320px] mx-auto block" viewBox="0 0 1320 46" fill="none">
         ${[[28,22,t.a,4.0],[74,34,t.c,3.2],[1240,36,t.a,4.2],[1290,22,t.c,3.2]].map(([x,len,col,sz])=>`
