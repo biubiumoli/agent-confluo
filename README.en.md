@@ -23,10 +23,12 @@
 
 Agent Confluo ships with 20 built-in themes (8 original illustrated art themes and 12 day/night minimalist palettes), 0% to 100% card transparency controls, `Cover` / `Contain` backdrop fitting, and built-in English / Chinese (`中 / EN`) UI switching that automatically follows your browser language.
 
-| Starlight Atlas (Night Art) | Sunlit Pomegranate (Minimalist Day) |
+Each art theme features layered, non-intrusive visual craftsmanship: **bespoke long card-edge trims** (washi tape, gilded astrolabe rulers, jazz staves, ocean waves, and forest vines), **low-opacity storybook watermarks** layered strictly beneath telemetry data, **adaptive open-header linear motifs** that fill unused header breathing room (such as Big Dipper, Orion's Belt, and Cassiopeia constellations, lo-fi audio waveforms, paw trails, or botanical sprigs), and **3 to 4 curated clickable hero stickers** with zero idle overhead, crisp click particles, and bilingual live-data quote bubbles. Frosted card glass is GPU-compositor isolated so long-page scrolling stays crystal clear with zero fog flash.
+
+| Starlight Atlas (Night Art · Constellations & Gilded Trim) | Daylight Garnet (Minimalist Day) |
 | :---: | :---: |
-| ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/en/demo_a3_starlight.png) | ![Agent Confluo Sunlit Pomegranate Minimalist Day Theme](docs/screenshots/en/demo_k2d_day.png) |
-| **Per-Model Speed, Multi-Axis Diagnostics, and Session Drill-Down (Vinyl Jazz Cat)** | **Single-Session Turn-by-Turn Cache Decay and Gap Zoom Modal** |
+| ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/en/demo_a3_starlight.png) | ![Agent Confluo Daylight Garnet Minimalist Day Theme](docs/screenshots/en/demo_k2d_day.png) |
+| **Models & Diagnostics (Vinyl Jazz Cat · Waveforms & Interactive Quote)** | **Single-Session Turn-by-Turn Cache Decay and Gap Zoom Modal** |
 | ![Agent Confluo Models and Diagnostics](docs/screenshots/en/demo_a4_jazzcat.png) | ![Agent Confluo Session Zoom Modal](docs/screenshots/en/demo_session_zoom.png) |
 
 ## Core Features

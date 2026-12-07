@@ -59,8 +59,9 @@ Agent Confluo 支持在开源主仓库之外加载本地自定义主题包，无
 | `tipEn` | 否 | 英文界面下显示的可选英文简介，最长 160 字符 |
 | `bg` 或 `bgImage` | 否 | 相对路径图片（如 `"bg.webp"`）或 PNG、JPEG、WebP 的内联 Data URL |
 | `effect` | 否 | 可选纯 CSS 氛围动效，支持 `"none"`（无）、`"snow"`（落雪）、`"bubbles"`（气泡）、`"stars"`（星光）、`"dandelions"`（蒲公英）或 `"butterflies"`（蝴蝶），默认 `"none"` |
+| `motif` | 否 | 可选沉浸式矢量装饰套件，支持 `"cat"`、`"pastel"`、`"star"`、`"lofi"`、`"prince"`、`"whale"`、`"forest"`、`"dream"`、`"totoro"` 或 `"winter"`；启用后自动配置配套的卡片底层绘本水印、章节分割饰线、长幅卡片边饰以及空档标题区主题线纹 |
 | `colors` | 否 | 按需覆盖默认配色参数，仅允许合法的十六进制色值或 `rgb()`、`rgba()` 颜色函数 |
-| `stickers` | 否 | 卡片边缘装饰贴纸，按安全槽位声明图片与坐标 |
+| `stickers` | 否 | 卡片外沿与内部留白区装饰贴纸，按安全槽位声明图片、坐标及可选点击交互主角类型（`pet`） |
 
 ### 常用配色参数示例
 
@@ -106,25 +107,33 @@ Agent Confluo 支持在开源主仓库之外加载本地自定义主题包，无
   "mode": "day",
   "tip": "柔和日式水彩留白，竹影青苔与风铃",
   "bg": "bg.webp",
+  "motif": "forest",
   "stickers": {
-    "qo": [{ "src": "stickers/windbell.png", "top": -20, "right": 40, "height": 38, "rotate": -4 }],
+    "qo": [{ "src": "stickers/windbell.png", "top": -20, "leftPct": 68, "height": 38, "rotate": -4, "pet": "forest" }],
     "ac": [{ "src": "stickers/teacup.png", "bottom": -12, "left": 36, "height": 30 }],
-    "mo": [{ "src": "stickers/leaf.png", "height": 28 }]
+    "mo": [{ "src": "stickers/leaf.png", "height": 28 }],
+    "sessFoot": [{ "src": "stickers/moss.png", "height": 30, "pet": "garden" }]
   }
 }
 ```
 
 可用贴纸槽位说明：
 
-- `qo`：订阅额度卡片外沿
-- `ac`：Token 活动热力图卡片外沿
-- `ov`：核心 KPI 总览卡片外沿
-- `pl`：平台对比卡片外沿
-- `mo`：分模型用量卡片右上角内联图标（仅需填写 `src` 与 `height`）
-- `dg`：诊断图表区卡片外沿
-- `se`：单会话明细卡片外沿
+- **卡片外沿槽位**：
+  - `qo`：订阅额度卡片外沿
+  - `ac`：Token 活动热力图卡片外沿
+  - `ov`：核心 KPI 总览卡片外沿
+  - `pl`：平台对比卡片外沿
+  - `mo`：分模型用量卡片右上角内联图标（仅需填写 `src` 与 `height`）
+  - `dg`：诊断图表区卡片外沿
+  - `se`：单会话明细卡片外沿
+- **卡片内部留白槽位**（仅在大屏宽口留白处安全嵌入，空间不足时自动避让隐藏）：
+  - `ovMid`：总览 KPI 标题栏右侧留白区
+  - `modMid`：分模型用量标题栏留白区
+  - `sessFoot`：会话列表底部页脚留白区
+  - `actMid` / `verMid` / `sessMid`：年度热力图、诊断区及会话区标题栏中部可选留白区（若未放置贴纸且主题启用了 `motif`，宽屏留白区会自动渲染对应风格的星座、声波、藤蔓等极细线性装饰）
 
-每张贴纸支持以下属性：`src`（图片路径或 Data URL）、`height`（16 至 96 像素）、`top` / `bottom` / `left` / `right`（-64 至 160 像素）、`rotate`（-45 至 45 度）、`opacity`（0.15 至 1.0）、`flipX`、`flipY`、`centerX` 以及 `desktopOnly`（默认 `true`，窄屏下自动隐藏）。
+每张贴纸支持以下属性：`src`（图片路径或 Data URL）、`height`（16 至 96 像素）、`top` / `bottom` / `left` / `right`（-64 至 240 像素）、`leftPct`（2 至 98 百分比横向定位）、`rotate`（-45 至 45 度）、`opacity`（0.15 至 1.0）、`flipX`、`flipY`、`centerX`、`desktopOnly`（除 `mo` 外默认 `true`，窄屏下自动隐藏），以及可选交互属性 `pet`（支持 `"cat"`、`"sleep"`、`"yarn"`、`"garden"`、`"butterfly"`、`"star"`、`"vinyl"`、`"coffee"`、`"prince"`、`"rose"`、`"whale"`、`"forest"`、`"dream"`、`"totoro"`、`"snow"`、`"cottage"`；建议每套主题仅精选 3 至 4 枚主角贴纸开启点击彩蛋气泡与轻粒子特效，以保持视觉层次与清爽观感）。
 
 ## 5. 安全与隐私约束
 

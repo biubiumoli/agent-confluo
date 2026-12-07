@@ -59,8 +59,9 @@ External themes support two zero-build formats:
 | `tipEn` | No | Optional English tooltip description shown when the UI is in English (max 160 characters) |
 | `bg` or `bgImage` | No | Relative image path (such as `"bg.webp"`) or inline PNG, JPEG, or WebP Data URL |
 | `effect` | No | Optional CSS ambient effect: `"none"`, `"snow"`, `"bubbles"`, `"stars"`, `"dandelions"`, or `"butterflies"` (defaults to `"none"`) |
+| `motif` | No | Optional immersive vector motif suite: `"cat"`, `"pastel"`, `"star"`, `"lofi"`, `"prince"`, `"whale"`, `"forest"`, `"dream"`, `"totoro"`, or `"winter"`; automatically adds matched low-opacity card watermarks, chapter ornaments, bespoke long card-edge trims, and adaptive open-header linear accents |
 | `colors` | No | Optional overrides for theme color tokens (validated `#hex`, `rgb()`, or `rgba()` values only) |
-| `stickers` | No | Optional decorative card-edge stickers placed in whitelisted slots |
+| `stickers` | No | Optional card-edge and interior-whitespace decorative stickers in whitelisted slots, with optional click-interactive hero presets (`pet`) |
 
 ### Color Token Overrides
 
@@ -106,25 +107,33 @@ Use transparent-background PNG or WebP images for stickers:
   "mode": "day",
   "tip": "Soft watercolor garden with bamboo shadows and wind chimes",
   "bg": "bg.webp",
+  "motif": "forest",
   "stickers": {
-    "qo": [{ "src": "stickers/windbell.png", "top": -20, "right": 40, "height": 38, "rotate": -4 }],
+    "qo": [{ "src": "stickers/windbell.png", "top": -20, "leftPct": 68, "height": 38, "rotate": -4, "pet": "forest" }],
     "ac": [{ "src": "stickers/teacup.png", "bottom": -12, "left": 36, "height": 30 }],
-    "mo": [{ "src": "stickers/leaf.png", "height": 28 }]
+    "mo": [{ "src": "stickers/leaf.png", "height": 28 }],
+    "sessFoot": [{ "src": "stickers/moss.png", "height": 30, "pet": "garden" }]
   }
 }
 ```
 
 Available sticker slots:
 
-- `qo`: Quota strip outer border
-- `ac`: Annual token activity card outer border
-- `ov`: Overview KPI card outer border
-- `pl`: Platform comparison card outer border
-- `mo`: Inline icon on the top-right corner of the model table header (only `src` and `height` needed)
-- `dg`: Diagnostics section outer border
-- `se`: Sessions section outer border
+- **Outer card-edge slots**:
+  - `qo`: Quota strip outer border
+  - `ac`: Annual token activity card outer border
+  - `ov`: Overview KPI card outer border
+  - `pl`: Platform comparison card outer border
+  - `mo`: Inline icon on the top-right corner of the model table header (only `src` and `height` needed)
+  - `dg`: Diagnostics section outer border
+  - `se`: Sessions section outer border
+- **Interior whitespace slots** (safely tucked into desktop breathing room and automatically hidden whenever space gets tight):
+  - `ovMid`: Open header space inside the Overview KPI card
+  - `modMid`: Open header space inside the Models table card
+  - `sessFoot`: Open footer band below the Sessions list
+  - `actMid` / `verMid` / `sessMid`: Optional open header bands for Activity, Diagnostics, and Sessions (when left unoccupied on themes with `motif` enabled, wide open header spaces automatically display subtle theme-matched linear motifs such as constellations, audio waveforms, or botanical sprigs)
 
-Supported sticker attributes: `src`, `height` (16 to 96 px), `top` / `bottom` / `left` / `right` (-64 to 160 px), `rotate` (-45 to 45 deg), `opacity` (0.15 to 1.0), `flipX`, `flipY`, `centerX`, and `desktopOnly` (defaults to `true`).
+Supported sticker attributes: `src`, `height` (16 to 96 px), `top` / `bottom` / `left` / `right` (-64 to 240 px), `leftPct` (2 to 98% horizontal positioning), `rotate` (-45 to 45 deg), `opacity` (0.15 to 1.0), `flipX`, `flipY`, `centerX`, `desktopOnly` (defaults to `true`, except `mo`), and optional `pet` (`"cat"`, `"sleep"`, `"yarn"`, `"garden"`, `"butterfly"`, `"star"`, `"vinyl"`, `"coffee"`, `"prince"`, `"rose"`, `"whale"`, `"forest"`, `"dream"`, `"totoro"`, `"snow"`, `"cottage"`; recommended for 3 to 4 hero stickers per theme to trigger click particles and live-data quote bubbles without cluttering the interface).
 
 ## 5. Security Guarantees
 

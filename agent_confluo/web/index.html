@@ -2298,6 +2298,7 @@ function fitArtMidSlots() {
         return;
       }
     }
+    slot.style.display = '';
     slot.style.visibility = '';
     slot.querySelectorAll('.art-wing-svg').forEach(w => { w.style.display = ''; });
     const cs = getComputedStyle(slot);
@@ -2309,15 +2310,19 @@ function fitArtMidSlots() {
       slot.querySelectorAll('.art-wing-svg').forEach(w => { w.style.display = 'none'; });
       cw = child.getBoundingClientRect().width || 40;
     }
-    if (avail < cw + 14) slot.style.visibility = 'hidden';
+    if (avail < cw + 14) {
+      slot.style.display = 'none';
+    }
   });
 }
 
 function syncDynamicArtSlots() {
   const qm = document.getElementById('quota-mid-slot');
   if (qm) {
-    qm.innerHTML = _dynArtSlots.quotaMid || '';
-    qm.style.paddingLeft = _dynArtSlots.quotaPadL ? `${_dynArtSlots.quotaPadL}px` : '';
+    qm.innerHTML = _dynArtSlots.quotaMid
+      ? `<span class="inline-flex items-center" style="${_dynArtSlots.quotaPadL ? `margin-left:${_dynArtSlots.quotaPadL}px` : ''}">${_dynArtSlots.quotaMid}</span>`
+      : '';
+    qm.style.paddingLeft = '';
   }
   const vm = document.getElementById('verdict-mid-slot');
   if (vm) vm.innerHTML = _dynArtSlots.verMid || '';
