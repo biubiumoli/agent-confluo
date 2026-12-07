@@ -34,8 +34,18 @@ _SAFE_COLOR_RE = re.compile(
 _SAFE_DATA_IMG_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]{16,}$")
 _MAX_JSON_BYTES = 16 * 1024 * 1024  # allow standalone single-file packs with embedded base64 art
 _MAX_ASSET_BYTES = 12 * 1024 * 1024
-_STICKER_SLOTS = frozenset({"qo", "ac", "ov", "pl", "mo", "dg", "se"})
+_STICKER_SLOTS = frozenset({
+    "qo", "ac", "ov", "pl", "mo", "dg", "se",
+    "actMid", "verMid", "ovMid", "modMid", "sessMid", "sessFoot",
+})
 _ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "stars", "dandelions", "butterflies"})
+_ALLOWED_MOTIFS = frozenset({
+    "cat", "pastel", "star", "lofi", "prince", "whale", "forest", "dream", "totoro", "winter",
+})
+_ALLOWED_PETS = frozenset({
+    "cat", "sleep", "yarn", "garden", "butterfly", "star", "vinyl", "coffee",
+    "prince", "rose", "whale", "forest", "dream", "totoro", "snow", "cottage",
+})
 
 _DAY_DEFAULTS: dict[str, Any] = {
     "mode": "day",
@@ -249,6 +259,9 @@ def _sanitize_stickers(
                 entry["flipY"] = True
             if item.get("centerX") is True:
                 entry["centerX"] = True
+            pet = str(item.get("pet") or "").strip().lower()
+            if pet in _ALLOWED_PETS:
+                entry["pet"] = pet
             entry["desktopOnly"] = bool(item.get("desktopOnly", slot != "mo"))
             clean_items.append(entry)
         if clean_items:
@@ -303,6 +316,9 @@ def _normalize_theme_doc(
     effect = str(raw.get("effect") or "none").strip().lower()
     if effect not in _ALLOWED_EFFECTS:
         effect = "none"
+    motif = str(raw.get("motif") or "").strip().lower()
+    if motif not in _ALLOWED_MOTIFS:
+        motif = ""
 
     tip = str(raw.get("tip") or f"自定义本地主题 · {name}").strip()[:120]
     raw_name_en = raw.get("nameEn") or raw.get("name_en")
@@ -334,6 +350,8 @@ def _normalize_theme_doc(
         "stickers": stickers,
         "effect": effect,
     }
+    if motif:
+        out["motif"] = motif
     if name_en:
         out["nameEn"] = name_en
     if tip_en:

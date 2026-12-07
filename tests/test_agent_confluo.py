@@ -993,9 +993,12 @@ class TestParsersAndReconciliation(unittest.TestCase):
                         "mode": "day",
                         "bg": "bg.png",
                         "effect": "dandelions",
+                        "motif": "totoro",
                         "colors": {"c": "#2b7fff", "a": "red; background:url(http://evil.com)"},
                         "stickers": {
-                            "qo": [{"src": "stickers/icon.png", "top": -18, "right": 32, "height": 34}],
+                            "qo": [{"src": "stickers/icon.png", "top": -18, "right": 32, "height": 34, "pet": "totoro"}],
+                            "ovMid": [{"src": "stickers/icon.png", "height": 28, "pet": "xss_bad"}],
+                            "sessFoot": [{"src": "stickers/icon.png", "height": 30, "pet": "prince"}],
                             "ac": [{"src": "evil.png", "top": 0}],
                         },
                     }
@@ -1010,12 +1013,17 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(th["nameEn"], "Warm Sunset")
             self.assertEqual(th["tipEn"], "Golden evening watercolor palette")
             self.assertEqual(th["effect"], "dandelions")
+            self.assertEqual(th["motif"], "totoro")
             self.assertEqual(th["bgUrl"], "/api/themes/asset/my_sunset/bg.png")
             self.assertEqual(th["c"], "#2b7fff")
             # Malicious CSS color injection rejected (fell back to safe default)
             self.assertNotIn("evil.com", th["a"])
-            # Spoofed SVG-as-PNG sticker rejected by magic-byte check
+            # Spoofed SVG-as-PNG sticker rejected by magic-byte check; interior slots & pet enum sanitized
             self.assertIn("qo", th["stickers"])
+            self.assertEqual(th["stickers"]["qo"][0].get("pet"), "totoro")
+            self.assertIn("ovMid", th["stickers"])
+            self.assertNotIn("pet", th["stickers"]["ovMid"][0])
+            self.assertEqual(th["stickers"]["sessFoot"][0].get("pet"), "prince")
             self.assertNotIn("ac", th["stickers"])
             self.assertIn("my_sunset", roots)
 

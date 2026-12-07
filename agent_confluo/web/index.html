@@ -429,8 +429,103 @@
       box-shadow: var(--card-sh);
       backdrop-filter: blur(var(--card-blur, 4.5px));
       -webkit-backdrop-filter: blur(var(--card-blur, 4.5px));
-      z-index: -1;
+      z-index: -2;
       pointer-events: none;
+    }
+    /* Storybook interior card watermarks & corner filigree (strictly ABOVE frosted ::before -2, strictly BELOW all data/text!) */
+    .art-card-wm {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      overflow: hidden;
+      pointer-events: none;
+      user-select: none;
+      z-index: -1;
+    }
+    #app:not(.is-art) .art-card-wm { display: none; }
+    #app.is-full-trans .art-card-wm { opacity: 0.42; }
+    .art-mid-slot {
+      display: none;
+      flex: 1 1 0%;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+      height: 20px;
+      overflow: visible;
+      pointer-events: none;
+      user-select: none;
+    }
+    .art-mid-slot:empty { display: none !important; }
+    @media (min-width: 1024px) { #app.is-art .art-mid-slot.mid-lg { display: flex; } }
+    @media (min-width: 1180px) { #app.is-art .art-mid-slot.mid-xl { display: flex; } }
+    #app.is-art .scope-line-l { background: linear-gradient(90deg, transparent, var(--edge-strong)) !important; }
+    #app.is-art .scope-line-r { background: linear-gradient(90deg, var(--edge-strong), transparent) !important; }
+
+    /* Zero-idle-cost interactive sticker micro-effects (only animate on hover/click; uses independent scale/translate!) */
+    .art-pet {
+      pointer-events: auto !important;
+      cursor: pointer;
+      transition: translate 200ms cubic-bezier(0.34, 1.56, 0.64, 1), scale 200ms cubic-bezier(0.34, 1.56, 0.64, 1), filter 180ms ease;
+    }
+    .art-pet:hover {
+      translate: 0 -2px;
+      scale: 1.08;
+      filter: brightness(1.06) drop-shadow(0 3px 8px rgba(0,0,0,0.18));
+    }
+    .art-pet:active {
+      scale: 0.94;
+    }
+    .art-pet.pet-hop {
+      animation: artPetHop 460ms cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    @keyframes artPetHop {
+      0%   { scale: 1; }
+      32%  { scale: 1.18 0.90; }
+      66%  { scale: 0.94 1.10; }
+      100% { scale: 1; }
+    }
+    .pet-burst {
+      position: fixed;
+      pointer-events: none;
+      user-select: none;
+      z-index: 9995;
+      line-height: 1;
+      font-weight: 700;
+      animation: petBurstFloat 880ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    @keyframes petBurstFloat {
+      0%   { opacity: 0; transform: translate(-50%, -50%) scale(0.45) rotate(0deg); }
+      18%  { opacity: 0.96; }
+      100% { opacity: 0; transform: translate(calc(-50% + var(--bx, 0px)), calc(-50% + var(--by, -42px))) scale(1.08) rotate(var(--br, 14deg)); }
+    }
+    #pet-bubble {
+      position: fixed;
+      top: -9999px;
+      left: -9999px;
+      max-width: 280px;
+      padding: 6px 11px;
+      border-radius: 9999px;
+      background: var(--tip-bg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--edge-strong);
+      box-shadow: var(--tip-sh);
+      color: var(--ink);
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1.38;
+      white-space: nowrap;
+      z-index: 9996;
+      pointer-events: none;
+      opacity: 0;
+      visibility: hidden;
+      transform: translate(-50%, 6px) scale(0.95);
+      transition: opacity 180ms ease, transform 200ms cubic-bezier(0.34, 1.56, 0.64, 1), visibility 180ms ease;
+    }
+    #pet-bubble.show {
+      opacity: 1;
+      visibility: visible;
+      transform: translate(-50%, 0) scale(1);
     }
     #app.is-art.is-no-blur .card::before {
       backdrop-filter: none;
@@ -823,6 +918,7 @@
           </div>
           <span id="act-readout" class="l5 truncate"></span>
         </div>
+        <div id="act-mid-slot" class="art-mid-slot mid-xl"></div>
         <div class="flex items-center gap-2.5 shrink-0">
           <div id="act-scale" class="hidden sm:flex items-center gap-1 l5"></div>
           <div class="flex items-center gap-1">
@@ -836,14 +932,17 @@
         <div id="act-chart" class="relative flex-1 min-w-0"></div>
         <div id="act-stats" class="hidden lg:grid grid-cols-2 gap-1.5 w-[196px] shrink-0"></div>
       </div>
+      <div id="act-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
       <div id="act-ornament" class="absolute inset-0 pointer-events-none select-none z-10 !mt-0"></div>
     </section>
 
     <!-- SCOPE DIVIDER: EVERYTHING BELOW 100% REACTS TO TOP TIME RANGE & MODEL SELECTION! -->
     <div id="scope-divider" class="flex items-center gap-2.5 px-1 pt-0.5">
-      <div class="flex-1 h-px" style="background:var(--edge)"></div>
+      <div class="scope-line-l flex-1 h-px" style="background:var(--edge)"></div>
+      <span id="scope-deco-l" class="inline-flex items-center pointer-events-none select-none shrink-0"></span>
       <span id="scope-label" class="p-lbl whitespace-nowrap"></span>
-      <div class="flex-1 h-px" style="background:var(--edge)"></div>
+      <span id="scope-deco-r" class="inline-flex items-center pointer-events-none select-none shrink-0"></span>
+      <div class="scope-line-r flex-1 h-px" style="background:var(--edge)"></div>
     </div>
 
     <!-- ROW 1: SLEEK DOT STATUS VERDICT BAR -->
@@ -854,14 +953,16 @@
       <div id="kpi-strip" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5"></div>
       <div>
         <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-          <span id="main-title" class="l3"></span>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <span id="main-title" class="l3 shrink-0"></span>
+          <div id="ov-mid-slot" class="art-mid-slot mid-lg"></div>
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
             <div id="main-legend" class="flex flex-wrap items-center gap-1.5"></div>
             <button data-zoom="main" class="zoom-btn" title="放大查看趋势图" aria-label="放大查看趋势图"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
           </div>
         </div>
         <div id="main-chart" class="relative"></div>
       </div>
+      <div id="ov-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
       <div id="overview-ornament" class="absolute inset-0 pointer-events-none select-none z-10 !mt-0"></div>
     </section>
 
@@ -879,17 +980,19 @@
         </div>
         <div id="plat-cards" class="plat-cards-grid"></div>
       </div>
+      <div id="plat-wm" class="art-card-wm" aria-hidden="true"></div>
       <div id="plat-ornament" class="absolute inset-0 pointer-events-none select-none z-10"></div>
     </section>
 
     <!-- ROW 3: MODEL TABLE -->
-    <section class="card p-3 space-y-1.5 relative">
+    <section id="mod-card" class="card p-3 space-y-1.5 relative">
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 shrink-0">
           <h2 id="mod-heading" class="l3">分模型用量与速度</h2>
           <span class="q-badge" data-q="mod">?</span>
         </div>
-        <div class="flex items-center gap-2">
+        <div id="mod-mid-slot" class="art-mid-slot mid-lg"></div>
+        <div class="flex items-center gap-2 shrink-0">
           <span id="mod-subtitle" class="l5">TTFT 首字延迟 · OTPS 输出速率 / E2E 端到端</span>
           <span id="mod-ornament" class="inline-flex items-center pointer-events-none select-none"></span>
         </div>
@@ -912,6 +1015,7 @@
           <tbody id="mod-tbody"></tbody>
         </table>
       </div>
+      <div id="mod-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
     </section>
 
     <!-- ROW 4: ALL 4 DIAGNOSTIC MODULES IN ONE SINGLE TIGHT 4-COLUMN ROW -->
@@ -933,6 +1037,7 @@
         <div id="tps-chart" class="relative"></div>
         <div id="tps-legend" class="flex items-center justify-between gap-1"></div>
         <div id="tps-readout" class="readout-lock"><span>OTPS 46.5 · E2E 29.8 · 正文 21.6</span></div>
+        <div class="art-card-wm diag-wm" aria-hidden="true"></div>
       </div>
 
       <div class="card p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
@@ -949,6 +1054,7 @@
         <div id="gap-chart" class="relative"></div>
         <div id="gap-legend" class="flex flex-wrap items-center gap-1"></div>
         <div id="gap-readout" class="readout-lock"><span>各轮间间隔实测缓存命中率</span></div>
+        <div class="art-card-wm diag-wm" aria-hidden="true"></div>
       </div>
 
       <div class="card p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
@@ -968,6 +1074,7 @@
         <div id="bar-chart" class="relative"></div>
         <div id="bar-legend" class="flex flex-wrap items-center gap-1"></div>
         <div id="bar-readout" class="readout-lock"><span>续轮命中 96.2% · 压缩 4 次</span></div>
+        <div class="art-card-wm diag-wm" aria-hidden="true"></div>
       </div>
 
       <div class="card p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
@@ -984,6 +1091,7 @@
         <div id="heat-grid" class="grid grid-cols-4 gap-1"></div>
         <div id="heat-extrema" class="l5 flex justify-between px-0.5"><span>低 23h 33.7</span><span>峰 04h 42.5</span></div>
         <div id="heat-readout" class="readout-lock"><span>各时段速度分布</span></div>
+        <div class="art-card-wm diag-wm" aria-hidden="true"></div>
       </div>
 
       <div id="diag-ornament" class="absolute inset-0 pointer-events-none select-none z-10"></div>
@@ -992,12 +1100,13 @@
     <!-- ROW 5: SINGLE SESSIONS -->
     <section id="sess-card" class="card p-3 space-y-1.5 relative">
       <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5 shrink-0">
           <h2 id="sess-heading" class="l3">单会话明细</h2>
           <span class="q-badge" data-q="sess">?</span>
           <span id="sess-count" class="p-lbl px-1.5 py-0.5 rounded" style="background:var(--pill-bg)"></span>
         </div>
-        <span id="sess-hint" class="l5">点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）</span>
+        <div id="sess-mid-slot" class="art-mid-slot mid-xl"></div>
+        <span id="sess-hint" class="l5 shrink-0">点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）</span>
       </div>
       <div id="sess-thead" class="grid grid-cols-12 items-center gap-2 px-3 pb-1 l5" style="border-bottom:1px solid var(--edge);">
         <div class="col-span-5 sm:col-span-4 lg:col-span-3">会话</div>
@@ -1010,6 +1119,7 @@
       </div>
       <div id="sess-box" class="space-y-1"></div>
       <div id="sess-pager" class="flex flex-wrap items-center justify-between gap-2 pt-1.5"></div>
+      <div id="sess-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
       <div id="sess-ornament" class="absolute inset-0 pointer-events-none select-none z-10 !mt-0"></div>
     </section>
   </main>
@@ -1017,6 +1127,7 @@
   <!-- GLOBAL FIXED POPOVER & MODAL PORTALS (NEVER CLIPPED BY CARDS OR VIEWPORT EDGES!) -->
   <div id="global-qpop" role="tooltip" aria-hidden="true"></div>
   <div id="act-ftip" role="tooltip" aria-hidden="true"></div>
+  <div id="pet-bubble" role="status" aria-live="polite"></div>
   <div id="modal-mask"><div id="modal-box"></div></div>
 </div>
 
@@ -1919,9 +2030,16 @@ const arrMin = (arr, fallback = 0) => {
   for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v !== null && v !== undefined && Number.isFinite(v) && v < m) m = v; }
   return m === Infinity ? fallback : m;
 };
+function hidePetBubble() {
+  const b = document.getElementById('pet-bubble');
+  if (!b) return;
+  b.classList.remove('show');
+  if (window.__petBubbleTimer) { clearTimeout(window.__petBubbleTimer); window.__petBubbleTimer = null; }
+}
 function hideAllFixedTips() {
   hideFixedTip(document.getElementById('global-qpop'));
   hideFixedTip(document.getElementById('act-ftip'));
+  hidePetBubble();
 }
 function closeActiveModal() {
   hideAllFixedTips();
@@ -2106,6 +2224,7 @@ function applyThemeTokens(t) {
    SUPPORTING-ROLE ART LAYER (ZERO WHITE BOXES, ZERO ALIGNMENT BREAKAGE!)
    ===================================================================== */
 let _lastArtRenderKey = null;
+let _dynArtSlots = { verMid: '', sessFoot: '' };
 const _bgDecodeCache = new Map();
 function setAmbientBackdrop(src) {
   const bgEl = document.getElementById('ambient-bg-img');
@@ -2129,6 +2248,379 @@ function setAmbientBackdrop(src) {
   bgEl.classList.remove('hidden');
 }
 
+function resolveThemeMotif(t) {
+  if (!t || !t.art) return '';
+  if (!t.custom) return t.art;
+  if (t.motif) return t.motif;
+  if (t.id === 'A5') return 'prince';
+  if (t.id === 'A9') return 'totoro';
+  if (t.effect === 'dandelions') return 'totoro';
+  if (t.effect === 'snow') return 'winter';
+  if (t.effect === 'bubbles') return 'whale';
+  if (t.effect === 'butterflies') return 'forest';
+  if (t.effect === 'stars') return 'prince';
+  return 'pastel';
+}
+
+function midStickerImg(src, h, pet, extraStyle = '') {
+  if (!src) return '';
+  const petCls = pet ? ' art-pet' : '';
+  const petAttr = pet ? ` data-pet="${pet}"` : '';
+  return `<img src="${src}" alt="" class="w-auto object-contain${petCls}"${petAttr} style="height:${h}px;max-height:${h}px;${extraStyle}" />`;
+}
+
+function fitArtMidSlots() {
+  document.querySelectorAll('.art-mid-slot').forEach(slot => {
+    const img = slot.querySelector('img');
+    if (!img) return;
+    if (!img.complete) {
+      img.addEventListener('load', () => requestAnimationFrame(fitArtMidSlots), { once: true });
+      return;
+    }
+    img.style.visibility = '';
+    const sw = slot.clientWidth;
+    if (sw <= 0) return;
+    const iw = img.getBoundingClientRect().width || (parseFloat(img.style.height) || 26) * 1.4;
+    if (sw < iw + 16) img.style.visibility = 'hidden';
+  });
+}
+
+function syncDynamicArtSlots() {
+  const vm = document.getElementById('verdict-mid-slot');
+  if (vm) vm.innerHTML = _dynArtSlots.verMid || '';
+  const sf = document.getElementById('sess-foot-slot');
+  if (sf) sf.innerHTML = _dynArtSlots.sessFoot || '';
+  requestAnimationFrame(fitArtMidSlots);
+}
+
+/* Bespoke storybook interior card watermarks & chapter dividers (strictly z-index: -1, 8-12% soft opacity, ZERO data occlusion!) */
+function renderCardImmersiveArt(t) {
+  const decoL = document.getElementById('scope-deco-l');
+  const decoR = document.getElementById('scope-deco-r');
+  const actWm = document.getElementById('act-wm');
+  const ovWm = document.getElementById('ov-wm');
+  const platWm = document.getElementById('plat-wm');
+  const modWm = document.getElementById('mod-wm');
+  const sessWm = document.getElementById('sess-wm');
+  const diagWms = Array.from(document.querySelectorAll('.diag-wm'));
+
+  [decoL, decoR, actWm, ovWm, platWm, modWm, sessWm, ...diagWms].forEach(el => { if (el) el.innerHTML = ''; });
+  if (!t || !t.art) return;
+
+  const motif = resolveThemeMotif(t);
+  const c1 = t.c || '#60a5fa', c2 = t.a || '#f59e0b', c3 = t.w || '#eab308', c4 = t.g || '#34d399';
+  const dark = t.mode === 'night';
+  const wmOp = dark ? '0.11' : '0.095';
+  const imgOp = dark ? '0.09' : '0.085';
+
+  // Pick a tasteful soft ghosted illustration stamp from current theme's existing assets (zero extra image bytes!)
+  const customSt = (t.custom && t.stickers) ? Object.values(t.stickers).flat().map(x => x && x.src).filter(Boolean) : [];
+  const stampByMotif = {
+    cat: [ART.cat_sleep, ART.cat_hero],
+    pastel: [ART.pastel_tulips, ART.pastel_can],
+    star: [ART.star_hero, ART.star_constellation],
+    lofi: [ART.lofi_dj, ART.lofi_mug_vinyl],
+    prince: [customSt[5] || customSt[0], customSt[4] || customSt[1]],
+    whale: [ART.wh_whale, ART.wh_jelly],
+    forest: [ART.fo_fern, ART.fo_meadow],
+    dream: [ART.dr_moon, ART.dr_cloud],
+    totoro: [customSt[6] || customSt[0], customSt[5] || customSt[1]],
+    winter: [ART.wn_tree, ART.wn_cottage],
+  };
+  const [stA, stB] = stampByMotif[motif] || [];
+  const ghostImg = (src, posCss, h) => src
+    ? `<img src="${src}" alt="" class="absolute w-auto object-contain" style="${posCss};height:${h}px;opacity:${imgOp};filter:saturate(0.75);" />`
+    : '';
+
+  // 1. Bespoke chapter divider ornaments flanking #scope-label
+  const divMap = {
+    cat: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><circle cx="7" cy="7.5" r="2.2" fill="${c2}" opacity="0.65"/><circle cx="4.5" cy="4.2" r="1.1" fill="${c2}" opacity="0.65"/><circle cx="7.2" cy="3.2" r="1.1" fill="${c2}" opacity="0.65"/><circle cx="9.8" cy="4.3" r="1.1" fill="${c2}" opacity="0.65"/><path d="M13 6 Q18 2.5 24 6" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.55"/></svg>`,
+    pastel: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><path d="M2 6 C8 2 14 10 22 6" stroke="${c4}" stroke-width="1.15" stroke-linecap="round" opacity="0.65"/><circle cx="12" cy="5.5" r="2.1" fill="${c2}" opacity="0.65"/><circle cx="22" cy="6" r="1.6" fill="${c3}" opacity="0.72"/></svg>`,
+    star: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><path d="M6 1.5 L7.1 4.9 L10.5 6 L7.1 7.1 L6 10.5 L4.9 7.1 L1.5 6 L4.9 4.9 Z" fill="${c2}" opacity="0.82"/><circle cx="17" cy="6" r="1.4" fill="${c1}" opacity="0.7"/><circle cx="22.5" cy="6" r="0.9" fill="${c2}" opacity="0.55"/></svg>`,
+    lofi: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><circle cx="6.5" cy="8.5" r="2" fill="${c2}" opacity="0.75"/><path d="M8.3 8.5 V2.5 L14.5 1.5 V7" stroke="${c2}" stroke-width="1.15" stroke-linecap="round" opacity="0.75"/><circle cx="12.7" cy="7.5" r="1.8" fill="${c1}" opacity="0.7"/><circle cx="20.5" cy="6" r="2.8" stroke="${c2}" stroke-width="0.9" opacity="0.5"/><circle cx="20.5" cy="6" r="0.9" fill="${c2}" opacity="0.7"/></svg>`,
+    prince: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><circle cx="8" cy="6" r="3" stroke="${c3}" stroke-width="1" opacity="0.75"/><ellipse cx="8" cy="6" rx="6.2" ry="1.8" transform="rotate(-14 8 6)" stroke="${c2}" stroke-width="0.95" opacity="0.7"/><path d="M21 2.2 L21.9 5.1 L24.8 6 L21.9 6.9 L21 9.8 L20.1 6.9 L17.2 6 L20.1 5.1 Z" fill="${c3}" opacity="0.82"/></svg>`,
+    whale: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><path d="M2 7.5 Q6 3.5 10 7.5 T18 7.5" stroke="${c1}" stroke-width="1.25" stroke-linecap="round" opacity="0.72"/><circle cx="22" cy="5" r="1.8" stroke="${c1}" stroke-width="1" opacity="0.68"/><circle cx="25.5" cy="7.5" r="1.1" fill="${c2}" opacity="0.65"/></svg>`,
+    forest: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><path d="M2 8 Q11 2 22 6" stroke="${c4}" stroke-width="1.15" stroke-linecap="round" opacity="0.7"/><path d="M9 5.5 C9 2 14 2 14 5.5 C12 6.5 10 6.5 9 5.5 Z" fill="${c4}" opacity="0.62"/><path d="M16 6.2 C17 3 21 3.5 21 6.5 C19 7.5 17 7.2 16 6.2 Z" fill="${c3}" opacity="0.62"/></svg>`,
+    dream: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><path d="M9.5 2.5 A4.2 4.2 0 1 0 9.5 9.8 A3.2 3.2 0 1 1 9.5 2.5 Z" fill="${c2}" opacity="0.82"/><path d="M18 2.5 L18.8 5.2 L21.5 6 L18.8 6.8 L18 9.5 L17.2 6.8 L14.5 6 L17.2 5.2 Z" fill="${c1}" opacity="0.75"/></svg>`,
+    totoro: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><circle cx="7" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="10.2" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="8.6" cy="7.4" r="2.1" fill="${c4}" opacity="0.68"/><path d="M14 6.5 Q19 3.5 25 6" stroke="${c1}" stroke-width="1" stroke-dasharray="2 2.5" stroke-linecap="round" opacity="0.65"/></svg>`,
+    winter: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><g stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.78"><line x1="7" y1="1.8" x2="7" y2="10.2"/><line x1="3.4" y1="3.9" x2="10.6" y2="8.1"/><line x1="10.6" y1="3.9" x2="3.4" y2="8.1"/></g><circle cx="17" cy="6" r="1.6" fill="${c3}" opacity="0.78"/><circle cx="22" cy="6" r="1" fill="#ffffff" opacity="0.7"/></svg>`,
+  };
+  const dSvg = divMap[motif] || divMap.pastel;
+  if (decoL) decoL.innerHTML = dSvg;
+  if (decoR) decoR.innerHTML = `<span style="display:inline-flex;transform:scaleX(-1)">${dSvg}</span>`;
+
+  // 2. Bespoke storybook interior card watermarks (pure static lightweight vector art at 8-12% opacity!)
+  const wmVector = (kind, pos) => {
+    const strokeA = c1, strokeB = c2, strokeC = c3;
+    if (kind === 'star') {
+      return `<svg class="absolute ${pos}" width="210" height="160" viewBox="0 0 210 160" fill="none" style="opacity:${wmOp}">
+        <circle cx="168" cy="132" r="98" stroke="${strokeB}" stroke-width="1" stroke-dasharray="3 4"/>
+        <circle cx="168" cy="132" r="72" stroke="${strokeA}" stroke-width="0.9"/>
+        <circle cx="168" cy="132" r="44" stroke="${strokeB}" stroke-width="0.8" stroke-dasharray="2 5"/>
+        <path d="M168 20 V156 M56 132 H206 M96 60 L198 156" stroke="${strokeB}" stroke-width="0.65" opacity="0.7"/>
+        <path d="M44 48 L78 30 L114 54 L148 26" stroke="${strokeA}" stroke-width="0.9" stroke-dasharray="2 3"/>
+        <circle cx="44" cy="48" r="2.5" fill="${strokeB}"/><circle cx="78" cy="30" r="2" fill="${strokeA}"/><circle cx="114" cy="54" r="2.8" fill="${strokeB}"/><circle cx="148" cy="26" r="2" fill="${strokeA}"/>
+      </svg>`;
+    }
+    if (kind === 'lofi') {
+      return `<svg class="absolute ${pos}" width="210" height="160" viewBox="0 0 210 160" fill="none" style="opacity:${wmOp}">
+        <circle cx="176" cy="134" r="94" stroke="${strokeB}" stroke-width="1.2"/>
+        <circle cx="176" cy="134" r="78" stroke="${strokeB}" stroke-width="0.85"/>
+        <circle cx="176" cy="134" r="62" stroke="${strokeA}" stroke-width="0.8"/>
+        <circle cx="176" cy="134" r="46" stroke="${strokeB}" stroke-width="0.85"/>
+        <circle cx="176" cy="134" r="24" stroke="${strokeB}" stroke-width="1.4" stroke-dasharray="4 3"/>
+        <path d="M18 118 Q62 96 108 114 T182 96" stroke="${strokeA}" stroke-width="0.9" opacity="0.8"/>
+        <path d="M22 126 Q66 104 112 122 T186 104" stroke="${strokeA}" stroke-width="0.75" opacity="0.65"/>
+        <circle cx="52" cy="96" r="3.4" fill="${strokeB}"/><path d="M55 96 V76 L67 73 V91" stroke="${strokeB}" stroke-width="1.5"/><circle cx="64" cy="92" r="3.2" fill="${strokeB}"/>
+      </svg>`;
+    }
+    if (kind === 'whale') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M14 118 Q48 94 82 114 T150 110 T216 102" stroke="${strokeA}" stroke-width="1.35" stroke-linecap="round"/>
+        <path d="M28 134 Q68 112 108 130 T196 122" stroke="${strokeA}" stroke-width="1" stroke-linecap="round" opacity="0.75"/>
+        <circle cx="152" cy="56" r="14" stroke="${strokeA}" stroke-width="1.1"/><circle cx="178" cy="36" r="9" stroke="${strokeB}" stroke-width="1"/><circle cx="128" cy="82" r="6.5" stroke="${strokeA}" stroke-width="0.95"/>
+        <circle cx="168" cy="78" r="4.5" fill="${strokeA}" opacity="0.5"/>
+        <path d="M192 148 C188 122 198 104 190 86 M192 124 C202 118 208 110 206 100" stroke="${strokeB}" stroke-width="1.3" stroke-linecap="round" opacity="0.75"/>
+      </svg>`;
+    }
+    if (kind === 'forest') {
+      return `<svg class="absolute ${pos}" width="210" height="155" viewBox="0 0 210 155" fill="none" style="opacity:${wmOp}">
+        <path d="M204 148 C176 112 144 82 96 58" stroke="${c4}" stroke-width="1.5" stroke-linecap="round"/>
+        <path d="M174 118 C162 96 176 82 192 94 C188 108 182 115 174 118 Z" fill="${c4}"/>
+        <path d="M150 96 C132 82 140 64 160 72 C158 84 155 91 150 96 Z" fill="${c4}" opacity="0.85"/>
+        <path d="M126 76 C110 66 116 50 134 56 C133 66 130 72 126 76 Z" fill="${strokeC}" opacity="0.8"/>
+        <path d="M158 106 C174 112 184 128 168 136 C158 130 156 118 158 106 Z" fill="${c4}" opacity="0.75"/>
+        <path d="M132 84 C146 92 152 108 136 114 C128 106 128 94 132 84 Z" fill="${c4}" opacity="0.65"/>
+        <circle cx="84" cy="48" r="3" fill="${strokeC}"/><circle cx="68" cy="64" r="2" fill="${strokeB}"/>
+      </svg>`;
+    }
+    if (kind === 'winter') {
+      return `<svg class="absolute ${pos}" width="210" height="155" viewBox="0 0 210 155" fill="none" style="opacity:${wmOp}">
+        <g transform="translate(154,96)" stroke="${strokeA}" stroke-width="1.2" stroke-linecap="round">
+          <line x1="0" y1="-44" x2="0" y2="44"/><line x1="-38" y1="-22" x2="38" y2="22"/><line x1="38" y1="-22" x2="-38" y2="22"/>
+          <path d="M-8 -30 L0 -22 L8 -30 M-8 30 L0 22 L8 30 M-30 -9 L-20 -12 L-22 -22 M30 9 L20 12 L22 22 M22 -22 L20 -12 L30 -9 M-22 22 L-20 12 L-30 9"/>
+          <circle cx="0" cy="0" r="10" stroke-dasharray="2 3"/>
+        </g>
+        <g transform="translate(88,124) scale(0.46)" stroke="${strokeC}" stroke-width="1.6" stroke-linecap="round">
+          <line x1="0" y1="-34" x2="0" y2="34"/><line x1="-30" y1="-17" x2="30" y2="17"/><line x1="30" y1="-17" x2="-30" y2="17"/>
+        </g>
+      </svg>`;
+    }
+    if (kind === 'cat') {
+      const paw = (x, y, rot, sc) => `<g transform="translate(${x},${y}) rotate(${rot}) scale(${sc})" fill="${strokeB}">
+        <ellipse cx="0" cy="5" rx="6.5" ry="5.2"/><circle cx="-7" cy="-3.5" r="2.7"/><circle cx="-2.4" cy="-6.8" r="2.8"/><circle cx="2.6" cy="-6.8" r="2.8"/><circle cx="7" cy="-3.5" r="2.7"/>
+      </g>`;
+      return `<svg class="absolute ${pos}" width="210" height="145" viewBox="0 0 210 145" fill="none" style="opacity:${wmOp}">
+        ${paw(64, 118, -28, 0.72)}${paw(104, 96, -18, 0.85)}${paw(146, 84, -8, 0.96)}${paw(182, 56, 12, 0.78)}
+        <path d="M18 134 C58 128 84 106 128 112 C164 116 184 96 202 82" stroke="${strokeA}" stroke-width="1.15" stroke-dasharray="3 4" stroke-linecap="round"/>
+      </svg>`;
+    }
+    if (kind === 'pastel') {
+      return `<svg class="absolute ${pos}" width="210" height="150" viewBox="0 0 210 150" fill="none" style="opacity:${wmOp}">
+        <path d="M204 142 C168 132 138 112 108 78 M168 128 C178 106 190 92 198 70" stroke="${c4}" stroke-width="1.35" stroke-linecap="round"/>
+        <circle cx="106" cy="74" r="9" stroke="${strokeB}" stroke-width="1.2"/><circle cx="106" cy="74" r="3" fill="${strokeC}"/>
+        <circle cx="144" cy="108" r="11" stroke="${strokeA}" stroke-width="1.15"/><circle cx="144" cy="108" r="3.5" fill="${strokeB}"/>
+        <circle cx="196" cy="66" r="8" stroke="${strokeC}" stroke-width="1.15"/>
+        <path d="M126 118 C114 114 108 124 118 132 C126 130 128 124 126 118 Z" fill="${c4}" opacity="0.8"/>
+      </svg>`;
+    }
+    if (kind === 'prince') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M24 134 Q112 68 206 38" stroke="${strokeC}" stroke-width="1.1" stroke-dasharray="3 4" stroke-linecap="round"/>
+        <circle cx="164" cy="104" r="24" stroke="${strokeA}" stroke-width="1.2"/>
+        <ellipse cx="164" cy="104" rx="46" ry="12" transform="rotate(-16 164 104)" stroke="${strokeB}" stroke-width="1.1"/>
+        <path d="M74 88 L76 95 L83 97 L76 99 L74 106 L72 99 L65 97 L72 95 Z" fill="${strokeC}"/>
+        <path d="M124 44 L125.4 49 L130 50.4 L125.4 51.8 L124 56.8 L122.6 51.8 L118 50.4 L122.6 49 Z" fill="${strokeB}"/>
+      </svg>`;
+    }
+    if (kind === 'totoro') {
+      const clover = (x, y, sc, rot) => `<g transform="translate(${x},${y}) rotate(${rot}) scale(${sc})" fill="${c4}">
+        <circle cx="-5" cy="-5" r="5.5"/><circle cx="5" cy="-5" r="5.5"/><circle cx="-5" cy="5" r="5.5"/><circle cx="5" cy="5" r="5.5"/>
+        <path d="M0 6 Q2 18 6 24" stroke="${c4}" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+      </g>`;
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M18 122 C66 86 118 118 164 78 C184 62 198 46 210 34" stroke="${strokeA}" stroke-width="1.15" stroke-dasharray="3 4" stroke-linecap="round"/>
+        ${clover(162, 110, 0.9, -12)}${clover(114, 124, 0.65, 16)}
+        <g transform="translate(88,78)" stroke="${strokeA}" stroke-width="1.1" stroke-linecap="round">
+          <line x1="0" y1="0" x2="0" y2="-11"/><line x1="0" y1="0" x2="-8" y2="-8"/><line x1="0" y1="0" x2="8" y2="-8"/><line x1="0" y1="0" x2="2" y2="13"/>
+        </g>
+      </svg>`;
+    }
+    // dream
+    return `<svg class="absolute ${pos}" width="215" height="150" viewBox="0 0 215 150" fill="none" style="opacity:${wmOp}">
+      <path d="M158 34 A36 36 0 1 0 182 100 A27 27 0 1 1 158 34 Z" stroke="${strokeB}" stroke-width="1.25"/>
+      <path d="M22 126 Q98 92 184 52" stroke="${strokeA}" stroke-width="1" stroke-dasharray="3 4"/>
+      <path d="M58 134 C58 124 70 118 80 124 C86 114 104 114 108 126 C118 126 122 136 114 142 H62 C54 142 52 134 58 134 Z" stroke="${strokeA}" stroke-width="1.1"/>
+      <path d="M114 58 L116 65 L123 67 L116 69 L114 76 L112 69 L105 67 L112 65 Z" fill="${strokeB}"/>
+    </svg>`;
+  };
+
+  // Populate big cards with varied balanced watermark positions (never repetitive!)
+  if (actWm) actWm.innerHTML = wmVector(motif, 'right-0 bottom-0');
+  if (ovWm) ovWm.innerHTML = `${wmVector(motif, 'right-0 bottom-0')}${ghostImg(stA, 'left:14px;bottom:8px;', 74)}`;
+  if (platWm) platWm.innerHTML = `${wmVector(motif, 'right-0 top-0')}${ghostImg(stB, 'right:16px;bottom:6px;', 62)}`;
+  if (modWm) modWm.innerHTML = wmVector(motif, 'right-0 bottom-0');
+  if (sessWm) sessWm.innerHTML = `${wmVector(motif, 'right-0 bottom-0')}${ghostImg(stA, 'right:20px;bottom:28px;', 82)}${ghostImg(stB, 'left:16px;bottom:34px;transform:scaleX(-1)', 64)}`;
+
+  // Subtle storybook corner accent in the 4 diagnostic cards (ultra-lightweight!)
+  const cornerSvg = `<svg class="absolute right-0 bottom-0" width="54" height="54" viewBox="0 0 54 54" fill="none" style="opacity:${dark ? '0.10' : '0.085'}">
+    <path d="M52 14 C48 34 34 48 14 52" stroke="${c1}" stroke-width="1" stroke-dasharray="2 3"/>
+    <circle cx="42" cy="42" r="2.2" fill="${c2}"/>
+    <circle cx="32" cy="46" r="1.4" fill="${c3}"/>
+  </svg>`;
+  diagWms.forEach(w => { w.innerHTML = cornerSvg; });
+}
+
+/* Zero-idle-cost interactive sticker engine (delegated single listener, transient particles + bilingual live-data bubble!) */
+let _petInited = false;
+let _petQuoteIdx = 0;
+function spawnPetBurst(cx, cy, kind, t) {
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const palettes = {
+    cat:       [['♥','🐾','✦','♥'], [t.a||'#e87a6b', t.c||'#5aa9d6', t.w||'#e8b24c']],
+    sleep:     [['z','Z','z','☾'], [t.c||'#6ea8de', t.r||'#a78bfa', t.a||'#f59e0b']],
+    yarn:      [['♥','✦','🐾','✿'], [t.a||'#e87a6b', t.g||'#62b89a', t.c||'#5aa9d6']],
+    garden:    [['✿','❀','✦','✿'], [t.a||'#e08a78', t.w||'#e5b84b', t.g||'#89b36b']],
+    butterfly: [['✿','✧','❀','✦'], [t.w||'#f0be4a', t.a||'#e68a73', t.r||'#a47eb8']],
+    star:      [['✦','✧','★','✦'], [t.a||'#f2c96b', t.c||'#62befa', '#ffffff']],
+    vinyl:     [['♪','♫','♩','♪'], [t.a||'#f0a44b', t.c||'#52c7c7', t.w||'#f7d06b']],
+    coffee:    [['∿','♡','♪','∿'], [t.a||'#f0a44b', '#f5ebd9', t.w||'#e8b468']],
+    prince:    [['★','✦','✧','☾'], [t.w||'#dfa930', t.a||'#dc7c5e', t.c||'#4e74a8']],
+    rose:      [['❀','♥','✦','✿'], [t.a||'#dc7c5e', t.w||'#dfa930', t.g||'#539684']],
+    whale:     [['🫧','○','✦','○'], [t.c||'#4ccfe0', '#bdf6ff', t.a||'#f08b7e']],
+    forest:    [['🍃','✦','❀','🍃'], [t.g||'#56a34a', t.w||'#e6b43c', t.a||'#e38342']],
+    dream:     [['✦','☾','✧','★'], [t.w||'#ffd066', t.r||'#c2a6ff', t.c||'#6eb8ff']],
+    totoro:    [['🍀','✦','❀','✧'], [t.g||'#4eab5c', t.c||'#449be0', t.w||'#deb02a']],
+    snow:      [['❄','❅','✦','❄'], ['#ffffff', t.c||'#7cc4fa', t.w||'#ffd066']],
+    cottage:   [['❄','✦','♡','❅'], [t.w||'#ffd066', '#ffffff', t.a||'#f0756e']],
+  };
+  const [glyphs, cols] = palettes[kind] || palettes.star;
+  for (let i = 0; i < 4; i++) {
+    const sp = document.createElement('span');
+    sp.className = 'pet-burst';
+    sp.textContent = glyphs[i % glyphs.length];
+    const angle = (-135 + i * 30 + (Math.random() * 14 - 7)) * Math.PI / 180;
+    const dist = 30 + Math.random() * 24;
+    sp.style.left = `${cx}px`;
+    sp.style.top = `${cy}px`;
+    sp.style.fontSize = `${11 + (i % 3) * 2}px`;
+    sp.style.color = cols[i % cols.length];
+    sp.style.setProperty('--bx', `${Math.cos(angle) * dist}px`);
+    sp.style.setProperty('--by', `${Math.sin(angle) * dist - 14}px`);
+    sp.style.setProperty('--br', `${Math.round(Math.random() * 36 - 18)}deg`);
+    sp.style.animationDelay = `${i * 45}ms`;
+    document.body.appendChild(sp);
+    setTimeout(() => sp.remove(), 960);
+  }
+}
+
+function getPetQuote(motif, kind) {
+  const kpi = (LAST_CTX && LAST_CTX.kpi) || {};
+  const calls = Number(kpi.calls || 0);
+  const sess = Number(kpi.sess || 0);
+  const cache = Number(kpi.cachePct || 0).toFixed(1);
+  const saved = Number(kpi.savedUsd || 0).toFixed(0);
+  const tps = Number(kpi.visTps || 0).toFixed(1);
+  if (calls <= 0) {
+    return L('静静守在看板旁，等你发出下一条指令～', 'Keeping watch quietly for your next prompt~');
+  }
+  const banks = {
+    cat: [
+      L(`喵～缓存命中 ${cache}%，帮你省下 $${saved} 买小鱼干！`, `Meow~ ${cache}% cache hit, saving $${saved} for treats!`),
+      L(`呼噜呼噜…本窗口已稳稳跑完 ${calls.toLocaleString()} 次调用～`, `Purr… ${calls.toLocaleString()} calls logged smoothly~`),
+      L(`毛线球滚得好快！当前输出速率 ${tps} t/s ✨`, `Yarn rolling fast! Current speed ${tps} t/s ✨`),
+    ],
+    pastel: [
+      L(`莫奈花园正盛开：缓存命中 ${cache}%，省下 $${saved} ✿`, `Garden blooming: ${cache}% cache hit, $${saved} saved ✿`),
+      L(`给灵感浇点水，已有 ${sess} 条主会话在发芽～`, `Watering ideas — ${sess} sessions sprouting nicely~`),
+      L(`画笔轻盈如风，输出速率 ${tps} t/s ❀`, `Brushstrokes gliding at ${tps} t/s ❀`),
+    ],
+    star: [
+      L(`星盘校准完毕 ✦ 缓存命中 ${cache}%，轨迹稳定`, `Astrolabe aligned ✦ ${cache}% cache hit, steady orbit`),
+      L(`已观测 ${calls.toLocaleString()} 次星尘调用，省下 $${saved}`, `${calls.toLocaleString()} stardust calls charted, $${saved} saved`),
+      L(`星云光速跃迁中 · 输出速率 ${tps} t/s ✧`, `Warping across the nebula at ${tps} t/s ✧`),
+    ],
+    lofi: [
+      L(`黑胶稳如老爵士 ♪ 缓存命中 ${cache}%，省下 $${saved}`, `Spinning smooth like vinyl ♪ ${cache}% hit, $${saved} saved`),
+      L(`手冲咖啡续杯好啦～已完成 ${calls.toLocaleString()} 次调用 ♫`, `Fresh espresso ready~ ${calls.toLocaleString()} calls in groove ♫`),
+      L(`鼓点丝滑 ${tps} t/s，写代码节奏不断拍 ♪`, `Silky tempo at ${tps} t/s, staying in flow ♪`),
+    ],
+    prince: [
+      L(`B-612 星球报告：玫瑰很开心，缓存省下 $${saved} ★`, `B-612 report: the rose is smiling, $${saved} saved ★`),
+      L(`小狐狸说：${cache}% 缓存命中就是彼此的默契 ✦`, `The fox says: ${cache}% cache hit is pure trust ✦`),
+      L(`飞越 ${sess} 颗小星球，当前速率 ${tps} t/s ✧`, `Visiting ${sess} little planets at ${tps} t/s ✧`),
+    ],
+    whale: [
+      L(`蓝鲸深潜巡航中 🫧 缓存命中 ${cache}%，省下 $${saved}`, `Deep ocean cruise 🫧 ${cache}% cache hit, $${saved} saved`),
+      L(`顺流而游！${calls.toLocaleString()} 次调用清澈推进～`, `Gliding with the tide — ${calls.toLocaleString()} calls flowing~`),
+      L(`暖流加速中：当前输出速率 ${tps} t/s ✨`, `Riding the warm current at ${tps} t/s ✨`),
+    ],
+    forest: [
+      L(`林间松果满仓！缓存省下 $${saved}（命中 ${cache}%）🌿`, `Acorn stash full! $${saved} saved (${cache}% hit) 🌿`),
+      L(`森林小伙伴为你加油～已完成 ${calls.toLocaleString()} 次调用 ✨`, `Woodland friends cheering — ${calls.toLocaleString()} calls done ✨`),
+      L(`林风拂过，输出轻快 ${tps} t/s 🍃`, `Breezy sunlit pace at ${tps} t/s 🍃`),
+    ],
+    dream: [
+      L(`把 ${calls.toLocaleString()} 颗灵感星星装进罐子 ✦ 命中 ${cache}%`, `Bottled ${calls.toLocaleString()} bright calls ✦ ${cache}% hit`),
+      L(`云端漫步中，悄悄帮你省下 $${saved} ☾`, `Cloud-walking gently, saving $${saved} along the way ☾`),
+      L(`流星划过梦境夜空 · ${tps} t/s ✧`, `Shooting star gliding at ${tps} t/s ✧`),
+    ],
+    totoro: [
+      L(`四叶草带来好运！缓存命中 ${cache}%，省下 $${saved} 🍀`, `Four-leaf clover luck! ${cache}% hit, $${saved} saved 🍀`),
+      L(`吹散一朵蒲公英～${calls.toLocaleString()} 次调用轻盈起飞 ✨`, `Dandelion wishes — ${calls.toLocaleString()} calls aloft ✨`),
+      L(`龙猫草坡微风正好 · 输出速率 ${tps} t/s 🌿`, `Sunlit meadow breeze at ${tps} t/s 🌿`),
+    ],
+    winter: [
+      L(`雪夜壁炉暖烘烘 ❄ 缓存命中 ${cache}%，省下 $${saved}`, `Cozy fireside glow ❄ ${cache}% hit, $${saved} saved`),
+      L(`叮叮雪车准点抵达：已完成 ${calls.toLocaleString()} 次调用 ✦`, `Snow tram right on time: ${calls.toLocaleString()} calls ✦`),
+      L(`踏雪飞驰 · 当前输出速率 ${tps} t/s ❅`, `Gliding across fresh snow at ${tps} t/s ❅`),
+    ],
+  };
+  const arr = banks[motif] || banks.cat;
+  if (kind === 'sleep') return L(`zZz… 缓存命中 ${cache}%，放心打个盹吧 ☾`, `zZz… ${cache}% cache hit, safe for a cozy nap ☾`);
+  if (kind === 'coffee') return L(`热拿铁端来啦～已省下 $${saved}，继续冲！`, `Warm latte served~ $${saved} saved so far!`);
+  const msg = arr[_petQuoteIdx % arr.length];
+  _petQuoteIdx += 1;
+  return msg;
+}
+
+function showPetBubble(anchorRect, text) {
+  const b = document.getElementById('pet-bubble');
+  if (!b) return;
+  b.textContent = text;
+  const cx = anchorRect.left + anchorRect.width / 2;
+  const clampedX = Math.max(150, Math.min(window.innerWidth - 150, cx));
+  const aboveY = anchorRect.top - 36;
+  const y = aboveY < 62 ? (anchorRect.bottom + 8) : aboveY;
+  b.style.left = `${Math.round(clampedX)}px`;
+  b.style.top = `${Math.round(y)}px`;
+  b.classList.add('show');
+  if (window.__petBubbleTimer) clearTimeout(window.__petBubbleTimer);
+  window.__petBubbleTimer = setTimeout(() => b.classList.remove('show'), 2800);
+}
+
+function initArtPetInteractions() {
+  if (_petInited) return;
+  _petInited = true;
+  const app = document.getElementById('app');
+  if (!app) return;
+  app.addEventListener('click', (e) => {
+    const pet = e.target && e.target.closest ? e.target.closest('.art-pet') : null;
+    if (!pet) return;
+    e.stopPropagation();
+    const t = THEMES[ST.theme] || {};
+    const motif = resolveThemeMotif(t);
+    const kind = pet.dataset.pet || motif || 'star';
+    pet.classList.remove('pet-hop');
+    void pet.offsetWidth;
+    pet.classList.add('pet-hop');
+    const r = pet.getBoundingClientRect();
+    spawnPetBurst(r.left + r.width / 2, r.top + r.height * 0.45, kind, t);
+    showPetBubble(r, getPetQuote(motif, kind));
+  });
+  window.addEventListener('resize', () => requestAnimationFrame(fitArtMidSlots), { passive: true });
+}
+
 function renderSupportingArt(t) {
   const artKey = t.art ? `${t.id}|${t.bgUrl || t.art}|${t.effect || ''}|${t.custom ? 'c' : 'b'}` : 'none';
   if (artKey === _lastArtRenderKey) return;
@@ -2143,6 +2635,10 @@ function renderSupportingArt(t) {
   const mo = document.getElementById('mod-ornament');
   const dg = document.getElementById('diag-ornament');
   const se = document.getElementById('sess-ornament');
+  const actMid = document.getElementById('act-mid-slot');
+  const ovMid = document.getElementById('ov-mid-slot');
+  const modMid = document.getElementById('mod-mid-slot');
+  const sessMid = document.getElementById('sess-mid-slot');
   const qCard = document.getElementById('quota-strip');
   const actCard = document.getElementById('activity-card');
   const ovCard = document.getElementById('overview-card');
@@ -2150,11 +2646,14 @@ function renderSupportingArt(t) {
   const diagCard = document.querySelector('.diag-4grid');
   const seCard = document.getElementById('sess-card');
 
-  [ambFx, drape, qo, ac, ov, pl, mo, dg, se].forEach(el => { if (el) el.innerHTML = ''; });
+  [ambFx, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
   [qCard, actCard, ovCard, plCard, diagCard, seCard].forEach(c => { if (c) { c.style.marginTop = ''; c.style.marginBottom = ''; } });
+  _dynArtSlots = { verMid: '', sessFoot: '' };
+  renderCardImmersiveArt(t);
 
   if (!t.art) {
     setAmbientBackdrop('');
+    syncDynamicArtSlots();
     return;
   }
 
@@ -2268,22 +2767,44 @@ function renderSupportingArt(t) {
     } else if (t.effect === 'stars') {
       if (ambFx) ambFx.innerHTML = buildCustomStars(t);
     }
-    const slotMap = { qo, ac, ov, pl, mo, dg, se };
+    const slotMap = { qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid };
+    const inlineSlots = new Set(['mo', 'actMid', 'ovMid', 'modMid', 'sessMid']);
     const stickers = t.stickers || {};
     Object.keys(stickers).forEach(slotKey => {
-      const targetEl = slotMap[slotKey];
       const items = stickers[slotKey];
-      if (!targetEl || !Array.isArray(items)) return;
+      if (!Array.isArray(items)) return;
+      if (slotKey === 'verMid' || slotKey === 'sessFoot') {
+        const it = items[0];
+        if (it && it.src) {
+          const tf = [];
+          if (it.flipX) tf.push('scaleX(-1)');
+          if (it.flipY) tf.push('scaleY(-1)');
+          if (it.rotate) tf.push(`rotate(${Number(it.rotate)}deg)`);
+          const extra = tf.length ? `transform:${tf.join(' ')};` : '';
+          _dynArtSlots[slotKey] = midStickerImg(it.src, Number(it.height) || (slotKey === 'verMid' ? 22 : 32), it.pet || '', extra);
+        }
+        return;
+      }
+      const targetEl = slotMap[slotKey];
+      if (!targetEl) return;
       items.forEach(item => {
         if (!item || !item.src) return;
         const img = document.createElement('img');
         img.src = item.src;
         img.alt = '';
-        if (slotKey === 'mo') {
-          img.className = 'w-auto object-contain';
-          img.style.height = `${Number(item.height) || 30}px`;
+        if (item.pet) img.dataset.pet = item.pet;
+        if (inlineSlots.has(slotKey)) {
+          img.className = `w-auto object-contain${item.pet ? ' art-pet' : ''}`;
+          const hh = Number(item.height) || (slotKey === 'actMid' ? 24 : 28);
+          img.style.height = `${hh}px`;
+          img.style.maxHeight = `${hh}px`;
+          const tf = [];
+          if (item.flipX) tf.push('scaleX(-1)');
+          if (item.flipY) tf.push('scaleY(-1)');
+          if (item.rotate) tf.push(`rotate(${Number(item.rotate)}deg)`);
+          if (tf.length) img.style.transform = tf.join(' ');
         } else {
-          img.className = `${item.desktopOnly !== false ? 'hidden sm:block ' : ''}absolute w-auto object-contain z-10`;
+          img.className = `${item.desktopOnly !== false ? 'hidden sm:block ' : ''}absolute w-auto object-contain z-10${item.pet ? ' art-pet' : ''}`;
           img.style.height = `${Number(item.height) || 38}px`;
           if (item.top !== undefined) img.style.top = `${Number(item.top)}px`;
           if (item.bottom !== undefined) img.style.bottom = `${Number(item.bottom)}px`;
@@ -2306,6 +2827,7 @@ function renderSupportingArt(t) {
         targetEl.appendChild(img);
       });
     });
+    syncDynamicArtSlots();
     return;
   }
 
@@ -2313,36 +2835,47 @@ function renderSupportingArt(t) {
   setAmbientBackdrop(BG[t.art] || '');
 
   if (t.art === 'cat') {
-    // A1 Sketchbook Cat: playful diagonal hops (top-right quota -> bottom-left act -> top-mid-right ov -> top-left-mid pl -> bottom-right-seam dg -> diagonal se!)
-    qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;right:26px;height:30px;transform:scaleX(-1) rotate(-2deg);" />`;
-    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="bottom:-16px;left:10px;height:28px;" />`;
+    // A1 Sketchbook Cat: playful diagonal hops + cozy interior sketchbook companions (14 stickers)
+    qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="cat" style="top:-26px;right:26px;height:30px;transform:scaleX(-1) rotate(-2deg);" />`;
+    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3 art-pet" data-pet="yarn" style="bottom:-16px;left:10px;height:28px;" />`;
     ov.innerHTML = `
       <div class="washi-l absolute -top-1.5 left-8 w-14 h-2.5 -rotate-2 opacity-90"></div>
       <img src="${ART.cat_banner}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:70%;height:44px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:24%;height:40px;" />`;
-    mo.innerHTML = `<img src="${ART.cat_teacup}" alt="" class="h-[28px] w-auto object-contain" />`;
+      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="top:-28px;left:24%;height:40px;" />`;
+    mo.innerHTML = `<img src="${ART.cat_teacup}" alt="" class="h-[28px] w-auto object-contain art-pet" data-pet="coffee" />`;
     dg.innerHTML = `
-      <img src="${ART.cat_sleep}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:73.5%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_sleep}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="bottom:-10px;left:73.5%;height:36px;transform:translateX(-50%);" />`;
     se.innerHTML = `
       <img src="${ART.cat_yarn}" alt="" class="absolute w-auto object-contain z-10 rotate-6" style="top:-18px;left:36%;height:30px;transform:translateX(-50%);" />
-      <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:38px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="bottom:-8px;left:68%;height:38px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.cat_teacup, 23, 'coffee');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.cat_sleep, 28, 'sleep');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.cat_hero, 30, 'cat');
+    if (sessMid) sessMid.innerHTML = midStickerImg(ART.cat_laptop, 25, 'cat', 'transform:scaleX(-1);');
+    _dynArtSlots.verMid = midStickerImg(ART.cat_yarn, 21, 'yarn');
+    _dynArtSlots.sessFoot = midStickerImg(ART.cat_banner, 30, '');
   }
   else if (t.art === 'pastel') {
-    // A2 Monet Garden: French diagonal floral frames (L-corner top-right ov + L-corner bottom-left pl, hanging swags, hovering butterflies!)
+    // A2 Monet Garden: French diagonal floral frames + interior botanical vignettes (14 stickers)
     qo.innerHTML = `<img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-6px;left:17%;height:30px;" />`;
-    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-22px;left:63%;height:34px;" />`;
+    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 art-pet" data-pet="butterfly" style="top:-22px;left:63%;height:34px;" />`;
     ov.innerHTML = `
       <img src="${ART.pastel_hero}" alt="" class="absolute h-auto object-contain opacity-95" style="top:-6px;right:-6px;width:64px;transform:scaleY(-1);" />
-      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3" style="bottom:-10px;left:30%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3 art-pet" data-pet="butterfly" style="bottom:-10px;left:30%;height:34px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.pastel_can}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-28px;height:38px;transform:scaleX(-1);" />
+      <img src="${ART.pastel_can}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="garden" style="top:-28px;height:38px;transform:scaleX(-1);" />
       <img src="${ART.pastel_hero}" alt="" class="hidden sm:block absolute h-auto object-contain opacity-90 z-10" style="bottom:-6px;left:-6px;width:54px;transform:scaleX(-1);" />`;
-    mo.innerHTML = `<img src="${ART.pastel_tulips}" alt="" class="h-[30px] w-auto object-contain" />`;
+    mo.innerHTML = `<img src="${ART.pastel_tulips}" alt="" class="h-[30px] w-auto object-contain art-pet" data-pet="garden" />`;
     dg.innerHTML = `
-      <img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6" style="bottom:-10px;left:24.5%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6 art-pet" data-pet="butterfly" style="bottom:-10px;left:24.5%;height:34px;transform:translateX(-50%);" />`;
     se.innerHTML = `
       <img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-6px;left:43%;height:28px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.pastel_bee, 23, 'butterfly');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.pastel_tulips, 28, 'garden');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.pastel_butterfly, 28, 'butterfly', 'transform:scaleX(-1);');
+    if (sessMid) sessMid.innerHTML = midStickerImg(ART.pastel_can, 26, 'garden');
+    _dynArtSlots.sessFoot = midStickerImg(ART.pastel_tulips, 30, 'garden', 'transform:scaleX(-1);');
   }
   else if (t.art === 'star') {
     const starPts = [
@@ -2364,35 +2897,46 @@ function renderSupportingArt(t) {
           <path d="M${x} ${len-sz} L${x+sz*0.24} ${len-sz*0.24} L${x+sz} ${len} L${x+sz*0.24} ${len+sz*0.24} L${x} ${len+sz} L${x-sz*0.24} ${len+sz*0.24} L${x-sz} ${len} L${x-sz*0.24} ${len-sz*0.24} Z" fill="${col}" opacity="0.92"/>
         `).join('')}
       </svg>`;
-    // A3 Celestial Observatory: sweeping planetary arc (bottom-right quota -> top-left-mid act -> top-center ov -> top-right pl -> top-right-seam dg -> opposite se!)
-    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:24px;height:30px;" />`;
-    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:45%;height:40px;" />`;
+    // A3 Celestial Observatory: sweeping planetary arc + gilded interior observatory instruments (14 stickers)
+    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="star" style="bottom:-14px;right:24px;height:30px;" />`;
+    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="star" style="top:-22px;left:45%;height:40px;" />`;
     ov.innerHTML = `
       <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-24px;left:50%;height:38px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.star_telescope}" alt="" class="hidden sm:block absolute right-8 w-auto object-contain z-10" style="top:-32px;height:44px;" />`;
-    mo.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="h-[32px] w-auto object-contain" />`;
+      <img src="${ART.star_telescope}" alt="" class="hidden sm:block absolute right-8 w-auto object-contain z-10 art-pet" data-pet="star" style="top:-32px;height:44px;" />`;
+    mo.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="star" />`;
     dg.innerHTML = `
       <img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:75%;height:38px;transform:translateX(-50%) rotate(6deg);" />`;
     se.innerHTML = `
-      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-90 z-10" style="top:-26px;left:37%;height:46px;transform:translateX(-50%);" />
+      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-90 z-10 art-pet" data-pet="star" style="top:-26px;left:37%;height:46px;transform:translateX(-50%);" />
       <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-90 z-10" style="bottom:-8px;left:66%;height:36px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.star_crescent_orb, 23, 'star');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.star_telescope, 28, 'star', 'transform:scaleX(-1);');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.star_hero, 30, 'star');
+    if (sessMid) sessMid.innerHTML = midStickerImg(ART.star_compass_comet, 26, 'star');
+    _dynArtSlots.verMid = midStickerImg(ART.star_constellation, 21, 'star');
+    _dynArtSlots.sessFoot = midStickerImg(ART.star_telescope, 32, 'star');
   }
   else if (t.art === 'lofi') {
-    // A4 Jazz Vinyl Club: stepped indie-club rhythm (hanging staff left-mid -> espresso right-mid -> dual ov cats -> bottom-mid-left barista -> top-left-seam vinyl paw -> reversed se!)
+    // A4 Jazz Vinyl Club: indie-club rhythm + interior vinyl & espresso table accents (14 stickers)
     qo.innerHTML = `<img src="${ART.lofi_staff_hang}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-10px;left:19%;height:40px;" />`;
-    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:61%;height:42px;" />`;
+    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="coffee" style="top:-28px;left:61%;height:42px;" />`;
     ov.innerHTML = `
-      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:15%;height:42px;transform:scaleX(-1) rotate(-2deg);" />
-      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain" style="top:-36px;left:71%;height:50px;" />`;
+      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="vinyl" style="top:-28px;left:15%;height:42px;transform:scaleX(-1) rotate(-2deg);" />
+      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain art-pet" data-pet="vinyl" style="top:-36px;left:71%;height:50px;" />`;
     pl.innerHTML = `
-      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:192px;height:38px;transform:scaleX(-1);" />`;
-    mo.innerHTML = `<img src="${ART.lofi_mug_vinyl}" alt="" class="h-[32px] w-auto object-contain" />`;
+      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="coffee" style="bottom:-12px;left:192px;height:38px;transform:scaleX(-1);" />`;
+    mo.innerHTML = `<img src="${ART.lofi_mug_vinyl}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="coffee" />`;
     dg.innerHTML = `
-      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;transform:translateX(-50%);" />`;
+      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="top:-26px;left:25%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:47%;height:44px;transform:translateX(-50%) rotate(-2deg);" />
-      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:36%;height:42px;transform:translateX(-50%);" />`;
+      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-28px;left:47%;height:44px;transform:translateX(-50%) rotate(-2deg);" />
+      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="bottom:-8px;left:36%;height:42px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.lofi_mug_vinyl, 24, 'coffee');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.lofi_coffee, 28, 'coffee');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.lofi_dj, 30, 'vinyl', 'transform:scaleX(-1);');
+    _dynArtSlots.verMid = midStickerImg(ART.lofi_vinyl_paw, 22, 'vinyl');
+    _dynArtSlots.sessFoot = midStickerImg(ART.lofi_espresso, 31, 'coffee');
   }
   else if (t.art === 'whale') {
     const bubbles = [[3,7,13,0],[6,11,16,3],[11,6,12,6],[18,9,15,2],[82,8,14,4],[88,12,17,1],[93,6,11,7],[96,9,15,5],[25,5,18,8],[74,6,16,3],[44,5,19,6],[58,6,17,2]];
@@ -2405,20 +2949,25 @@ function renderSupportingArt(t) {
           <circle cx="${x}" cy="${len}" r="${r*2.2}" fill="${col}" opacity="0.18"/>
         `).join('')}
       </svg>`;
-    // A6 Ocean Depths: fluid swimming S-wave (left turtle -> bottom-right fish -> right-mid whale -> center jelly + left-mid shells -> bottom-right-seam seabed -> staggered se!)
-    qo.innerHTML = `<img src="${ART.wh_turtle}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="top:-22px;left:19%;height:38px;" />`;
-    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:10px;height:28px;transform:scaleX(-1);" />`;
+    // A6 Ocean Depths: fluid swimming S-wave + interior aquatic friends (14 stickers)
+    qo.innerHTML = `<img src="${ART.wh_turtle}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3 art-pet" data-pet="whale" style="top:-22px;left:19%;height:38px;" />`;
+    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="whale" style="bottom:-14px;right:10px;height:28px;transform:scaleX(-1);" />`;
     ov.innerHTML = `
-      <img src="${ART.wh_whale}" alt="" class="absolute w-auto object-contain" style="top:-34px;left:67%;height:46px;" />`;
+      <img src="${ART.wh_whale}" alt="" class="absolute w-auto object-contain art-pet" data-pet="whale" style="top:-34px;left:67%;height:46px;" />`;
     pl.innerHTML = `
-      <img src="${ART.wh_jelly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3" style="top:-26px;left:48%;height:38px;transform:translateX(-50%);" />
+      <img src="${ART.wh_jelly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3 art-pet" data-pet="whale" style="top:-26px;left:48%;height:38px;transform:translateX(-50%);" />
       <img src="${ART.wh_shells}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:190px;height:34px;" />`;
     mo.innerHTML = `<img src="${ART.wh_shells}" alt="" class="h-[28px] w-auto object-contain" />`;
     dg.innerHTML = `
       <img src="${ART.wh_seabed}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:73%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:35%;height:42px;transform:translateX(-50%);" />
-      <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="whale" style="top:-28px;left:35%;height:42px;transform:translateX(-50%);" />
+      <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="whale" style="bottom:-8px;left:68%;height:34px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.wh_shells, 23, 'whale');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wh_jelly, 28, 'whale');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.wh_turtle, 28, 'whale', 'transform:scaleX(-1);');
+    _dynArtSlots.verMid = midStickerImg(ART.wh_fish, 21, 'whale');
+    _dynArtSlots.sessFoot = midStickerImg(ART.wh_seabed, 32, 'whale');
   }
   else if (t.art === 'forest') {
     if (ambFx) ambFx.innerHTML = `
@@ -2428,20 +2977,26 @@ function renderSupportingArt(t) {
         ).join('')}
       </svg>
       ${buildForestButterflies()}`;
-    // A7 Sunlit Forest: canopy-to-meadow woodland walk (top-right squirrel -> mid bunnies -> left trio + 90° top-right robin branch -> bottom-right calf -> top-right-seam owl/fox -> top-left-mid branch + center meadow!)
-    qo.innerHTML = `<img src="${ART.fo_squirrel}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;right:30px;height:32px;transform:scaleX(-1);" />`;
-    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:54%;height:40px;" />`;
+    // A7 Sunlit Forest: woodland walk + cozy interior forest creatures (15 stickers)
+    qo.innerHTML = `<img src="${ART.fo_squirrel}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="forest" style="top:-28px;right:30px;height:32px;transform:scaleX(-1);" />`;
+    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="forest" style="top:-26px;left:54%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:14%;height:44px;" />
+      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain art-pet" data-pet="forest" style="top:-32px;left:14%;height:44px;" />
       <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:46px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
-      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="bottom:-18px;height:34px;" />`;
+      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="forest" style="bottom:-18px;height:34px;" />`;
     mo.innerHTML = `<img src="${ART.fo_fern}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.fo_owl_fox}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:75%;height:42px;transform:translateX(-50%) scaleX(-1);" />`;
+      <img src="${ART.fo_owl_fox}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="forest" style="top:-28px;left:75%;height:42px;transform:translateX(-50%) scaleX(-1);" />`;
     se.innerHTML = `
       <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-16px;left:38%;height:38px;transform:translateX(-50%);" />
-      <img src="${ART.fo_meadow}" alt="" class="absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:44px;transform:translateX(-50%);" />`;
+      <img src="${ART.fo_meadow}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="forest" style="bottom:-8px;left:67%;height:44px;transform:translateX(-50%);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.fo_fern, 23, 'forest');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.fo_bunnies, 28, 'forest', 'transform:scaleX(-1);');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.fo_owl_fox, 28, 'forest');
+    if (sessMid) sessMid.innerHTML = midStickerImg(ART.fo_calf_bunnies, 25, 'forest');
+    _dynArtSlots.verMid = midStickerImg(ART.fo_squirrel, 22, 'forest');
+    _dynArtSlots.sessFoot = midStickerImg(ART.fo_trio, 32, 'forest');
   }
   else if (t.art === 'dream') {
     const dStar = (x, y, r, col) => {
@@ -2466,20 +3021,25 @@ function renderSupportingArt(t) {
           ${dStar(x, len, sz, col)}
         `).join('')}
       </svg>`;
-    // A8 Dream Starlight: drifting cloud drift (hanging garland left-mid -> star jar right-mid -> top-left moon + bottom-right-mid comet -> left-mid cloud -> bottom-left sheep -> right-mid sleeping sheep + left-mid star child!)
+    // A8 Dream Starlight: drifting cloud drift + interior starlight keepsakes (14 stickers)
     qo.innerHTML = `<img src="${ART.dr_garland}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-12px;left:18%;height:36px;" />`;
-    ac.innerHTML = `<img src="${ART.dr_jar}" alt="" class="hidden sm:block absolute w-auto object-contain rotate-3" style="top:-26px;left:64%;height:40px;" />`;
+    ac.innerHTML = `<img src="${ART.dr_jar}" alt="" class="hidden sm:block absolute w-auto object-contain rotate-3 art-pet" data-pet="dream" style="top:-26px;left:64%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-28px;left:14%;height:42px;" />
-      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain" style="bottom:-10px;left:60%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 art-pet" data-pet="dream" style="top:-28px;left:14%;height:42px;" />
+      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain art-pet" data-pet="dream" style="bottom:-10px;left:60%;height:36px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
       <img src="${ART.dr_cloud}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;" />`;
-    mo.innerHTML = `<img src="${ART.dr_moon}" alt="" class="h-[30px] w-auto object-contain" />`;
+    mo.innerHTML = `<img src="${ART.dr_moon}" alt="" class="h-[30px] w-auto object-contain art-pet" data-pet="dream" />`;
     dg.innerHTML = `
-      <img src="${ART.dr_sheep}" alt="" class="hidden sm:block absolute left-8 w-auto object-contain z-10" style="bottom:-16px;height:30px;" />`;
+      <img src="${ART.dr_sheep}" alt="" class="hidden sm:block absolute left-8 w-auto object-contain z-10 art-pet" data-pet="dream" style="bottom:-16px;height:30px;" />`;
     se.innerHTML = `
-      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:59%;height:44px;transform:translateX(-50%);" />
-      <img src="${ART.dr_child}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:38%;height:44px;transform:translateX(-50%) scaleX(-1);" />`;
+      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-30px;left:59%;height:44px;transform:translateX(-50%);" />
+      <img src="${ART.dr_child}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="dream" style="bottom:-8px;left:38%;height:44px;transform:translateX(-50%) scaleX(-1);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.dr_comet, 23, 'dream');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.dr_cloud, 28, 'dream');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.dr_sheep, 28, 'dream');
+    _dynArtSlots.verMid = midStickerImg(ART.dr_jar, 22, 'dream');
+    _dynArtSlots.sessFoot = midStickerImg(ART.dr_garland, 28, 'dream');
   }
   else if (t.art === 'winter') {
     const snowDots = Array.from({length:32}, (_,i)=>{
@@ -2515,24 +3075,31 @@ function renderSupportingArt(t) {
         `).join('')}
       </svg>`;
     const snowCap = `<svg class="hidden sm:block absolute -top-[5px] left-1/2 -translate-x-1/2 opacity-85" width="118" height="10" viewBox="0 0 118 10" fill="none"><path d="M2 7 C18 2, 34 6, 54 3 C74 0, 96 6, 116 7 C98 9, 76 6, 56 8 C36 9, 16 8, 2 7 Z" fill="#eef7ff"/></svg>`;
-    // A10 Winter Village: lantern-lit storybook town (left lamp -> left-mid tram -> right-mid snowman + 90° top-right pine bough -> top-right cottage -> bottom-right-seam girl -> staggered se!)
-    qo.innerHTML = `<img src="${ART.wn_lamp}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:20%;height:42px;" />`;
-    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:46%;height:40px;" />`;
+    // A10 Winter Village: lantern-lit storybook town + warm interior snow miniatures (15 stickers)
+    qo.innerHTML = `<img src="${ART.wn_lamp}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="cottage" style="top:-26px;left:20%;height:42px;" />`;
+    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="snow" style="top:-26px;left:46%;height:40px;" />`;
     ov.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain" style="top:-34px;left:69%;height:48px;" />
+      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain art-pet" data-pet="snow" style="top:-34px;left:69%;height:48px;" />
       <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:42px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
-      <img src="${ART.wn_cottage}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-32px;height:46px;" />`;
-    mo.innerHTML = `<img src="${ART.wn_tree}" alt="" class="h-[32px] w-auto object-contain" />`;
+      <img src="${ART.wn_cottage}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="cottage" style="top:-32px;height:46px;" />`;
+    mo.innerHTML = `<img src="${ART.wn_tree}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="snow" />`;
     dg.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:74%;height:42px;transform:translateX(-50%);" />`;
+      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="bottom:-12px;left:74%;height:42px;transform:translateX(-50%);" />`;
     se.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:36%;height:44px;transform:translateX(-50%);" />
+      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="top:-30px;left:36%;height:44px;transform:translateX(-50%);" />
       <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:36px;transform:translateX(-50%) scaleX(-1);" />`;
+    if (actMid) actMid.innerHTML = midStickerImg(ART.wn_lamp, 24, 'cottage');
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wn_cottage, 28, 'cottage');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.wn_tram, 28, 'snow', 'transform:scaleX(-1);');
+    if (sessMid) sessMid.innerHTML = midStickerImg(ART.wn_girl, 25, 'snow');
+    _dynArtSlots.verMid = midStickerImg(ART.wn_tree, 22, 'snow');
+    _dynArtSlots.sessFoot = midStickerImg(ART.wn_snowman, 32, 'snow');
   }
+  syncDynamicArtSlots();
 }
 
 function renderThemeBar() {
@@ -4100,7 +4667,8 @@ function render() {
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
       ${items.map(([col, txt]) => `<span class="inline-flex items-center gap-1.5 l5b whitespace-nowrap"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col};"></i>${escHtml(txt)}</span>`).join('')}
     </div>
-    <span class="l5 whitespace-nowrap">${escHtml(verdictRight)}</span>`;
+    <div id="verdict-mid-slot" class="art-mid-slot mid-xl"></div>
+    <span class="l5 whitespace-nowrap shrink-0">${escHtml(verdictRight)}</span>`;
 
   // ROW 2: KPI STRIP + MAIN TREND POLYLINE
   const tokKpiTip = kpi.calls === 0 ? '' : `<strong>${L('原盘 Token 构成拆分（与官方账单对齐）','Token Breakdown (Billing-Aligned)')}</strong>
@@ -5156,8 +5724,9 @@ function render() {
         else if (pageNums[pageNums.length - 1] !== '…') pageNums.push('…');
       }
       pagerEl.innerHTML = `
-        <span class="p-lbl">${L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} of ${totalMain} sessions (most recent first)`)}</span>
-        <div class="flex items-center gap-1">
+        <span class="p-lbl shrink-0">${L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} of ${totalMain} sessions (most recent first)`)}</span>
+        <div id="sess-foot-slot" class="art-mid-slot mid-lg"></div>
+        <div class="flex items-center gap-1 shrink-0">
           <button data-spage="${ST.sessPage - 1}" class="sp-b pill-b" ${ST.sessPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
           ${pageNums.map(p => p === '…'
             ? `<span class="p-lbl px-1">…</span>`
@@ -5168,6 +5737,7 @@ function render() {
     }
   }
 
+  syncDynamicArtSlots();
   LAST_CTX = { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById };
   wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, actDays, actVals, weeklySums, actDefaultReadout);
 }
@@ -5679,6 +6249,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') pollVersionHeartbeat();
 });
 window.addEventListener('focus', () => pollVersionHeartbeat());
+initArtPetInteractions();
 if (window.location.protocol !== 'file:') {
   loadExternalThemes();
   fetchSnapshot().then(() => { _lastFullRenderMs = Date.now(); pollVersionHeartbeat(); });
