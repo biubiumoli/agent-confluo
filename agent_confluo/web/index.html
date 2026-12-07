@@ -2231,12 +2231,14 @@ function renderSupportingArt(t) {
           if (item.bottom !== undefined) img.style.bottom = `${Number(item.bottom)}px`;
           if (item.centerX) {
             img.style.left = '50%';
+          } else if (item.leftPct !== undefined) {
+            img.style.left = `${Number(item.leftPct)}%`;
           } else {
             if (item.left !== undefined) img.style.left = `${Number(item.left)}px`;
             if (item.right !== undefined) img.style.right = `${Number(item.right)}px`;
           }
           const tf = [];
-          if (item.centerX) tf.push('translateX(-50%)');
+          if (item.centerX || item.leftPct !== undefined) tf.push('translateX(-50%)');
           if (item.flipX) tf.push('scaleX(-1)');
           if (item.flipY) tf.push('scaleY(-1)');
           if (item.rotate) tf.push(`rotate(${Number(item.rotate)}deg)`);
@@ -2254,37 +2256,37 @@ function renderSupportingArt(t) {
 
   if (t.art === 'cat') {
     amb.innerHTML = bgLayer;
-    // Playful storybook sketchbook scatter — full-size cats perched right ON open card rims!
-    qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-24px;left:20%;height:38px;transform:scaleX(-1) rotate(-2deg);" />`;
-    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="top:-20px;left:55%;height:32px;" />`;
+    // A1 Sketchbook Cat: playful diagonal hops (top-right quota -> bottom-left act -> top-mid-right ov -> top-left-mid pl -> bottom-right-seam dg -> diagonal se!)
+    qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;right:26px;height:30px;transform:scaleX(-1) rotate(-2deg);" />`;
+    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="bottom:-16px;left:10px;height:28px;" />`;
     ov.innerHTML = `
       <div class="washi-l absolute -top-1.5 left-8 w-14 h-2.5 -rotate-2 opacity-90"></div>
-      <img src="${ART.cat_banner}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:68%;height:44px;" />`;
+      <img src="${ART.cat_banner}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:70%;height:44px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-28px;height:40px;" />`;
+      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:24%;height:40px;" />`;
     mo.innerHTML = `<img src="${ART.cat_teacup}" alt="" class="h-[28px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.cat_sleep}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:50%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_sleep}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:73.5%;height:36px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.cat_yarn}" alt="" class="absolute w-auto object-contain z-10 rotate-6" style="top:-18px;left:48%;height:30px;transform:translateX(-50%);" />
-      <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:38px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_yarn}" alt="" class="absolute w-auto object-contain z-10 rotate-6" style="top:-18px;left:36%;height:30px;transform:translateX(-50%);" />
+      <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:38px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'pastel') {
     amb.innerHTML = bgLayer;
-    // Airy Monet garden — L-shaped corner florals HUG 90° card corners; garlands hang right from top rims!
+    // A2 Monet Garden: French diagonal floral frames (L-corner top-right ov + L-corner bottom-left pl, hanging swags, hovering butterflies!)
     qo.innerHTML = `<img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-6px;left:17%;height:30px;" />`;
-    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-22px;left:55%;height:34px;" />`;
+    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-22px;left:63%;height:34px;" />`;
     ov.innerHTML = `
       <img src="${ART.pastel_hero}" alt="" class="absolute h-auto object-contain opacity-95" style="top:-6px;right:-6px;width:64px;transform:scaleY(-1);" />
-      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3" style="top:-24px;left:68%;height:34px;" />`;
+      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3" style="bottom:-10px;left:30%;height:34px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.pastel_can}" alt="" class="hidden sm:block absolute right-8 w-auto object-contain z-10" style="top:-28px;height:38px;transform:scaleX(-1);" />
+      <img src="${ART.pastel_can}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-28px;height:38px;transform:scaleX(-1);" />
       <img src="${ART.pastel_hero}" alt="" class="hidden sm:block absolute h-auto object-contain opacity-90 z-10" style="bottom:-6px;left:-6px;width:54px;transform:scaleX(-1);" />`;
     mo.innerHTML = `<img src="${ART.pastel_tulips}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6" style="top:-24px;left:50%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6" style="bottom:-10px;left:24.5%;height:34px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-6px;left:48%;height:28px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-6px;left:43%;height:28px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'star') {
     const starPts = [
@@ -2306,36 +2308,36 @@ function renderSupportingArt(t) {
           <path d="M${x} ${len-sz} L${x+sz*0.24} ${len-sz*0.24} L${x+sz} ${len} L${x+sz*0.24} ${len+sz*0.24} L${x} ${len+sz} L${x-sz*0.24} ${len+sz*0.24} L${x-sz} ${len} L${x-sz*0.24} ${len-sz*0.24} Z" fill="${col}" opacity="0.92"/>
         `).join('')}
       </svg>`;
-    // 5 GOLD-FOIL CELESTIAL RETINA STICKERS — full size, seated cleanly on open card rims!
-    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:19%;height:40px;" />`;
-    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:55%;height:40px;" />`;
+    // A3 Celestial Observatory: sweeping planetary arc (bottom-right quota -> top-left-mid act -> top-center ov -> top-right pl -> top-right-seam dg -> opposite se!)
+    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:24px;height:30px;" />`;
+    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:45%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-24px;left:70%;height:38px;transform:translateX(-50%);" />`;
+      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-24px;left:50%;height:38px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.star_telescope}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-32px;height:44px;" />`;
+      <img src="${ART.star_telescope}" alt="" class="hidden sm:block absolute right-8 w-auto object-contain z-10" style="top:-32px;height:44px;" />`;
     mo.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="h-[32px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:50%;height:38px;transform:translateX(-50%) rotate(6deg);" />`;
+      <img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:75%;height:38px;transform:translateX(-50%) rotate(6deg);" />`;
     se.innerHTML = `
-      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-90 z-10" style="top:-26px;left:48%;height:46px;transform:translateX(-50%);" />
-      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-90 z-10" style="bottom:-8px;left:50%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-90 z-10" style="top:-26px;left:37%;height:46px;transform:translateX(-50%);" />
+      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-90 z-10" style="bottom:-8px;left:66%;height:36px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'lofi') {
     amb.innerHTML = bgLayer;
-    // 8 RETRO-JAZZ BLACK CAT RETINA STICKERS — hanging staff grips top rim, full-size DJ & trumpet cats sit ON rims!
+    // A4 Jazz Vinyl Club: stepped indie-club rhythm (hanging staff left-mid -> espresso right-mid -> dual ov cats -> bottom-mid-left barista -> top-left-seam vinyl paw -> reversed se!)
     qo.innerHTML = `<img src="${ART.lofi_staff_hang}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-10px;left:19%;height:40px;" />`;
-    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:56%;height:42px;" />`;
+    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:61%;height:42px;" />`;
     ov.innerHTML = `
       <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:15%;height:42px;transform:scaleX(-1) rotate(-2deg);" />
-      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain" style="top:-36px;left:70%;height:50px;" />`;
+      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain" style="top:-36px;left:71%;height:50px;" />`;
     pl.innerHTML = `
-      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-30px;height:44px;transform:scaleX(-1);" />`;
+      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:192px;height:38px;transform:scaleX(-1);" />`;
     mo.innerHTML = `<img src="${ART.lofi_mug_vinyl}" alt="" class="h-[32px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:50%;height:40px;transform:translateX(-50%);" />`;
+      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10" style="top:-26px;left:48%;height:44px;transform:translateX(-50%) rotate(-2deg);" />
-      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:42px;transform:translateX(-50%);" />`;
+      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:47%;height:44px;transform:translateX(-50%) rotate(-2deg);" />
+      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:36%;height:42px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'whale') {
     const bubbles = [[3,7,13,0],[6,11,16,3],[11,6,12,6],[18,9,15,2],[82,8,14,4],[88,12,17,1],[93,6,11,7],[96,9,15,5],[25,5,18,8],[74,6,16,3],[44,5,19,6],[58,6,17,2]];
@@ -2349,20 +2351,20 @@ function renderSupportingArt(t) {
           <circle cx="${x}" cy="${len}" r="${r*2.2}" fill="${col}" opacity="0.18"/>
         `).join('')}
       </svg>`;
-    // 7 OCEAN-LIFE Retina stickers — full size, swimming & resting along open card rims!
+    // A6 Ocean Depths: fluid swimming S-wave (left turtle -> bottom-right fish -> right-mid whale -> center jelly + left-mid shells -> bottom-right-seam seabed -> staggered se!)
     qo.innerHTML = `<img src="${ART.wh_turtle}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="top:-22px;left:19%;height:38px;" />`;
-    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-20px;left:54%;height:34px;transform:scaleX(-1);" />`;
+    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:10px;height:28px;transform:scaleX(-1);" />`;
     ov.innerHTML = `
       <img src="${ART.wh_whale}" alt="" class="absolute w-auto object-contain" style="top:-34px;left:67%;height:46px;" />`;
     pl.innerHTML = `
-      <img src="${ART.wh_jelly}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 rotate-3" style="top:-26px;height:38px;" />
-      <img src="${ART.wh_shells}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:188px;height:34px;" />`;
+      <img src="${ART.wh_jelly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3" style="top:-26px;left:48%;height:38px;transform:translateX(-50%);" />
+      <img src="${ART.wh_shells}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:190px;height:34px;" />`;
     mo.innerHTML = `<img src="${ART.wh_shells}" alt="" class="h-[28px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.wh_seabed}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:50%;height:40px;transform:translateX(-50%);" />`;
+      <img src="${ART.wh_seabed}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:73%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:48%;height:42px;transform:translateX(-50%);" />
-      <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:35%;height:42px;transform:translateX(-50%);" />
+      <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:34px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'forest') {
     amb.innerHTML = `${bgLayer}
@@ -2372,19 +2374,19 @@ function renderSupportingArt(t) {
         ).join('')}
       </svg>
       ${buildForestButterflies()}`;
-    // 8 FOREST & HARMONIOUS ANIMAL Retina stickers — robin branch hugs 90° top-right corner, meadow sits ON bottom rim!
-    qo.innerHTML = `<img src="${ART.fo_squirrel}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:20%;height:40px;transform:scaleX(-1);" />`;
-    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:55%;height:40px;" />`;
+    // A7 Sunlit Forest: canopy-to-meadow woodland walk (top-right squirrel -> mid bunnies -> left trio + 90° top-right robin branch -> bottom-right calf -> top-right-seam owl/fox -> top-left-mid branch + center meadow!)
+    qo.innerHTML = `<img src="${ART.fo_squirrel}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;right:30px;height:32px;transform:scaleX(-1);" />`;
+    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:54%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:15%;height:44px;" />
+      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:14%;height:44px;" />
       <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:46px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
-      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-28px;height:42px;" />`;
+      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="bottom:-18px;height:34px;" />`;
     mo.innerHTML = `<img src="${ART.fo_fern}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.fo_owl_fox}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:50%;height:42px;transform:translateX(-50%) scaleX(-1);" />`;
+      <img src="${ART.fo_owl_fox}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-28px;left:75%;height:42px;transform:translateX(-50%) scaleX(-1);" />`;
     se.innerHTML = `
-      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-16px;left:47%;height:38px;transform:translateX(-50%);" />
+      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-16px;left:38%;height:38px;transform:translateX(-50%);" />
       <img src="${ART.fo_meadow}" alt="" class="absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:44px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'dream') {
@@ -2410,20 +2412,20 @@ function renderSupportingArt(t) {
           ${dStar(x, len, sz, col)}
         `).join('')}
       </svg>`;
-    // 8 DREAMY STARRY Retina stickers — garland hangs from top rim, child cloud sits ON bottom rim!
+    // A8 Dream Starlight: drifting cloud drift (hanging garland left-mid -> star jar right-mid -> top-left moon + bottom-right-mid comet -> left-mid cloud -> bottom-left sheep -> right-mid sleeping sheep + left-mid star child!)
     qo.innerHTML = `<img src="${ART.dr_garland}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-12px;left:18%;height:36px;" />`;
-    ac.innerHTML = `<img src="${ART.dr_jar}" alt="" class="hidden sm:block absolute w-auto object-contain rotate-3" style="top:-26px;left:56%;height:40px;" />`;
+    ac.innerHTML = `<img src="${ART.dr_jar}" alt="" class="hidden sm:block absolute w-auto object-contain rotate-3" style="top:-26px;left:64%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-28px;left:15%;height:42px;" />
-      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain" style="top:-28px;left:69%;height:38px;" />`;
+      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-28px;left:14%;height:42px;" />
+      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain" style="bottom:-10px;left:60%;height:36px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.dr_cloud}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-26px;height:40px;" />`;
+      <img src="${ART.dr_cloud}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;" />`;
     mo.innerHTML = `<img src="${ART.dr_moon}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
       <img src="${ART.dr_sheep}" alt="" class="hidden sm:block absolute left-8 w-auto object-contain z-10" style="bottom:-16px;height:30px;" />`;
     se.innerHTML = `
-      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:48%;height:44px;transform:translateX(-50%);" />
-      <img src="${ART.dr_child}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:44px;transform:translateX(-50%) scaleX(-1);" />`;
+      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:59%;height:44px;transform:translateX(-50%);" />
+      <img src="${ART.dr_child}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:38%;height:44px;transform:translateX(-50%) scaleX(-1);" />`;
   }
   else if (t.art === 'winter') {
     const snowDots = Array.from({length:32}, (_,i)=>{
@@ -2459,23 +2461,23 @@ function renderSupportingArt(t) {
         `).join('')}
       </svg>`;
     const snowCap = `<svg class="hidden sm:block absolute -top-[5px] left-1/2 -translate-x-1/2 opacity-85" width="118" height="10" viewBox="0 0 118 10" fill="none"><path d="M2 7 C18 2, 34 6, 54 3 C74 0, 96 6, 116 7 C98 9, 76 6, 56 8 C36 9, 16 8, 2 7 Z" fill="#eef7ff"/></svg>`;
-    // 8 WINTER SNOW-LOVE Retina stickers — pine bough hugs 90° top-right corner, cottage & tram stand full size ON rims!
+    // A10 Winter Village: lantern-lit storybook town (left lamp -> left-mid tram -> right-mid snowman + 90° top-right pine bough -> top-right cottage -> bottom-right-seam girl -> staggered se!)
     qo.innerHTML = `<img src="${ART.wn_lamp}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:20%;height:42px;" />`;
-    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:55%;height:40px;" />`;
+    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:46%;height:40px;" />`;
     ov.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain" style="top:-34px;left:70%;height:48px;" />
+      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain" style="top:-34px;left:69%;height:48px;" />
       <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:42px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
       <img src="${ART.wn_cottage}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10" style="top:-32px;height:46px;" />`;
     mo.innerHTML = `<img src="${ART.wn_tree}" alt="" class="h-[32px] w-auto object-contain" />`;
     dg.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-30px;left:50%;height:44px;transform:translateX(-50%);" />`;
+      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:74%;height:42px;transform:translateX(-50%);" />`;
     se.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:48%;height:44px;transform:translateX(-50%);" />
-      <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:50%;height:36px;transform:translateX(-50%) scaleX(-1);" />`;
+      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10" style="top:-30px;left:36%;height:44px;transform:translateX(-50%);" />
+      <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:36px;transform:translateX(-50%) scaleX(-1);" />`;
   }
 }
 

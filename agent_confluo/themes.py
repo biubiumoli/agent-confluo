@@ -231,9 +231,12 @@ def _sanitize_stickers(
             h = _clamp_num(item.get("height"), 16, 96)
             entry["height"] = h if h is not None else 36
             for pos_key in ("top", "bottom", "left", "right"):
-                v = _clamp_num(item.get(pos_key), -64, 160)
+                v = _clamp_num(item.get(pos_key), -64, 240)
                 if v is not None:
                     entry[pos_key] = v
+            lpct = _clamp_num(item.get("leftPct"), 2, 98)
+            if lpct is not None:
+                entry["leftPct"] = lpct
             rot = _clamp_num(item.get("rotate"), -45, 45)
             if rot is not None:
                 entry["rotate"] = rot
