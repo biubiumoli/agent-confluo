@@ -416,18 +416,38 @@
       #app.is-art main { max-width: 1140px; }
     }
     #app.is-art .card {
-      backdrop-filter: blur(var(--card-blur, 5px));
-      -webkit-backdrop-filter: blur(var(--card-blur, 5px));
-      transition: background-color 180ms ease, border-color 180ms ease, box-shadow 220ms ease;
+      background: transparent;
+      box-shadow: none;
+      transition: border-color 180ms ease;
+    }
+    #app.is-art .card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      background-color: var(--sf);
+      box-shadow: var(--card-sh);
+      backdrop-filter: blur(var(--card-blur, 4.5px));
+      -webkit-backdrop-filter: blur(var(--card-blur, 4.5px));
+      z-index: -1;
+      pointer-events: none;
+    }
+    #app.is-art.is-no-blur .card::before {
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
     }
     /* Bespoke tactile card materials matched to each Art Theme */
     #app.tex-cat .card {
       border-radius: 17px;
       border-style: solid;
+    }
+    #app.tex-cat .card::before {
       box-shadow: inset 0 1px 0 rgba(255,255,255,0.85), inset 0 0 0 2px rgba(110,180,223,0.06), 0 4px 16px rgba(74,110,128,0.07);
     }
     #app.tex-pastel .card {
       border-radius: 16px;
+    }
+    #app.tex-pastel .card::before {
       background-image:
         repeating-linear-gradient(0deg, rgba(137,179,107,0.022) 0 1px, transparent 1px 4px),
         repeating-linear-gradient(90deg, rgba(164,126,184,0.020) 0 1px, transparent 1px 4px);
@@ -436,41 +456,56 @@
     #app.tex-star .card {
       border-radius: 13px;
       border-color: rgba(242,201,107,0.26);
+    }
+    #app.tex-star .card::before {
       box-shadow: inset 0 1px 0 rgba(242,201,107,0.18), inset 0 0 0 1px rgba(98,190,250,0.08), 0 8px 26px rgba(3,8,20,0.48);
     }
     #app.tex-lofi .card {
       border-radius: 12px;
       border-color: rgba(240,177,68,0.22);
+    }
+    #app.tex-lofi .card::before {
       box-shadow: inset 0 0 0 2px rgba(245,235,217,0.045), inset 0 1px 0 rgba(240,177,68,0.15), 0 8px 24px rgba(8,4,3,0.46);
     }
     #app.tex-whale .card {
       border-radius: 17px;
       border-color: rgba(120,230,248,0.28);
+    }
+    #app.tex-whale .card::before {
       box-shadow: inset 0 1px 0 rgba(180,248,255,0.30), inset 0 -1px 0 rgba(76,207,224,0.10), 0 10px 28px rgba(4,28,54,0.36);
     }
     #app.tex-forest .card {
       border-radius: 18px;
       border-color: rgba(86,163,74,0.25);
+    }
+    #app.tex-forest .card::before {
       box-shadow: inset 0 1px 0 rgba(255,255,244,0.92), 0 6px 20px rgba(43,72,36,0.09);
     }
     #app.tex-dream .card {
       border-radius: 19px;
       border-color: rgba(212,188,255,0.26);
+    }
+    #app.tex-dream .card::before {
       box-shadow: inset 0 1px 0 rgba(255,216,130,0.22), 0 10px 28px rgba(6,12,34,0.46);
     }
     #app.tex-winter .card {
       border-radius: 17px;
       border-color: rgba(176,222,255,0.30);
+    }
+    #app.tex-winter .card::before {
       box-shadow: inset 0 1.5px 0 rgba(235,248,255,0.38), 0 8px 26px rgba(6,14,32,0.44);
     }
 
-    /* Responsive anti-stretch scenic backdrop (strictly fixed to viewport, never page-stretched!) */
+    /* Responsive anti-stretch scenic backdrop (strictly fixed to viewport, GPU-isolated so cards never hitch on scroll) */
     #ambient-layer {
       position: fixed;
       inset: 0;
       width: 100vw;
       height: 100vh;
       background-color: var(--bg);
+      contain: strict;
+      isolation: isolate;
+      transform: translateZ(0);
     }
     .art-bg-img {
       position: absolute;
@@ -535,6 +570,12 @@
       box-shadow: none !important;
       border-color: var(--edge-strong);
     }
+    #app.is-art.is-full-trans .card::before {
+      background-image: none !important;
+      box-shadow: none !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
 
     /* Card opacity / translucency popover */
     #alpha-pop {
@@ -590,7 +631,7 @@
       position: absolute;
       top: -24px;
       pointer-events: none;
-      will-change: transform, opacity;
+      backface-visibility: hidden;
       animation: snowFall var(--sd, 11s) linear var(--sdl, 0s) infinite;
     }
     @keyframes snowFall {
@@ -605,7 +646,7 @@
       bottom: -20px;
       border-radius: 9999px;
       pointer-events: none;
-      will-change: transform, opacity;
+      backface-visibility: hidden;
       animation: bubbleRise var(--bd, 14s) ease-in-out var(--bdl, 0s) infinite;
     }
     @keyframes bubbleRise {
@@ -628,8 +669,7 @@
       position: absolute;
       bottom: -24px;
       pointer-events: none;
-      will-change: transform, opacity;
-      filter: drop-shadow(0 1px 2px rgba(48,92,118,0.22));
+      backface-visibility: hidden;
       animation: puffDrift var(--pd, 16s) ease-in-out var(--pdl, 0s) infinite;
     }
     @keyframes puffDrift {
@@ -643,8 +683,7 @@
       position: absolute;
       bottom: -28px;
       pointer-events: none;
-      will-change: transform, opacity;
-      filter: drop-shadow(0 2px 3px rgba(38,62,32,0.20));
+      backface-visibility: hidden;
       animation: bflyFloat var(--fd, 19s) ease-in-out var(--fdl, 0s) infinite;
     }
     @keyframes bflyFloat {
@@ -686,7 +725,10 @@
 <body>
 <div id="app" class="min-h-screen pb-10 relative overflow-x-hidden">
   <!-- AMBIENT SUPPORTING-ROLE BACKDROP LAYER (z-0, pointer-events-none, ZERO layout impact!) -->
-  <div id="ambient-layer" class="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true"></div>
+  <div id="ambient-layer" class="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
+    <img id="ambient-bg-img" class="art-bg-img hidden" alt="" decoding="async" />
+    <div id="ambient-fx" class="absolute inset-0 pointer-events-none"></div>
+  </div>
 
   <!-- UNIFIED TOP BAR -->
   <header id="top-hdr" class="sticky top-0 z-30 backdrop-blur-md">
@@ -2034,13 +2076,14 @@ function applyThemeTokens(t) {
   const fullCls = tr >= 92 ? ' is-full-trans' : '';
   const modeCls = t.mode === 'day' ? ' is-light-mode' : ' is-dark-mode';
   const fitCls = ST.bgFit === 'contain' ? ' bg-contain' : '';
-  app.className = `min-h-screen pb-10 relative overflow-x-hidden ${t.art ? 'is-art ' : ''}${t.tex || ''}${modeCls}${ultraCls}${fullCls}${fitCls}`;
-  document.body.style.background = t.bg;
-  document.body.style.color = t.ink;
   const sfCol = (ST.cardTrans !== null || t.art) ? applyAlphaToColor(t.sf, op01) : t.sf;
   const wellOp = tr >= 95 ? 0.08 : tr >= 70 ? Math.max(0.14, op01 + 0.05) : Math.min(0.96, op01 + 0.03);
   const wellCol = (ST.cardTrans !== null || t.art) ? applyAlphaToColor(t.well, wellOp) : t.well;
-  const blurPx = tr >= 96 ? '0px' : tr >= 80 ? '3px' : tr >= 45 ? '9px' : tr >= 12 ? '4.5px' : '2px';
+  const blurPx = (tr === 0 || tr >= 96) ? '0px' : tr >= 80 ? '3px' : tr >= 45 ? '8px' : tr >= 12 ? '4.5px' : '2px';
+  const noBlurCls = blurPx === '0px' ? ' is-no-blur' : '';
+  app.className = `min-h-screen pb-10 relative overflow-x-hidden ${t.art ? 'is-art ' : ''}${t.tex || ''}${modeCls}${ultraCls}${fullCls}${noBlurCls}${fitCls}`;
+  document.body.style.background = t.bg;
+  document.body.style.color = t.ink;
   const map = {
     '--bg':t.bg, '--sf':sfCol, '--well':wellCol, '--hov':t.hov, '--card-blur':blurPx,
     '--pill-bg':t.pillBg, '--pill-act':t.pillAct, '--pill-sh':t.pillSh,
@@ -2062,8 +2105,36 @@ function applyThemeTokens(t) {
 /* =====================================================================
    SUPPORTING-ROLE ART LAYER (ZERO WHITE BOXES, ZERO ALIGNMENT BREAKAGE!)
    ===================================================================== */
+let _lastArtRenderKey = null;
+const _bgDecodeCache = new Map();
+function setAmbientBackdrop(src) {
+  const bgEl = document.getElementById('ambient-bg-img');
+  if (!bgEl) return;
+  if (!src) {
+    bgEl.classList.add('hidden');
+    if (bgEl.hasAttribute('src')) bgEl.removeAttribute('src');
+    return;
+  }
+  if (!_bgDecodeCache.has(src)) {
+    const pre = new Image();
+    pre.decoding = 'async';
+    pre.src = src;
+    if (pre.decode) pre.decode().catch(() => {});
+    _bgDecodeCache.set(src, pre);
+  }
+  if (bgEl.getAttribute('src') !== src) {
+    bgEl.src = src;
+    if (bgEl.decode) bgEl.decode().catch(() => {});
+  }
+  bgEl.classList.remove('hidden');
+}
+
 function renderSupportingArt(t) {
-  const amb = document.getElementById('ambient-layer');
+  const artKey = t.art ? `${t.id}|${t.bgUrl || t.art}|${t.effect || ''}|${t.custom ? 'c' : 'b'}` : 'none';
+  if (artKey === _lastArtRenderKey) return;
+  _lastArtRenderKey = artKey;
+
+  const ambFx = document.getElementById('ambient-fx');
   const drape = document.getElementById('header-drape');
   const qo = document.getElementById('quota-ornament');
   const ac = document.getElementById('act-ornament');
@@ -2079,10 +2150,13 @@ function renderSupportingArt(t) {
   const diagCard = document.querySelector('.diag-4grid');
   const seCard = document.getElementById('sess-card');
 
-  [amb, drape, qo, ac, ov, pl, mo, dg, se].forEach(el => { if (el) el.innerHTML = ''; });
+  [ambFx, drape, qo, ac, ov, pl, mo, dg, se].forEach(el => { if (el) el.innerHTML = ''; });
   [qCard, actCard, ovCard, plCard, diagCard, seCard].forEach(c => { if (c) { c.style.marginTop = ''; c.style.marginBottom = ''; } });
 
-  if (!t.art) return;
+  if (!t.art) {
+    setAmbientBackdrop('');
+    return;
+  }
 
   // Give Art themes balanced inter-card breathing room so full-size perched stickers hug card rims cleanly without text collision!
   if (qCard) qCard.style.marginTop = '24px';
@@ -2167,13 +2241,7 @@ function renderSupportingArt(t) {
   };
 
   if (t.custom) {
-    if (t.bgUrl) {
-      const bgImg = document.createElement('img');
-      bgImg.src = t.bgUrl;
-      bgImg.alt = '';
-      bgImg.className = 'art-bg-img';
-      amb.appendChild(bgImg);
-    }
+    setAmbientBackdrop(t.bgUrl || '');
     if (t.effect === 'snow') {
       const flakes = Array.from({length: 36}, (_, idx) => {
         const x = (idx * 2.8 + (idx % 5) * 1.1) % 98 + 1;
@@ -2183,9 +2251,7 @@ function renderSupportingArt(t) {
         const dr = ((idx % 2 === 0 ? 1 : -1) * (14 + (idx % 4) * 8)).toFixed(0);
         return `<span class="snow-flake" style="left:${x.toFixed(1)}%;width:${sz}px;height:${sz}px;border-radius:9999px;background:radial-gradient(circle, #ffffff 35%, rgba(215,238,255,0.25) 100%);--sd:${dur}s;--sdl:${del}s;--sx:${dr}px;"></span>`;
       }).join('');
-      const wrap = document.createElement('div');
-      wrap.innerHTML = flakes;
-      while (wrap.firstChild) amb.appendChild(wrap.firstChild);
+      if (ambFx) ambFx.innerHTML = flakes;
     } else if (t.effect === 'bubbles') {
       const bubs = Array.from({length: 18}, (_, idx) => {
         const x = (idx * 5.4 + 2) % 95 + 2;
@@ -2194,21 +2260,13 @@ function renderSupportingArt(t) {
         const del = (-((idx * 1.9) % 16)).toFixed(2);
         return `<span class="ocean-bubble" style="left:${x.toFixed(1)}%;width:${sz}px;height:${sz}px;border:1.2px solid rgba(160,242,255,0.72);background:radial-gradient(circle at 30% 30%, rgba(255,255,255,0.65), rgba(76,207,224,0.16));--bd:${dur}s;--bdl:${del}s;"></span>`;
       }).join('');
-      const wrap = document.createElement('div');
-      wrap.innerHTML = bubs;
-      while (wrap.firstChild) amb.appendChild(wrap.firstChild);
+      if (ambFx) ambFx.innerHTML = bubs;
     } else if (t.effect === 'dandelions') {
-      const wrap = document.createElement('div');
-      wrap.innerHTML = buildDandelionPuffs();
-      while (wrap.firstChild) amb.appendChild(wrap.firstChild);
+      if (ambFx) ambFx.innerHTML = buildDandelionPuffs();
     } else if (t.effect === 'butterflies') {
-      const wrap = document.createElement('div');
-      wrap.innerHTML = buildForestButterflies();
-      while (wrap.firstChild) amb.appendChild(wrap.firstChild);
+      if (ambFx) ambFx.innerHTML = buildForestButterflies();
     } else if (t.effect === 'stars') {
-      const wrap = document.createElement('div');
-      wrap.innerHTML = buildCustomStars(t);
-      while (wrap.firstChild) amb.appendChild(wrap.firstChild);
+      if (ambFx) ambFx.innerHTML = buildCustomStars(t);
     }
     const slotMap = { qo, ac, ov, pl, mo, dg, se };
     const stickers = t.stickers || {};
@@ -2251,11 +2309,10 @@ function renderSupportingArt(t) {
     return;
   }
 
-  // Full-bleed scenic painting backdrop matched to this Art Theme (zero flat/boring empty background!)
-  const bgLayer = BG[t.art] ? `<img src="${BG[t.art]}" alt="" class="art-bg-img" />` : '';
+  // Full-bleed scenic painting backdrop matched to this Art Theme (reuses persistent <img> + decode cache!)
+  setAmbientBackdrop(BG[t.art] || '');
 
   if (t.art === 'cat') {
-    amb.innerHTML = bgLayer;
     // A1 Sketchbook Cat: playful diagonal hops (top-right quota -> bottom-left act -> top-mid-right ov -> top-left-mid pl -> bottom-right-seam dg -> diagonal se!)
     qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;right:26px;height:30px;transform:scaleX(-1) rotate(-2deg);" />`;
     ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="bottom:-16px;left:10px;height:28px;" />`;
@@ -2272,7 +2329,6 @@ function renderSupportingArt(t) {
       <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:38px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'pastel') {
-    amb.innerHTML = bgLayer;
     // A2 Monet Garden: French diagonal floral frames (L-corner top-right ov + L-corner bottom-left pl, hanging swags, hovering butterflies!)
     qo.innerHTML = `<img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-6px;left:17%;height:30px;" />`;
     ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6" style="top:-22px;left:63%;height:34px;" />`;
@@ -2295,7 +2351,7 @@ function renderSupportingArt(t) {
       [34,530,2.4,t.c],[82,592,2.0,t.a],[46,678,2.6,t.c],[38,832,2.4,t.a],
       [1388,548,2.2,t.a],[1342,616,2.8,t.c],[1398,704,2.0,'#fff'],[1394,852,2.2,t.c]
     ];
-    amb.innerHTML = `${bgLayer}
+    if (ambFx) ambFx.innerHTML = `
       <svg class="absolute inset-0 w-full h-full" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" fill="none">
         ${starPts.map(([x,y,r,col],idx)=>`
           <path class="twinkle-star" style="--td:${(3.4+(idx%4)*0.9).toFixed(1)}s;--tdl:${(idx*0.45).toFixed(2)}s" d="M${x} ${y-5} L${x+1.1} ${y-1.1} L${x+5} ${y} L${x+1.1} ${y+1.1} L${x} ${y+5} L${x-1.1} ${y+1.1} L${x-5} ${y} L${x-1.1} ${y-1.1} Z" fill="${col}"/>
@@ -2323,7 +2379,6 @@ function renderSupportingArt(t) {
       <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-90 z-10" style="bottom:-8px;left:66%;height:36px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'lofi') {
-    amb.innerHTML = bgLayer;
     // A4 Jazz Vinyl Club: stepped indie-club rhythm (hanging staff left-mid -> espresso right-mid -> dual ov cats -> bottom-mid-left barista -> top-left-seam vinyl paw -> reversed se!)
     qo.innerHTML = `<img src="${ART.lofi_staff_hang}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-10px;left:19%;height:40px;" />`;
     ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:61%;height:42px;" />`;
@@ -2341,8 +2396,7 @@ function renderSupportingArt(t) {
   }
   else if (t.art === 'whale') {
     const bubbles = [[3,7,13,0],[6,11,16,3],[11,6,12,6],[18,9,15,2],[82,8,14,4],[88,12,17,1],[93,6,11,7],[96,9,15,5],[25,5,18,8],[74,6,16,3],[44,5,19,6],[58,6,17,2]];
-    amb.innerHTML = `${bgLayer}
-      ${bubbles.map(([lx,sz,dur,del])=>`<span class="ocean-bubble" style="left:${lx}%;width:${sz}px;height:${sz}px;border:1.2px solid rgba(160,242,255,0.72);background:radial-gradient(circle at 30% 30%, rgba(255,255,255,0.65), rgba(76,207,224,0.16));--bd:${dur}s;--bdl:-${del}s"></span>`).join('')}`;
+    if (ambFx) ambFx.innerHTML = bubbles.map(([lx,sz,dur,del])=>`<span class="ocean-bubble" style="left:${lx}%;width:${sz}px;height:${sz}px;border:1.2px solid rgba(160,242,255,0.72);background:radial-gradient(circle at 30% 30%, rgba(255,255,255,0.65), rgba(76,207,224,0.16));--bd:${dur}s;--bdl:-${del}s"></span>`).join('');
     drape.innerHTML = `
       <svg class="w-full h-[46px] max-w-[1320px] mx-auto block" viewBox="0 0 1320 46" fill="none">
         ${[[34,26,t.c,3.6],[88,38,t.a,3.2],[1232,36,t.w,3.6],[1286,24,t.c,3.2]].map(([x,len,col,r])=>`
@@ -2367,7 +2421,7 @@ function renderSupportingArt(t) {
       <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:34px;transform:translateX(-50%);" />`;
   }
   else if (t.art === 'forest') {
-    amb.innerHTML = `${bgLayer}
+    if (ambFx) ambFx.innerHTML = `
       <svg class="absolute inset-0 w-full h-full" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" fill="none">
         ${[[72,180,4,t.w],[115,280,3,t.c],[1340,210,4.2,t.w],[1388,360,3.2,t.a],[88,610,3.8,t.w],[1352,640,4,t.w]].map(([x,y,r,col],idx)=>
           `<circle class="twinkle-star" style="--td:${(3.8+(idx%3)*0.9).toFixed(1)}s;--tdl:${(idx*0.6).toFixed(2)}s" cx="${x}" cy="${y}" r="${r}" fill="${col}"/>`
@@ -2399,7 +2453,7 @@ function renderSupportingArt(t) {
       }
       return `<polygon points="${pts.join(' ')}" fill="${col}" opacity="0.90"/>`;
     };
-    amb.innerHTML = `${bgLayer}
+    if (ambFx) ambFx.innerHTML = `
       <svg class="absolute inset-0 w-full h-full" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" fill="none">
         ${[[46,165,6.5,t.a],[98,255,4.5,t.c],[38,390,5.2,t.r],[64,575,5.8,t.a],[1388,170,6.5,t.a],[1348,295,4.8,t.r],[1396,465,5.5,t.a],[1364,655,5,t.c]].map(([x,y,r,col],idx)=>
           `<g class="twinkle-star" style="--td:${(3.0+(idx%4)*0.8).toFixed(1)}s;--tdl:${(idx*0.42).toFixed(2)}s">${dStar(x,y,r,col)}</g>`
@@ -2430,12 +2484,12 @@ function renderSupportingArt(t) {
   else if (t.art === 'winter') {
     const snowDots = Array.from({length:32}, (_,i)=>{
       const lx = ((i * 31 + 3) % 98) + 1;
-      const sz = 3.5 + (i % 5) * 1.4;
+      const sz = 4.5 + (i % 5) * 1.5;
       const dur = 8.5 + (i % 6) * 2.1;
       const del = (i * 0.73) % dur;
       const sx = (i % 2 === 0 ? 1 : -1) * (14 + (i % 4) * 8);
       const op = (0.58 + (i % 4) * 0.11).toFixed(2);
-      return `<span class="snow-flake" style="left:${lx}%;width:${sz}px;height:${sz}px;border-radius:9999px;background:radial-gradient(circle, #ffffff 35%, rgba(215,238,255,0.25) 100%);box-shadow:0 0 ${Math.round(sz+2)}px rgba(255,255,255,0.45);--sd:${dur.toFixed(1)}s;--sdl:-${del.toFixed(1)}s;--sx:${sx}px;--so:${op}"></span>`;
+      return `<span class="snow-flake" style="left:${lx}%;width:${sz}px;height:${sz}px;border-radius:9999px;background:radial-gradient(circle, #ffffff 30%, rgba(220,242,255,0.45) 62%, rgba(215,238,255,0) 100%);--sd:${dur.toFixed(1)}s;--sdl:-${del.toFixed(1)}s;--sx:${sx}px;--so:${op}"></span>`;
     }).join('');
     const crystalSvg = sz => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="#eef7ff" stroke-width="1.5" stroke-linecap="round"><line x1="12" y1="2" x2="12" y2="22"/><line x1="3.3" y1="7" x2="20.7" y2="17"/><line x1="20.7" y1="7" x2="3.3" y2="17"/><path d="M9.5 4.8 L12 7 L14.5 4.8 M9.5 19.2 L12 17 L14.5 19.2 M4.8 10.5 L7.5 9.5 L6.5 6.8 M19.2 13.5 L16.5 14.5 L17.5 17.2 M17.5 6.8 L16.5 9.5 L19.2 10.5 M6.5 17.2 L7.5 14.5 L4.8 13.5"/></svg>`;
     const crystals = [3,8,15,24,39,61,76,84,91,96].map((lx,i)=>{
@@ -2445,7 +2499,7 @@ function renderSupportingArt(t) {
       const sx = (i % 2 === 0 ? 1 : -1) * (18 + (i % 3) * 9);
       return `<span class="snow-flake" style="left:${lx}%;--sd:${dur.toFixed(1)}s;--sdl:-${del.toFixed(1)}s;--sx:${sx}px;--so:0.82">${crystalSvg(sz)}</span>`;
     }).join('');
-    amb.innerHTML = `${bgLayer}${snowDots}${crystals}`;
+    if (ambFx) ambFx.innerHTML = `${snowDots}${crystals}`;
     drape.innerHTML = `
       <svg class="w-full h-[52px] max-w-[1320px] mx-auto block" viewBox="0 0 1320 52" fill="none">
         <path d="M0 4 Q165 26 330 6 T660 8 T990 6 T1320 4" stroke="rgba(220,238,255,0.34)" stroke-width="0.9"/>
