@@ -461,7 +461,25 @@
     #app.is-art .scope-line-l { background: linear-gradient(90deg, transparent, var(--edge-strong)) !important; }
     #app.is-art .scope-line-r { background: linear-gradient(90deg, var(--edge-strong), transparent) !important; }
 
-    /* Zero-idle-cost interactive sticker micro-effects (only animate on hover/click; uses independent scale/translate!) */
+    /* Subtle storybook long card-edge trims (340-480px sculptural border runners hugging card rims cleanly at z-4, below hero stickers z-10!) */
+    .art-edge-trim {
+      position: absolute;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: calc(100% - 64px);
+      pointer-events: none;
+      user-select: none;
+      z-index: 4;
+      display: block;
+    }
+    .art-edge-trim svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      overflow: visible;
+    }
+
+    /* Zero-idle-cost interactive hero sticker micro-effects (only 3-4 living protagonists per theme!) */
     .art-pet {
       pointer-events: auto !important;
       cursor: pointer;
@@ -2471,6 +2489,196 @@ function renderCardImmersiveArt(t) {
   diagWms.forEach(w => { w.innerHTML = cornerSvg; });
 }
 
+/* 10 bespoke long sculptural card-edge trims (340-480px wide, pure vector SVG, zero text overlap!) */
+function buildEdgeTrimSvg(motif, t, variant) {
+  const c1 = t.c || '#60a5fa', c2 = t.a || '#f59e0b', c3 = t.w || '#eab308', c4 = t.g || '#34d399';
+  const edge = t.edgeStrong || c1;
+  if (motif === 'cat') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 440 20" fill="none">
+        <rect x="26" y="4" width="96" height="9" rx="2" transform="rotate(-1.8 26 4)" fill="${c4}" opacity="0.34"/>
+        <path d="M26 8.5 H122" stroke="${c1}" stroke-width="1.1" stroke-dasharray="5 4" opacity="0.58" transform="rotate(-1.8 26 4)"/>
+        <path d="M138 11 C176 4 212 17 254 10 C294 3 330 16 378 9" stroke="${c2}" stroke-width="1.35" stroke-linecap="round" stroke-dasharray="6 4" opacity="0.62"/>
+        <circle cx="192" cy="11" r="2.3" fill="${c2}" opacity="0.65"/><circle cx="298" cy="9" r="2.3" fill="${c1}" opacity="0.65"/>
+        <rect x="336" y="5" width="76" height="8" rx="2" transform="rotate(1.6 336 5)" fill="${c1}" opacity="0.30"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 16" fill="none">
+      <path d="M16 9 Q68 3 120 9 T224 9 T328 9 Q350 6 366 9" stroke="${c1}" stroke-width="1.25" stroke-linecap="round" opacity="0.55"/>
+      <path d="M46 11 H334" stroke="${c2}" stroke-width="0.95" stroke-dasharray="3 5" opacity="0.48"/>
+      <circle cx="96" cy="7.5" r="2" fill="${c2}" opacity="0.65"/><circle cx="284" cy="7.5" r="2" fill="${c4}" opacity="0.65"/>
+    </svg>`;
+  }
+  if (motif === 'pastel') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M18 13 C74 5 128 18 192 11 C256 4 316 17 380 10 C408 7 428 11 444 13" stroke="${c4}" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/>
+        <path d="M74 10 C70 4 82 3 86 9 C81 12 77 12 74 10 Z" fill="${c4}" opacity="0.68"/>
+        <path d="M156 13 C152 7 164 6 168 12 C163 15 159 15 156 13 Z" fill="${c4}" opacity="0.62"/>
+        <path d="M276 9 C272 3 284 2 288 8 C283 11 279 11 276 9 Z" fill="${c4}" opacity="0.68"/>
+        <path d="M358 11 C354 5 366 4 370 10 C365 13 361 13 358 11 Z" fill="${c4}" opacity="0.62"/>
+        <circle cx="118" cy="11" r="4.2" fill="${c2}" opacity="0.72"/><circle cx="118" cy="11" r="1.6" fill="#fffdf3"/>
+        <circle cx="228" cy="8.5" r="4.5" fill="${c3}" opacity="0.78"/><circle cx="228" cy="8.5" r="1.6" fill="#fffdf3"/>
+        <circle cx="322" cy="12" r="4.0" fill="${c1}" opacity="0.72"/><circle cx="322" cy="12" r="1.5" fill="#fffdf3"/>
+        <circle cx="404" cy="10" r="3.4" fill="${c2}" opacity="0.68"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 18" fill="none">
+      <path d="M16 9 C78 15 142 3 206 10 C268 16 322 4 364 10" stroke="${c4}" stroke-width="1.35" stroke-linecap="round" opacity="0.66"/>
+      <circle cx="96" cy="10" r="3.6" fill="${c3}" opacity="0.72"/><circle cx="192" cy="9" r="3.8" fill="${c2}" opacity="0.72"/><circle cx="292" cy="9" r="3.4" fill="${c1}" opacity="0.70"/>
+    </svg>`;
+  }
+  if (motif === 'star') {
+    const ticks = Array.from({length: 25}, (_, i) => {
+      const x = 44 + i * 15.5;
+      const h = i % 4 === 0 ? 7 : 3.5;
+      return `<line x1="${x.toFixed(1)}" y1="10" x2="${x.toFixed(1)}" y2="${(10 - h).toFixed(1)}" stroke="${c2}" stroke-width="${i % 4 === 0 ? 1.05 : 0.7}" opacity="${i % 4 === 0 ? 0.72 : 0.42}"/>`;
+    }).join('');
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <line x1="20" y1="10" x2="440" y2="10" stroke="${c2}" stroke-width="1" opacity="0.62"/>
+        <line x1="60" y1="13" x2="400" y2="13" stroke="${c1}" stroke-width="0.65" stroke-dasharray="2 4" opacity="0.45"/>
+        ${ticks}
+        <path d="M230 2 L231.8 8.2 L238 10 L231.8 11.8 L230 18 L228.2 11.8 L222 10 L228.2 8.2 Z" fill="${c2}" opacity="0.92"/>
+        <circle cx="106" cy="10" r="3.2" fill="none" stroke="${c2}" stroke-width="1" opacity="0.75"/>
+        <circle cx="354" cy="10" r="3.2" fill="none" stroke="${c1}" stroke-width="1" opacity="0.75"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 18" fill="none">
+      <path d="M18 9 L96 5 L188 12 L286 5 L362 9" stroke="${c2}" stroke-width="0.95" stroke-dasharray="3 3" opacity="0.58"/>
+      <circle cx="96" cy="5" r="2.6" fill="${c2}" opacity="0.85"/><circle cx="188" cy="12" r="2.8" fill="${c1}" opacity="0.85"/><circle cx="286" cy="5" r="2.6" fill="${c2}" opacity="0.85"/>
+    </svg>`;
+  }
+  if (motif === 'lofi') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M16 9 Q116 3 230 10 T444 9" stroke="${c2}" stroke-width="0.85" opacity="0.52"/>
+        <path d="M16 12.5 Q116 6.5 230 13.5 T444 12.5" stroke="${c2}" stroke-width="0.85" opacity="0.42"/>
+        <path d="M16 16 Q116 10 230 17 T444 16" stroke="${c1}" stroke-width="0.75" opacity="0.34"/>
+        <g fill="${c2}" opacity="0.86"><circle cx="96" cy="13" r="2.6"/><path d="M98.2 13 V4.5 L108 3.2 V11" stroke="${c2}" stroke-width="1.25" fill="none"/><circle cx="105.8" cy="11.5" r="2.5"/></g>
+        <g fill="${c1}" opacity="0.82"><circle cx="238" cy="14" r="2.5"/><path d="M240.2 14 V5.5 L247 7" stroke="${c1}" stroke-width="1.25" fill="none"/></g>
+        <g fill="${c3}" opacity="0.86"><circle cx="352" cy="12" r="2.6"/><path d="M354.2 12 V3.8 L364 2.8 V10.5" stroke="${c3}" stroke-width="1.25" fill="none"/><circle cx="361.8" cy="11" r="2.4"/></g>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 16" fill="none">
+      <path d="M18 8 H362" stroke="${c2}" stroke-width="0.8" stroke-dasharray="2 5" opacity="0.52"/>
+      ${[82,118,154,190,226,262,298].map((x, i) => `<rect x="${x}" y="${8 - (i%3+1)*2.2}" width="2.4" height="${(i%3+1)*4.4}" rx="1.2" fill="${i%2?c1:c2}" opacity="0.68"/>`).join('')}
+    </svg>`;
+  }
+  if (motif === 'prince') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M20 14 Q140 3 246 12 T440 8" stroke="${c3}" stroke-width="1.2" stroke-dasharray="4 4" stroke-linecap="round" opacity="0.72"/>
+        <circle cx="152" cy="9" r="4.2" fill="${c2}" opacity="0.72"/><ellipse cx="152" cy="9" rx="9" ry="2.4" transform="rotate(-14 152 9)" stroke="${c3}" stroke-width="1" opacity="0.82"/>
+        <path d="M294 5 L295.4 9.6 L300 11 L295.4 12.4 L294 17 L292.6 12.4 L288 11 L292.6 9.6 Z" fill="${c3}" opacity="0.88"/>
+        <circle cx="386" cy="9.5" r="2.8" fill="${c1}" opacity="0.75"/><circle cx="78" cy="11" r="2.2" fill="${c3}" opacity="0.78"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 16" fill="none">
+      <path d="M20 9 Q190 2 360 9" stroke="${c1}" stroke-width="1" stroke-dasharray="3 4" opacity="0.58"/>
+      <path d="M124 4 L125.1 7.9 L129 9 L125.1 10.1 L124 14 L122.9 10.1 L119 9 L122.9 7.9 Z" fill="${c3}" opacity="0.82"/>
+      <path d="M256 4 L257.1 7.9 L261 9 L257.1 10.1 L256 14 L254.9 10.1 L251 9 L254.9 7.9 Z" fill="${c2}" opacity="0.82"/>
+    </svg>`;
+  }
+  if (motif === 'whale') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 20" fill="none">
+        <path d="M14 13 Q42 4 70 12 T126 12 T182 12 T238 12 T294 12 T350 12 T406 12 T446 12" stroke="${c1}" stroke-width="1.6" stroke-linecap="round" opacity="0.75"/>
+        <path d="M36 16 Q68 9 100 15 T164 15 T228 15 T292 15 T356 15 T420 15" stroke="#ccf7ff" stroke-width="1.05" stroke-linecap="round" opacity="0.55"/>
+        <circle cx="112" cy="7" r="2.6" stroke="#ccf7ff" stroke-width="1" opacity="0.78"/>
+        <circle cx="266" cy="6.5" r="3.1" stroke="${c1}" stroke-width="1.1" opacity="0.82"/>
+        <circle cx="378" cy="7.5" r="2.2" fill="#ffffff" opacity="0.72"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 16" fill="none">
+      <path d="M16 9 Q54 3 92 9 T168 9 T244 9 T320 9 T364 9" stroke="${c1}" stroke-width="1.35" stroke-linecap="round" opacity="0.68"/>
+      <circle cx="132" cy="6" r="2.2" stroke="#ccf7ff" stroke-width="1" opacity="0.75"/><circle cx="248" cy="6" r="2.5" stroke="${c2}" stroke-width="1" opacity="0.72"/>
+    </svg>`;
+  }
+  if (motif === 'forest') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M18 13 C82 5 148 17 224 10 C298 3 364 16 442 10" stroke="${c4}" stroke-width="1.6" stroke-linecap="round" opacity="0.76"/>
+        ${[[76,10,-16],[144,12,12],[214,9,-14],[286,9,14],[356,12,-12],[408,10,16]].map(([x,y,r]) =>
+          `<ellipse cx="${x}" cy="${y-3.5}" rx="6.5" ry="2.8" transform="rotate(${r} ${x} ${y-3.5})" fill="${c4}" opacity="0.72"/>`
+        ).join('')}
+        <circle cx="112" cy="11" r="2.8" fill="${c3}" opacity="0.88"/><circle cx="250" cy="8.5" r="3" fill="#fff7cc" opacity="0.92"/><circle cx="384" cy="11" r="2.7" fill="${c2}" opacity="0.82"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 18" fill="none">
+      <path d="M20 10 C96 4 176 15 264 8 C306 5 338 9 362 11" stroke="${c4}" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
+      <ellipse cx="112" cy="6.5" rx="5.5" ry="2.4" transform="rotate(-14 112 6.5)" fill="${c4}" opacity="0.68"/>
+      <ellipse cx="246" cy="7" rx="5.5" ry="2.4" transform="rotate(14 246 7)" fill="${c4}" opacity="0.68"/>
+      <circle cx="180" cy="10.5" r="2.6" fill="${c2}" opacity="0.84"/><circle cx="312" cy="8" r="2.4" fill="${c3}" opacity="0.84"/>
+    </svg>`;
+  }
+  if (motif === 'dream') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M20 14 C36 6 58 6 70 13 C86 4 114 4 128 13 C144 5 170 5 184 13 C202 3 236 3 254 13 C272 5 298 5 314 13 C330 4 358 4 374 13 C390 6 416 6 438 14" stroke="${c1}" stroke-width="1.3" stroke-linecap="round" fill="rgba(212,188,255,0.12)" opacity="0.82"/>
+        <path d="M128 6 L129.2 9.8 L133 11 L129.2 12.2 L128 16 L126.8 12.2 L123 11 L126.8 9.8 Z" fill="${c3}" opacity="0.9"/>
+        <path d="M314 6 L315.2 9.8 L319 11 L315.2 12.2 L314 16 L312.8 12.2 L309 11 L312.8 9.8 Z" fill="${c3}" opacity="0.9"/>
+        <circle cx="220" cy="7.5" r="2.2" fill="#ffffff" opacity="0.78"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 18" fill="none">
+      <path d="M22 12 Q188 2 358 10" stroke="${c2}" stroke-width="1.1" stroke-dasharray="3 4" opacity="0.65"/>
+      <path d="M190 3 L191.3 7.2 L195.5 8.5 L191.3 9.8 L190 14 L188.7 9.8 L184.5 8.5 L188.7 7.2 Z" fill="${c3}" opacity="0.9"/>
+    </svg>`;
+  }
+  if (motif === 'totoro') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M18 12 C84 4 148 17 222 10 C296 3 364 16 442 9" stroke="${c1}" stroke-width="1.25" stroke-dasharray="5 4" stroke-linecap="round" opacity="0.68"/>
+        <path d="M74 14 C146 8 228 16 318 8" stroke="${c4}" stroke-width="1.05" stroke-linecap="round" opacity="0.58"/>
+        ${[[118,9],[236,10],[358,9]].map(([x,y]) => `<g fill="${c4}" opacity="0.78"><circle cx="${x-2.3}" cy="${y-1.6}" r="2.2"/><circle cx="${x+2.3}" cy="${y-1.6}" r="2.2"/><circle cx="${x}" cy="${y+2}" r="2.2"/></g>`).join('')}
+        <circle cx="176" cy="11" r="2.2" fill="${c3}" opacity="0.82"/><circle cx="302" cy="8.5" r="2.2" fill="${c2}" opacity="0.78"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 400 18" fill="none">
+      <path d="M18 14 H382" stroke="${c4}" stroke-width="1.1" opacity="0.52"/>
+      ${[44,82,126,168,214,256,302,344].map((x, i) => `<path d="M${x} 14 Q${x+(i%2?4:-4)} 6 ${x+(i%2?7:-7)} 4" stroke="${c4}" stroke-width="1.35" stroke-linecap="round" opacity="0.74"/>`).join('')}
+      <circle cx="104" cy="7.5" r="2.6" fill="${c1}" opacity="0.78"/><circle cx="236" cy="7" r="2.8" fill="#ffffff" stroke="${c1}" stroke-width="0.7" opacity="0.88"/><circle cx="324" cy="8" r="2.5" fill="${c2}" opacity="0.76"/>
+    </svg>`;
+  }
+  // winter: sculpted snowdrift ridge + glowing warm fairy lights + translucent icicles!
+  if (variant === 'top') {
+    const lights = [56, 118, 182, 246, 310, 374, 422].map((x, i) => {
+      const col = i % 3 === 0 ? c3 : i % 3 === 1 ? c2 : c1;
+      const y = 13 + (i % 2) * 2.5;
+      return `<circle cx="${x}" cy="${y}" r="5.2" fill="${col}" opacity="0.22"/><circle cx="${x}" cy="${y}" r="2.2" fill="${col}" opacity="0.95"/>`;
+    }).join('');
+    return `<svg viewBox="0 0 480 24" fill="none">
+      <path d="M12 10 C54 3 98 11 154 6 C210 1 268 10 326 5 C382 1 428 9 468 10 C428 13 374 11 322 13 C264 15 206 11 152 13 C96 15 52 13 12 10 Z" fill="#eef7ff" opacity="0.88"/>
+      <path d="M24 10 Q138 19 240 12 T456 10" stroke="rgba(220,238,255,0.48)" stroke-width="0.9"/>
+      ${lights}
+    </svg>`;
+  }
+  return `<svg viewBox="0 0 400 18" fill="none">
+    <path d="M14 9 C68 3 126 11 196 6 C266 2 326 10 386 9 C334 13 264 11 196 13 C128 15 64 12 14 9 Z" fill="#eef7ff" opacity="0.82"/>
+    <circle cx="96" cy="11" r="2.2" fill="${c3}" opacity="0.9"/><circle cx="200" cy="11" r="2.4" fill="${c1}" opacity="0.9"/><circle cx="304" cy="11" r="2.2" fill="${c2}" opacity="0.9"/>
+  </svg>`;
+}
+
+function renderCardEdgeTrims(t) {
+  if (!t || !t.art) return;
+  const motif = resolveThemeMotif(t);
+  const ov = document.getElementById('overview-ornament');
+  const pl = document.getElementById('plat-ornament');
+  const se = document.getElementById('sess-ornament');
+  const appendTrim = (host, posCss, wPx, variant) => {
+    if (!host) return;
+    const el = document.createElement('div');
+    el.className = 'art-edge-trim hidden sm:block';
+    el.style.cssText = `${posCss};width:${wPx}px;`;
+    el.innerHTML = buildEdgeTrimSvg(motif, t, variant);
+    host.appendChild(el);
+  };
+  appendTrim(ov, 'top:-11px;', 460, 'top');
+  appendTrim(pl, 'bottom:-9px;', 380, 'sub');
+  appendTrim(se, 'top:-10px;', 410, 'sub');
+}
+
 /* Zero-idle-cost interactive sticker engine (delegated single listener, transient particles + bilingual live-data bubble!) */
 let _petInited = false;
 let _petQuoteIdx = 0;
@@ -2828,6 +3036,7 @@ function renderSupportingArt(t) {
       });
     });
     syncDynamicArtSlots();
+    renderCardEdgeTrims(t);
     return;
   }
 
@@ -2835,47 +3044,39 @@ function renderSupportingArt(t) {
   setAmbientBackdrop(BG[t.art] || '');
 
   if (t.art === 'cat') {
-    // A1 Sketchbook Cat: playful diagonal hops + cozy interior sketchbook companions (14 stickers)
-    qo.innerHTML = `<img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="cat" style="top:-26px;right:26px;height:30px;transform:scaleX(-1) rotate(-2deg);" />`;
-    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3 art-pet" data-pet="yarn" style="bottom:-16px;left:10px;height:28px;" />`;
+    // A1 Sketchbook Cat: breathable layout + 3 living cat heroes (cat_sleep, cat_hero, cat_laptop) + long washi/yarn trims
+    qo.innerHTML = `<img src="${ART.cat_banner}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-22px;left:20%;height:34px;" />`;
+    ac.innerHTML = `<img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3" style="bottom:-16px;left:14px;height:28px;" />`;
     ov.innerHTML = `
-      <div class="washi-l absolute -top-1.5 left-8 w-14 h-2.5 -rotate-2 opacity-90"></div>
-      <img src="${ART.cat_banner}" alt="" class="absolute w-auto object-contain" style="top:-32px;left:70%;height:44px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_sleep}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-28px;left:72%;height:40px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
-      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="top:-28px;left:24%;height:40px;" />`;
-    mo.innerHTML = `<img src="${ART.cat_teacup}" alt="" class="h-[28px] w-auto object-contain art-pet" data-pet="coffee" />`;
+      <img src="${ART.cat_hero}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="top:-28px;left:22%;height:42px;" />`;
+    mo.innerHTML = `<img src="${ART.cat_teacup}" alt="" class="h-[26px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.cat_sleep}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="bottom:-10px;left:73.5%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.cat_yarn}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6" style="bottom:-12px;left:75%;height:30px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.cat_yarn}" alt="" class="absolute w-auto object-contain z-10 rotate-6" style="top:-18px;left:36%;height:30px;transform:translateX(-50%);" />
-      <img src="${ART.cat_laptop}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="bottom:-8px;left:68%;height:38px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.cat_teacup, 23, 'coffee');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.cat_sleep, 28, 'sleep');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.cat_hero, 30, 'cat');
-    if (sessMid) sessMid.innerHTML = midStickerImg(ART.cat_laptop, 25, 'cat', 'transform:scaleX(-1);');
-    _dynArtSlots.verMid = midStickerImg(ART.cat_yarn, 21, 'yarn');
+      <img src="${ART.cat_laptop}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="cat" style="top:-26px;left:36%;height:38px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.cat_teacup, 26, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.cat_yarn, 24, '');
     _dynArtSlots.sessFoot = midStickerImg(ART.cat_banner, 30, '');
   }
   else if (t.art === 'pastel') {
-    // A2 Monet Garden: French diagonal floral frames + interior botanical vignettes (14 stickers)
-    qo.innerHTML = `<img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-6px;left:17%;height:30px;" />`;
-    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 art-pet" data-pet="butterfly" style="top:-22px;left:63%;height:34px;" />`;
+    // A2 Monet Garden: breathable French floral frames + 3 living garden heroes (butterfly, bee, watering can) + long flower-vine trims
+    qo.innerHTML = `<img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-6px;left:15%;height:30px;" />`;
+    ac.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 art-pet" data-pet="butterfly" style="top:-22px;left:64%;height:34px;" />`;
     ov.innerHTML = `
-      <img src="${ART.pastel_hero}" alt="" class="absolute h-auto object-contain opacity-95" style="top:-6px;right:-6px;width:64px;transform:scaleY(-1);" />
-      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3 art-pet" data-pet="butterfly" style="bottom:-10px;left:30%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_hero}" alt="" class="absolute h-auto object-contain opacity-95 z-10" style="top:-6px;right:-6px;width:64px;transform:scaleY(-1);" />`;
     pl.innerHTML = `
       <img src="${ART.pastel_can}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="garden" style="top:-28px;height:38px;transform:scaleX(-1);" />
       <img src="${ART.pastel_hero}" alt="" class="hidden sm:block absolute h-auto object-contain opacity-90 z-10" style="bottom:-6px;left:-6px;width:54px;transform:scaleX(-1);" />`;
-    mo.innerHTML = `<img src="${ART.pastel_tulips}" alt="" class="h-[30px] w-auto object-contain art-pet" data-pet="garden" />`;
+    mo.innerHTML = `<img src="${ART.pastel_butterfly}" alt="" class="h-[28px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.pastel_butterfly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6 art-pet" data-pet="butterfly" style="bottom:-10px;left:24.5%;height:34px;transform:translateX(-50%);" />`;
+      <img src="${ART.pastel_bee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-6" style="bottom:-12px;left:24.5%;height:32px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-6px;left:43%;height:28px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.pastel_bee, 23, 'butterfly');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.pastel_tulips, 28, 'garden');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.pastel_butterfly, 28, 'butterfly', 'transform:scaleX(-1);');
-    if (sessMid) sessMid.innerHTML = midStickerImg(ART.pastel_can, 26, 'garden');
-    _dynArtSlots.sessFoot = midStickerImg(ART.pastel_tulips, 30, 'garden', 'transform:scaleX(-1);');
+      <img src="${ART.pastel_banner}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-6px;left:38%;height:28px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.pastel_bee, 26, 'butterfly');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.pastel_tulips, 28, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.pastel_tulips, 32, '', 'transform:scaleX(-1);');
   }
   else if (t.art === 'star') {
     const starPts = [
@@ -2897,46 +3098,39 @@ function renderSupportingArt(t) {
           <path d="M${x} ${len-sz} L${x+sz*0.24} ${len-sz*0.24} L${x+sz} ${len} L${x+sz*0.24} ${len+sz*0.24} L${x} ${len+sz} L${x-sz*0.24} ${len+sz*0.24} L${x-sz} ${len} L${x-sz*0.24} ${len-sz*0.24} Z" fill="${col}" opacity="0.92"/>
         `).join('')}
       </svg>`;
-    // A3 Celestial Observatory: sweeping planetary arc + gilded interior observatory instruments (14 stickers)
-    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="star" style="bottom:-14px;right:24px;height:30px;" />`;
-    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="star" style="top:-22px;left:45%;height:40px;" />`;
+    // A3 Celestial Observatory: breathable planetary arc + 3 iconic astrolabe instruments (compass_comet, telescope, star_hero) + long gilded ruler trims
+    qo.innerHTML = `<img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:24px;height:30px;" />`;
+    ac.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="star" style="top:-22px;left:46%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-24px;left:50%;height:38px;transform:translateX(-50%);" />`;
+      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-95 z-10" style="top:-24px;left:72%;height:36px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
       <img src="${ART.star_telescope}" alt="" class="hidden sm:block absolute right-8 w-auto object-contain z-10 art-pet" data-pet="star" style="top:-32px;height:44px;" />`;
-    mo.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="star" />`;
+    mo.innerHTML = `<img src="${ART.star_compass_comet}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
       <img src="${ART.star_crescent_orb}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:75%;height:38px;transform:translateX(-50%) rotate(6deg);" />`;
     se.innerHTML = `
-      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-90 z-10 art-pet" data-pet="star" style="top:-26px;left:37%;height:46px;transform:translateX(-50%);" />
-      <img src="${ART.star_constellation}" alt="" class="hidden sm:block absolute w-auto object-contain opacity-90 z-10" style="bottom:-8px;left:66%;height:36px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.star_crescent_orb, 23, 'star');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.star_telescope, 28, 'star', 'transform:scaleX(-1);');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.star_hero, 30, 'star');
-    if (sessMid) sessMid.innerHTML = midStickerImg(ART.star_compass_comet, 26, 'star');
-    _dynArtSlots.verMid = midStickerImg(ART.star_constellation, 21, 'star');
-    _dynArtSlots.sessFoot = midStickerImg(ART.star_telescope, 32, 'star');
+      <img src="${ART.star_hero}" alt="" class="absolute w-auto object-contain opacity-95 z-10 art-pet" data-pet="star" style="top:-28px;left:36%;height:46px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.star_crescent_orb, 26, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.star_constellation, 26, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.star_telescope, 30, '');
   }
   else if (t.art === 'lofi') {
-    // A4 Jazz Vinyl Club: indie-club rhythm + interior vinyl & espresso table accents (14 stickers)
+    // A4 Jazz Vinyl Club: breathable jazz club + 3 living jazz cats (trumpet, dj, turntable_nap) + long musical staff trims
     qo.innerHTML = `<img src="${ART.lofi_staff_hang}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-10px;left:19%;height:40px;" />`;
-    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="coffee" style="top:-28px;left:61%;height:42px;" />`;
+    ac.innerHTML = `<img src="${ART.lofi_espresso}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-28px;left:61%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="vinyl" style="top:-28px;left:15%;height:42px;transform:scaleX(-1) rotate(-2deg);" />
-      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain art-pet" data-pet="vinyl" style="top:-36px;left:71%;height:50px;" />`;
+      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="top:-28px;left:15%;height:42px;transform:scaleX(-1) rotate(-2deg);" />
+      <img src="${ART.lofi_dj}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="top:-36px;left:74%;height:50px;" />`;
     pl.innerHTML = `
-      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="coffee" style="bottom:-12px;left:192px;height:38px;transform:scaleX(-1);" />`;
-    mo.innerHTML = `<img src="${ART.lofi_mug_vinyl}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="coffee" />`;
+      <img src="${ART.lofi_coffee}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:192px;height:36px;transform:scaleX(-1);" />`;
+    mo.innerHTML = `<img src="${ART.lofi_mug_vinyl}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="top:-26px;left:25%;height:40px;transform:translateX(-50%);" />`;
+      <img src="${ART.lofi_vinyl_paw}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-28px;left:47%;height:44px;transform:translateX(-50%) rotate(-2deg);" />
-      <img src="${ART.lofi_trumpet}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="vinyl" style="bottom:-8px;left:36%;height:42px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.lofi_mug_vinyl, 24, 'coffee');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.lofi_coffee, 28, 'coffee');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.lofi_dj, 30, 'vinyl', 'transform:scaleX(-1);');
-    _dynArtSlots.verMid = midStickerImg(ART.lofi_vinyl_paw, 22, 'vinyl');
-    _dynArtSlots.sessFoot = midStickerImg(ART.lofi_espresso, 31, 'coffee');
+      <img src="${ART.lofi_turntable_nap}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-28px;left:44%;height:44px;transform:translateX(-50%) rotate(-2deg);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.lofi_coffee, 28, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.lofi_vinyl_paw, 28, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.lofi_espresso, 30, '');
   }
   else if (t.art === 'whale') {
     const bubbles = [[3,7,13,0],[6,11,16,3],[11,6,12,6],[18,9,15,2],[82,8,14,4],[88,12,17,1],[93,6,11,7],[96,9,15,5],[25,5,18,8],[74,6,16,3],[44,5,19,6],[58,6,17,2]];
@@ -2949,11 +3143,11 @@ function renderSupportingArt(t) {
           <circle cx="${x}" cy="${len}" r="${r*2.2}" fill="${col}" opacity="0.18"/>
         `).join('')}
       </svg>`;
-    // A6 Ocean Depths: fluid swimming S-wave + interior aquatic friends (14 stickers)
+    // A6 Ocean Depths: breathable ocean current + 3 living sea heroes (turtle, whale, jelly) + long turquoise wave-crest trims
     qo.innerHTML = `<img src="${ART.wh_turtle}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-3 art-pet" data-pet="whale" style="top:-22px;left:19%;height:38px;" />`;
-    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="whale" style="bottom:-14px;right:10px;height:28px;transform:scaleX(-1);" />`;
+    ac.innerHTML = `<img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain" style="bottom:-14px;right:10px;height:28px;transform:scaleX(-1);" />`;
     ov.innerHTML = `
-      <img src="${ART.wh_whale}" alt="" class="absolute w-auto object-contain art-pet" data-pet="whale" style="top:-34px;left:67%;height:46px;" />`;
+      <img src="${ART.wh_whale}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="whale" style="top:-34px;left:68%;height:46px;" />`;
     pl.innerHTML = `
       <img src="${ART.wh_jelly}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 rotate-3 art-pet" data-pet="whale" style="top:-26px;left:48%;height:38px;transform:translateX(-50%);" />
       <img src="${ART.wh_shells}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:190px;height:34px;" />`;
@@ -2961,13 +3155,10 @@ function renderSupportingArt(t) {
     dg.innerHTML = `
       <img src="${ART.wh_seabed}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-10px;left:73%;height:40px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="whale" style="top:-28px;left:35%;height:42px;transform:translateX(-50%);" />
-      <img src="${ART.wh_fish}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="whale" style="bottom:-8px;left:68%;height:34px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.wh_shells, 23, 'whale');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wh_jelly, 28, 'whale');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.wh_turtle, 28, 'whale', 'transform:scaleX(-1);');
-    _dynArtSlots.verMid = midStickerImg(ART.wh_fish, 21, 'whale');
-    _dynArtSlots.sessFoot = midStickerImg(ART.wh_seabed, 32, 'whale');
+      <img src="${ART.wh_seahorse}" alt="" class="absolute w-auto object-contain z-10" style="top:-28px;left:36%;height:42px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wh_fish, 26, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.wh_seahorse, 28, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.wh_seabed, 32, '');
   }
   else if (t.art === 'forest') {
     if (ambFx) ambFx.innerHTML = `
@@ -2977,26 +3168,22 @@ function renderSupportingArt(t) {
         ).join('')}
       </svg>
       ${buildForestButterflies()}`;
-    // A7 Sunlit Forest: woodland walk + cozy interior forest creatures (15 stickers)
+    // A7 Sunlit Forest: breathable woodland + 4 living forest heroes (squirrel, trio, owl_fox, meadow) + long sunlit vine trims
     qo.innerHTML = `<img src="${ART.fo_squirrel}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="forest" style="top:-28px;right:30px;height:32px;transform:scaleX(-1);" />`;
-    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="forest" style="top:-26px;left:54%;height:40px;" />`;
+    ac.innerHTML = `<img src="${ART.fo_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:54%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain art-pet" data-pet="forest" style="top:-32px;left:14%;height:44px;" />
-      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:46px;transform:scaleX(-1);" />`;
+      <img src="${ART.fo_trio}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="forest" style="top:-32px;left:14%;height:44px;" />
+      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-6px;right:-8px;height:46px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
-      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="forest" style="bottom:-18px;height:34px;" />`;
+      <img src="${ART.fo_calf_bunnies}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:26%;height:36px;" />`;
     mo.innerHTML = `<img src="${ART.fo_fern}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
       <img src="${ART.fo_owl_fox}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="forest" style="top:-28px;left:75%;height:42px;transform:translateX(-50%) scaleX(-1);" />`;
     se.innerHTML = `
-      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-16px;left:38%;height:38px;transform:translateX(-50%);" />
-      <img src="${ART.fo_meadow}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="forest" style="bottom:-8px;left:67%;height:44px;transform:translateX(-50%);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.fo_fern, 23, 'forest');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.fo_bunnies, 28, 'forest', 'transform:scaleX(-1);');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.fo_owl_fox, 28, 'forest');
-    if (sessMid) sessMid.innerHTML = midStickerImg(ART.fo_calf_bunnies, 25, 'forest');
-    _dynArtSlots.verMid = midStickerImg(ART.fo_squirrel, 22, 'forest');
-    _dynArtSlots.sessFoot = midStickerImg(ART.fo_trio, 32, 'forest');
+      <img src="${ART.fo_branch}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-16px;left:38%;height:38px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.fo_bunnies, 28, '', 'transform:scaleX(-1);');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.fo_calf_bunnies, 26, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.fo_meadow, 34, 'forest');
   }
   else if (t.art === 'dream') {
     const dStar = (x, y, r, col) => {
@@ -3021,25 +3208,22 @@ function renderSupportingArt(t) {
           ${dStar(x, len, sz, col)}
         `).join('')}
       </svg>`;
-    // A8 Dream Starlight: drifting cloud drift + interior starlight keepsakes (14 stickers)
+    // A8 Dream Starlight: breathable cloud drift + 3 iconic dream heroes (jar, sleep_sheep, child) + long cloud-lace trims
     qo.innerHTML = `<img src="${ART.dr_garland}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-12px;left:18%;height:36px;" />`;
     ac.innerHTML = `<img src="${ART.dr_jar}" alt="" class="hidden sm:block absolute w-auto object-contain rotate-3 art-pet" data-pet="dream" style="top:-26px;left:64%;height:40px;" />`;
     ov.innerHTML = `
-      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 art-pet" data-pet="dream" style="top:-28px;left:14%;height:42px;" />
-      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain art-pet" data-pet="dream" style="bottom:-10px;left:60%;height:36px;transform:translateX(-50%);" />`;
+      <img src="${ART.dr_moon}" alt="" class="hidden sm:block absolute w-auto object-contain -rotate-6 z-10" style="top:-28px;left:14%;height:42px;" />
+      <img src="${ART.dr_comet}" alt="" class="absolute w-auto object-contain z-10" style="bottom:-10px;left:60%;height:36px;transform:translateX(-50%);" />`;
     pl.innerHTML = `
       <img src="${ART.dr_cloud}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-26px;left:25%;height:40px;" />`;
-    mo.innerHTML = `<img src="${ART.dr_moon}" alt="" class="h-[30px] w-auto object-contain art-pet" data-pet="dream" />`;
+    mo.innerHTML = `<img src="${ART.dr_moon}" alt="" class="h-[30px] w-auto object-contain" />`;
     dg.innerHTML = `
-      <img src="${ART.dr_sheep}" alt="" class="hidden sm:block absolute left-8 w-auto object-contain z-10 art-pet" data-pet="dream" style="bottom:-16px;height:30px;" />`;
+      <img src="${ART.dr_sheep}" alt="" class="hidden sm:block absolute left-8 w-auto object-contain z-10" style="bottom:-16px;height:30px;" />`;
     se.innerHTML = `
-      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-30px;left:59%;height:44px;transform:translateX(-50%);" />
-      <img src="${ART.dr_child}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="dream" style="bottom:-8px;left:38%;height:44px;transform:translateX(-50%) scaleX(-1);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.dr_comet, 23, 'dream');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.dr_cloud, 28, 'dream');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.dr_sheep, 28, 'dream');
-    _dynArtSlots.verMid = midStickerImg(ART.dr_jar, 22, 'dream');
-    _dynArtSlots.sessFoot = midStickerImg(ART.dr_garland, 28, 'dream');
+      <img src="${ART.dr_sleep_sheep}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="sleep" style="top:-30px;left:58%;height:44px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.dr_cloud, 28, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.dr_sheep, 28, '');
+    _dynArtSlots.sessFoot = midStickerImg(ART.dr_child, 34, 'dream', 'transform:scaleX(-1);');
   }
   else if (t.art === 'winter') {
     const snowDots = Array.from({length:32}, (_,i)=>{
@@ -3075,31 +3259,26 @@ function renderSupportingArt(t) {
         `).join('')}
       </svg>`;
     const snowCap = `<svg class="hidden sm:block absolute -top-[5px] left-1/2 -translate-x-1/2 opacity-85" width="118" height="10" viewBox="0 0 118 10" fill="none"><path d="M2 7 C18 2, 34 6, 54 3 C74 0, 96 6, 116 7 C98 9, 76 6, 56 8 C36 9, 16 8, 2 7 Z" fill="#eef7ff"/></svg>`;
-    // A10 Winter Village: lantern-lit storybook town + warm interior snow miniatures (15 stickers)
-    qo.innerHTML = `<img src="${ART.wn_lamp}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="cottage" style="top:-26px;left:20%;height:42px;" />`;
-    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain art-pet" data-pet="snow" style="top:-26px;left:46%;height:40px;" />`;
+    // A10 Winter Village: breathable lantern-lit town + 3 winter heroes (snowman, cottage, twins) + long snowdrift & fairy-light trims
+    qo.innerHTML = `<img src="${ART.wn_lamp}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:20%;height:42px;" />`;
+    ac.innerHTML = `<img src="${ART.wn_tram}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-26px;left:46%;height:40px;" />`;
     ov.innerHTML = `
-      ${snowCap}
-      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain art-pet" data-pet="snow" style="top:-34px;left:69%;height:48px;" />
-      <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain" style="top:-6px;right:-8px;height:42px;transform:scaleX(-1);" />`;
+      <img src="${ART.wn_snowman}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="top:-34px;left:69%;height:48px;" />
+      <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="top:-6px;right:-8px;height:42px;transform:scaleX(-1);" />`;
     pl.innerHTML = `
       <img src="${ART.wn_cottage}" alt="" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="cottage" style="top:-32px;height:46px;" />`;
-    mo.innerHTML = `<img src="${ART.wn_tree}" alt="" class="h-[32px] w-auto object-contain art-pet" data-pet="snow" />`;
+    mo.innerHTML = `<img src="${ART.wn_tree}" alt="" class="h-[32px] w-auto object-contain" />`;
     dg.innerHTML = `
       ${snowCap}
-      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="bottom:-12px;left:74%;height:42px;transform:translateX(-50%);" />`;
+      <img src="${ART.wn_girl}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-12px;left:74%;height:42px;transform:translateX(-50%);" />`;
     se.innerHTML = `
-      ${snowCap}
-      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="top:-30px;left:36%;height:44px;transform:translateX(-50%);" />
-      <img src="${ART.wn_bough}" alt="" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-8px;left:68%;height:36px;transform:translateX(-50%) scaleX(-1);" />`;
-    if (actMid) actMid.innerHTML = midStickerImg(ART.wn_lamp, 24, 'cottage');
-    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wn_cottage, 28, 'cottage');
-    if (modMid) modMid.innerHTML = midStickerImg(ART.wn_tram, 28, 'snow', 'transform:scaleX(-1);');
-    if (sessMid) sessMid.innerHTML = midStickerImg(ART.wn_girl, 25, 'snow');
-    _dynArtSlots.verMid = midStickerImg(ART.wn_tree, 22, 'snow');
-    _dynArtSlots.sessFoot = midStickerImg(ART.wn_snowman, 32, 'snow');
+      <img src="${ART.wn_twins}" alt="" class="absolute w-auto object-contain z-10 art-pet" data-pet="snow" style="top:-30px;left:36%;height:44px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(ART.wn_cottage, 28, '');
+    if (modMid) modMid.innerHTML = midStickerImg(ART.wn_tram, 28, '', 'transform:scaleX(-1);');
+    _dynArtSlots.sessFoot = midStickerImg(ART.wn_bough, 30, '', 'transform:scaleX(-1);');
   }
   syncDynamicArtSlots();
+  renderCardEdgeTrims(t);
 }
 
 function renderThemeBar() {
