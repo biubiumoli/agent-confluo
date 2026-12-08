@@ -129,6 +129,28 @@ agent-confluo --demo
 python3 -m agent_confluo --demo
 ```
 
+### 可选：设为开机自启后台常驻（默认不开启）
+
+`Agent Confluo` **默认不会**向系统写入任何开机启动项或后台常驻进程，仅在你主动执行 `confluo` 时前台运行。如果你希望浏览器书签随时秒开 `http://127.0.0.1:7890`、不依赖终端窗口，可以主动执行一条命令开启跨平台本地常驻服务（仍严格仅监听本机回环地址，随时可一键卸载）：
+
+```bash
+# 安装并立即启动开机后台常驻（macOS LaunchAgent / Linux systemd --user / Windows 启动项）
+confluo service install
+# 可选指定端口或外置主题目录：
+# confluo service install --port 7890 --themes-dir ~/.config/agent-confluo/themes
+
+# 查看常驻状态、PID 与日志路径
+confluo service status
+
+# 重启后台服务
+confluo service restart
+
+# 停止并彻底卸载开机自启项
+confluo service uninstall
+```
+
+> 源码克隆运行但未全局安装时，同样可用 `python3 -m agent_confluo service install` / `uninstall`。
+
 ## 命令行参数
 
 | 参数 | 默认值 | 说明 |

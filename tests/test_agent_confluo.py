@@ -1414,6 +1414,66 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_optional_service_templates_and_security_guards(self) -> None:
+        import plistlib
+        from agent_confluo.cli import main as cli_main
+        from agent_confluo.service import (
+            SERVICE_LABEL,
+            render_linux_systemd_unit,
+            render_macos_plist,
+            render_windows_vbs,
+            validate_service_params,
+        )
+
+        # Loopback and deterministic non-zero port guards
+        self.assertEqual(validate_service_params("127.0.0.1", 7890)[:2], ("127.0.0.1", 7890))
+        with self.assertRaises(ValueError):
+            validate_service_params("0.0.0.0", 7890)
+        with self.assertRaises(ValueError):
+            validate_service_params("127.0.0.1", 0)
+        with self.assertRaises(ValueError):
+            validate_service_params("127.0.0.1", 70000)
+
+        # CLI refuses non-loopback host cleanly with exit code 2 (never touches OS files!)
+        self.assertEqual(cli_main(["service", "install", "--host", "0.0.0.0", "--port", "7890"]), 2)
+        self.assertEqual(cli_main(["service", "install", "--port", "0"]), 2)
+
+        # macOS plist template parses cleanly with stdlib plistlib even with XML-special chars
+        sample_args = ["/opt/bin/confluo", "--host", "127.0.0.1", "--port", "7890", "--no-open", "--themes-dir", "/tmp/a&b<1>"]
+        plist_xml = render_macos_plist(
+            sample_args,
+            working_dir="/tmp/work&dir",
+            log_path=Path("/tmp/confluo.log"),
+            home_dir=Path("/tmp/home"),
+            env_path="/tmp/bin:/usr/bin",
+        )
+        parsed = plistlib.loads(plist_xml.encode("utf-8"))
+        self.assertEqual(parsed["Label"], SERVICE_LABEL)
+        self.assertEqual(parsed["ProgramArguments"], sample_args)
+        self.assertEqual(parsed["WorkingDirectory"], "/tmp/work&dir")
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertTrue(parsed["KeepAlive"])
+        self.assertEqual(parsed["ProcessType"], "Background")
+
+        # Linux systemd unit properly quotes and escapes % and spaces
+        unit = render_linux_systemd_unit(
+            ["/usr/bin/python3", "-m", "agent_confluo", "--themes-dir", "/home/u/my 100% themes"],
+            working_dir="/home/u/repo",
+            env_path="/home/u/.local/bin:/usr/bin",
+        )
+        self.assertIn("WantedBy=default.target", unit)
+        self.assertIn("my 100%% themes", unit)
+        self.assertIn("Restart=on-failure", unit)
+
+        # Windows hidden VBS launcher properly doubles quotes and runs hidden (0, False)
+        vbs = render_windows_vbs(
+            [r"C:\Program Files\Python312\pythonw.exe", "-m", "agent_confluo", "--host", "127.0.0.1", "--port", "7890", "--no-open"],
+            working_dir=r"C:\Users\dev\agent-confluo",
+        )
+        self.assertIn('CreateObject("WScript.Shell")', vbs)
+        self.assertIn(", 0, False", vbs)
+        self.assertIn("pythonw.exe", vbs)
+
 
 if __name__ == "__main__":
     unittest.main()

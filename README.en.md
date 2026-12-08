@@ -129,6 +129,28 @@ agent-confluo --demo
 python3 -m agent_confluo --demo
 ```
 
+### Optional: Auto-Start Background Service (Off by Default)
+
+By default, `Agent Confluo` **never** installs any startup items or background daemons—it runs only while invoked in your terminal. If you want `http://127.0.0.1:7890` always ready from a browser bookmark without keeping a terminal open, you can explicitly opt in to a strictly loopback-only background service (removable anytime with one command):
+
+```bash
+# Install & start background login service (macOS LaunchAgent / Linux systemd --user / Windows Startup)
+confluo service install
+# Optional custom port or themes directory:
+# confluo service install --port 7890 --themes-dir ~/.config/agent-confluo/themes
+
+# Inspect service state, PID, live health, and log path
+confluo service status
+
+# Restart the background service
+confluo service restart
+
+# Stop and cleanly remove the login background service
+confluo service uninstall
+```
+
+> Running from a source clone without global install? Use `python3 -m agent_confluo service install` / `uninstall`.
+
 ## CLI Options
 
 | Flag | Default | Description |

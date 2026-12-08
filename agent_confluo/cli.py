@@ -10,16 +10,23 @@ import webbrowser
 from . import __version__
 from .parsers import sync_agy_quota
 from .server import create_server
+from .service import run_service_cli
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-confluo",
         description="Agent Confluo — local-first, zero-ban-risk telemetry dashboard for Antigravity, Claude Code, Codex, Pi & T3 Code.",
+        epilog=(
+            "Optional background auto-start service (off by default):\n"
+            "  confluo service install [--port 7890] [--host 127.0.0.1] [--themes-dir DIR]\n"
+            "  confluo service status | restart | uninstall"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("--port", type=int, default=7890, help="Local loopback port (default: 7890)")
     p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
-    p.add_argument("--demo", action="store_true", help="Serve 100% synthetic demo dataset (zero local logs read)")
+    p.add_argument("--demo", action="store_true", help="Serve 100%% synthetic demo dataset (zero local logs read)")
     p.add_argument("--no-open", action="store_true", help="Do not auto-open browser on startup")
     p.add_argument("--sync-quota", action="store_true", help="Sync official `agy usage --json` once on startup (respects cooldown)")
     p.add_argument("--themes-dir", default=None, help="Optional directory containing external custom theme packs")
@@ -28,7 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "service":
+        return run_service_cli(raw_argv[1:])
+
+    args = build_parser().parse_args(raw_argv)
     themes_dir = Path(args.themes_dir).expanduser() if args.themes_dir else None
     try:
         server, ctx = create_server(host=args.host, port=args.port, demo=args.demo, themes_dir=themes_dir)
