@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
+import threading
 import webbrowser
 
 from . import __version__
@@ -87,6 +88,17 @@ def main(argv: list[str] | None = None) -> int:
     ext_themes = ctx.get_external_themes().get("themes") or []
     if ext_themes:
         print(f"[Agent Confluo] Loaded {len(ext_themes)} external theme(s) from {ctx.themes_dir}", flush=True)
+
+    # Pre-warm slim HTML/art cache and default 7d snapshot asynchronously so first open/refresh is instant
+    def _warm_cache() -> None:
+        try:
+            ctx.get_index_html_bundle()
+            if not args.demo and ctx.store is not None:
+                ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, mod_pf=None)
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_cache, name="confluo-warm", daemon=True).start()
 
     cloud_worker: CloudSyncWorker | None = None
     if not args.demo:

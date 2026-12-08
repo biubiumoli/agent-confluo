@@ -117,6 +117,9 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
     Returns `(0, 0, 0.0, None, 0.0)` when `duration_sec` was NOT reliably measured
     (e.g., final reply followed by human idle gap) so throughput aggregates stay honest!
     """
+    cached = row.get("_tps")
+    if cached is not None:
+        return cached
     out = int(row["output_tokens"])
     reas = int(row["reasoning_tokens"])
     dur = row["duration_sec"]
@@ -124,16 +127,22 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
     has_native = bool(row["has_native_timing"])
 
     if out <= 0 or dur is None or dur <= 0.35:
-        return 0, 0, 0.0, None, 0.0
+        res = (0, 0, 0.0, None, 0.0)
+        row["_tps"] = res
+        return res
 
     dur_f = float(dur)
     e2e = out / dur_f
     if e2e > 450.0:
-        return 0, 0, 0.0, None, 0.0
+        res = (0, 0, 0.0, None, 0.0)
+        row["_tps"] = res
+        return res
 
     vis_out = max(0, out - reas)
     raw_dec = (dur_f - float(ttft)) if (has_native and ttft is not None and dur_f > float(ttft) + 0.15) else None
-    return vis_out, out, dur_f, raw_dec, round(e2e, 1)
+    res = (vis_out, out, dur_f, raw_dec, round(e2e, 1))
+    row["_tps"] = res
+    return res
 
 
 def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -771,18 +780,21 @@ def build_live_snapshot(
             (start_ts, end_ts),
         ).fetchall()
         all_rows = [dict(r) for r in all_rows_raw]
+        for r in all_rows:
+            _call_tps_parts(r)
 
         all_sess_meta = {
             (r["platform"], r["session_id"]): dict(r)
             for r in con.execute("SELECT * FROM sessions")
         }
 
-        # Helper to walk parent_session_id up to the root main session cleanly (cycle-safe!)
-        def resolve_root_sid(platform: str, sid: str) -> str:
-            cur = sid
+        # Precompute cycle-safe root session ID map once O(|sessions|) instead of O(|calls|*8)
+        root_sid_map: dict[tuple[str, str], str] = {}
+        for (mpf, msid) in all_sess_meta:
+            cur = msid
             seen = {cur}
             for _ in range(8):
-                meta = all_sess_meta.get((platform, cur))
+                meta = all_sess_meta.get((mpf, cur))
                 if not meta:
                     break
                 pid = str(meta.get("parent_session_id") or "").strip()
@@ -790,7 +802,10 @@ def build_live_snapshot(
                     break
                 seen.add(pid)
                 cur = pid
-            return cur
+            root_sid_map[(mpf, msid)] = cur
+
+        def resolve_root_sid(platform: str, sid: str) -> str:
+            return root_sid_map.get((platform, sid), sid)
 
         cli_rows = [r for r in all_rows if client == "all" or r["client"] == client]
         pf_cli_rows = [r for r in cli_rows if pf == "all" or r["platform"] == pf]
@@ -1281,14 +1296,21 @@ def build_live_snapshot(
             )
         models_out.sort(key=lambda m: (m["pf"].lower(), -m["totTok"]))
 
-        # 5. Diagnostics: Length vs TPS (OTPS + E2E + Visible!), Pause Gap vs Cache, 24h TPS Heatmap
+        # 5. Diagnostics: Length vs TPS (single-pass bucketing), Pause Gap vs Cache (single-pass), 24h TPS Heatmap
+        len_groups: list[list[dict[str, Any]]] = [[] for _ in LEN_BUCKETS]
+        for r in scoped_rows:
+            ot = int(r["output_tokens"])
+            for li, (_, lo, hi) in enumerate(LEN_BUCKETS):
+                if lo <= ot < hi:
+                    len_groups[li].append(r)
+                    break
+
         len_vis_list: list[float | None] = []
         len_e2e_list: list[float | None] = []
         len_raw_list: list[float | None] = []
         len_has_raw = False
         len_raw_est = False
-        for _, lo, hi in LEN_BUCKETS:
-            brows = [r for r in scoped_rows if lo <= int(r["output_tokens"]) < hi]
+        for brows in len_groups:
             lv, le, _ = _aggregate_tps(brows)
             lr, lr_est = _compute_bucket_otps(brows, mod_fit_cache, allow_local_fit=False)
             if lr is not None:
@@ -1307,31 +1329,42 @@ def build_live_snapshot(
             "vis": len_vis_list,
         }
 
-        gap_bins_out: list[dict[str, Any]] = []
         gap_source_rows = scoped_rows if mod else cli_rows
-        for bname, lo, hi in GAP_BUCKETS:
+        active_pf_ids = [h["id"] for h in active_harnesses]
+        active_pf_set = set(active_pf_ids)
+        gap_acc: list[dict[str, list[int]]] = [
+            {pid: [0, 0, 0] for pid in active_pf_ids} for _ in GAP_BUCKETS
+        ]  # [count, total_input, cache_read]
+        gap_hi_bounds = [hi for _, _, hi in GAP_BUCKETS]
+        for r in gap_source_rows:
+            pid = r["platform"]
+            if pid not in active_pf_set:
+                continue
+            if int(r["turn_index"]) <= 1 or int(r.get("is_compaction") or 0):
+                continue
+            in_t = int(r["total_input"])
+            if in_t <= 0:
+                continue
+            gs = float(r["gap_sec"])
+            gi = bisect_right(gap_hi_bounds, gs)
+            if 0 <= gi < len(GAP_BUCKETS):
+                lo_b, hi_b = GAP_BUCKETS[gi][1], GAP_BUCKETS[gi][2]
+                if lo_b <= gs < hi_b:
+                    cell = gap_acc[gi][pid]
+                    cell[0] += 1
+                    cell[1] += in_t
+                    cell[2] += int(r["cache_read"])
+
+        gap_bins_out: list[dict[str, Any]] = []
+        for gi, (bname, _, _) in enumerate(GAP_BUCKETS):
             by_pf_gap: dict[str, float | None] = {}
             n_by_pf: dict[str, int] = {}
             n_total = 0
-            for h in active_harnesses:
-                pid = h["id"]
-                grows = [
-                    r
-                    for r in gap_source_rows
-                    if r["platform"] == pid
-                    and int(r["turn_index"]) > 1
-                    and not int(r.get("is_compaction") or 0)
-                    and lo <= float(r["gap_sec"]) < hi
-                    and int(r["total_input"]) > 0
-                ]
-                n_by_pf[pid] = len(grows)
-                n_total += len(grows)
-                if grows:
-                    gin = sum(int(r["total_input"]) for r in grows)
-                    gcr = sum(int(r["cache_read"]) for r in grows)
-                    by_pf_gap[pid] = round((gcr / gin) * 100.0, 1) if gin > 0 else None
-                else:
-                    by_pf_gap[pid] = None
+            for pid in active_pf_ids:
+                cnt, gin, gcr = gap_acc[gi][pid]
+                n_by_pf[pid] = cnt
+                n_total += cnt
+                by_pf_gap[pid] = round((gcr / gin) * 100.0, 1) if (cnt > 0 and gin > 0) else None
             gap_bins_out.append({"b": bname, "byPf": by_pf_gap, "nByPf": n_by_pf, "n": n_total})
 
         # 24h TPS Heatmap (primary: OTPS & E2E, secondary hover: Visible + p50/p95/n)
@@ -1340,11 +1373,12 @@ def build_live_snapshot(
         hr_vis_tok: list[int] = [0] * 12
         hr_e2e_tok: list[int] = [0] * 12
         hr_dur: list[float] = [0.0] * 12
+        _localtime = time.localtime
         for r in scoped_rows:
             vo, to, d, _, e2e_i = _call_tps_parts(r)
             if d <= 0:
                 continue
-            hr = _local_dt(float(r["ts"])).hour
+            hr = _localtime(float(r["ts"])).tm_hour
             slot = hr // 2
             hr_rows[slot].append(r)
             hr_e2e_vals[slot].append(e2e_i)

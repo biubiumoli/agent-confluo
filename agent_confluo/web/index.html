@@ -5290,9 +5290,13 @@ async function fetchSnapshot(opts = {}) {
     if (data.meta?.cloud?.syncedAt) ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
     ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
     ST.snap = data;
-    if (ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
+    if (ST.rng === '7d' && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
       try {
-        localStorage.setItem('confluo_boot_snap_v1', JSON.stringify({ rng: ST.rng, savedAt: Date.now(), data }));
+        const slimSessions = Array.isArray(data.sessions)
+          ? data.sessions.slice(0, 8).map(s => ({ ...s, turns: [], children: [] }))
+          : [];
+        const slimBoot = { ...data, sessions: slimSessions };
+        localStorage.setItem('confluo_boot_snap_7d_v2', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
       } catch (_) {}
     }
     const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
@@ -8512,7 +8516,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('focus', () => pollVersionHeartbeat());
 function restoreBootSnapshot() {
   try {
-    const raw = localStorage.getItem('confluo_boot_snap_v1');
+    const raw = localStorage.getItem('confluo_boot_snap_7d_v2') || localStorage.getItem('confluo_boot_snap_v1');
     if (!raw) return false;
     const obj = JSON.parse(raw);
     if (!obj || !obj.data || obj.rng !== ST.rng) return false;
