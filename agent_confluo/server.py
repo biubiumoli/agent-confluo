@@ -20,10 +20,13 @@ from .aggregator import build_live_snapshot, get_session_all_turns
 from .cache import TelemetryStore
 from .demo_data import build_demo_snapshot
 from .parsers import sync_agy_quota
+from .parsers.common import is_safe_regular_file
 from .themes import default_themes_dir, load_external_themes, read_theme_asset
 
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
+WEB_ASSETS_CN_DIR = (Path(__file__).resolve().parent / "web" / "assets" / "cn").resolve()
+_CN_ASSET_NAME_RE = re.compile(r"^[a-z0-9_-]{1,48}\.webp$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_POST_BYTES = 65536
 _SNAPSHOT_CACHE_MAX = 24
@@ -115,7 +118,31 @@ class ConfluoContext:
         self._snap_cache: dict[tuple[Any, ...], bytes] = {}
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._html_cache: tuple[int, int, bytes, str, str] | None = None
+        self._cn_asset_cache: dict[str, bytes] = {}
         self._theme_asset_roots: dict[str, Path] = {}
+
+    def get_builtin_cn_asset(self, filename: str) -> bytes | None:
+        """Serve immutable built-in Chinese theme WebP assets safely with strict filename/magic checks."""
+        if not _CN_ASSET_NAME_RE.fullmatch(filename):
+            return None
+        cached = self._cn_asset_cache.get(filename)
+        if cached is not None:
+            return cached
+        target = (WEB_ASSETS_CN_DIR / filename).resolve()
+        try:
+            target.relative_to(WEB_ASSETS_CN_DIR)
+        except ValueError:
+            return None
+        if not is_safe_regular_file(target):
+            return None
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            return None
+        if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+            return None
+        self._cn_asset_cache[filename] = raw
+        return raw
 
     def get_external_themes(self) -> dict[str, Any]:
         """Discover validated custom local themes on demand (zero restart required)."""
@@ -397,6 +424,20 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/themes":
                     self._send_json(ctx.get_external_themes())
+                    return
+
+                if path.startswith("/assets/cn/"):
+                    fname = unquote(path[len("/assets/cn/") :])
+                    raw_webp = ctx.get_builtin_cn_asset(fname)
+                    if raw_webp is None:
+                        self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(
+                        raw_webp,
+                        "image/webp",
+                        status=HTTPStatus.OK,
+                        cache_ctl="public, max-age=604800",
+                    )
                     return
 
                 if path.startswith("/api/themes/asset/"):

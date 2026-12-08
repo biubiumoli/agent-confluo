@@ -38,13 +38,16 @@ _STICKER_SLOTS = frozenset({
     "qo", "ac", "ov", "pl", "mo", "dg", "se",
     "actMid", "verMid", "ovMid", "modMid", "sessMid", "sessFoot",
 })
-_ALLOWED_EFFECTS = frozenset({"none", "snow", "bubbles", "jellyfish", "stars", "dandelions", "butterflies", "feathers"})
+_ALLOWED_EFFECTS = frozenset({
+    "none", "snow", "bubbles", "jellyfish", "stars", "dandelions", "butterflies", "feathers",
+    "goldfoil", "petals", "inkmist", "maple", "osmanthus",
+})
 _ALLOWED_MOTIFS = frozenset({
-    "cat", "pastel", "star", "lofi", "prince", "whale", "forest", "dream", "totoro", "winter",
+    "cat", "pastel", "star", "lofi", "prince", "whale", "forest", "dream", "totoro", "winter", "cn",
 })
 _ALLOWED_PETS = frozenset({
     "cat", "sleep", "yarn", "garden", "butterfly", "star", "vinyl", "coffee",
-    "prince", "rose", "whale", "forest", "dream", "totoro", "snow", "cottage",
+    "prince", "rose", "whale", "forest", "dream", "totoro", "snow", "cottage", "cn",
 })
 
 _DAY_DEFAULTS: dict[str, Any] = {
@@ -328,7 +331,7 @@ def _normalize_theme_doc(
     has_art = bool(bg_url or stickers or bg_overlays)
 
     raw_grp = str(raw.get("grp") or ("art" if has_art else mode)).strip().lower()
-    grp = raw_grp if raw_grp in ("art", "day", "night") else ("art" if has_art else mode)
+    grp = raw_grp if raw_grp in ("art", "cn", "day", "night") else ("art" if has_art else mode)
 
     palette_src = raw.get("colors") if isinstance(raw.get("colors"), dict) else raw
     for k in _COLOR_KEYS:

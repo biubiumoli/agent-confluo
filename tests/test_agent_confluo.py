@@ -1363,6 +1363,57 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(snap_pi["quotas"], [])
             self.assertEqual(snap_pi["kpi"]["calls"], 4)
 
+    def test_builtin_cn_themes_assets_and_group_validation(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+        from agent_confluo.themes import load_external_themes
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            pack = tdir / "cn_custom_test"
+            pack.mkdir()
+            (pack / "theme.json").write_text(
+                json.dumps({
+                    "id": "CN_TEST",
+                    "name": "青瓷试墨",
+                    "grp": "cn",
+                    "mode": "day",
+                    "motif": "cn",
+                    "effect": "goldfoil",
+                    "colors": {"bg": "#f7f4ec", "c": "#298270", "a": "#c48d29"},
+                }),
+                encoding="utf-8",
+            )
+            themes, _roots = load_external_themes(tdir)
+            self.assertEqual(len(themes), 1)
+            self.assertEqual(themes[0]["grp"], "cn")
+            self.assertEqual(themes[0]["motif"], "cn")
+            self.assertEqual(themes[0]["effect"], "goldfoil")
+
+            srv, _ctx = create_server(host="127.0.0.1", port=0, demo=True, themes_dir=tdir)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Valid built-in Chinese backdrop & transparent sticker WebP
+                for fname in ("bg_cn1.webp", "bg_cn8.webp", "stk_cloud_teal.webp", "stk_n_lantern.webp"):
+                    with urllib.request.urlopen(f"{base}/assets/cn/{fname}", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("Content-Type"), "image/webp")
+                        body = resp.read()
+                        self.assertTrue(body[:4] == b"RIFF" and body[8:12] == b"WEBP")
+
+                # Path traversal, wrong extension, and missing asset must strictly 404
+                for bad in ("../index.html", "..%2Findex.html", "bg_cn1.png", "does_not_exist.webp"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                        urllib.request.urlopen(f"{base}/assets/cn/{bad}", timeout=5)
+                    self.assertEqual(ctx_err.exception.code, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

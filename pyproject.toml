@@ -39,4 +39,4 @@ confluo = "agent_confluo.cli:main"
 include = ["agent_confluo*"]
 
 [tool.setuptools.package-data]
-agent_confluo = ["web/*.html"]
+agent_confluo = ["web/*.html", "web/assets/cn/*.webp"]

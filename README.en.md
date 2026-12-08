@@ -21,12 +21,14 @@
 
 ## Interface and Theme Showcase
 
-Agent Confluo ships with 20 built-in themes (8 original illustrated art themes and 12 day/night minimalist palettes), 0% to 100% card transparency controls, `Cover` / `Contain` backdrop fitting, and built-in English / Chinese (`中 / EN`) UI switching that automatically follows your browser language.
+Agent Confluo ships with **28 built-in themes** (8 original illustrated **Art** themes, **8 original Chinese Aesthetics themes** spanning ink-wash, gold-foil mineral landscape, Song lotus, gongbi pavilion, contemporary jade-silk, misty pagoda, spring contour scroll, and porcelain-indigo night, plus 12 day/night minimalist palettes), 0% to 100% card transparency controls, `Cover` / `Contain` backdrop fitting, and built-in English / Chinese (`中 / EN`) UI switching that automatically follows your browser language.
 
-Each art theme features layered, non-intrusive visual craftsmanship: **bespoke long card-edge trims** (washi tape, gilded astrolabe rulers, jazz staves, ocean waves, and forest vines), **low-opacity storybook watermarks** layered strictly beneath telemetry data, **adaptive open-header linear motifs** that fill unused header breathing room (such as Big Dipper, Orion's Belt, and Cassiopeia constellations, lo-fi audio waveforms, paw trails, or botanical sprigs), and **3 to 4 curated clickable hero stickers** with zero idle overhead, crisp click particles, and bilingual live-data quote bubbles. Frosted card glass is GPU-compositor isolated so long-page scrolling stays crystal clear with zero fog flash.
+Each art and Chinese theme features layered, non-intrusive visual craftsmanship: **bespoke long card-edge trims** (washi tape, gilded astrolabe rulers, jazz staves, ocean waves, forest vines, and Chinese cloud-scroll fretwork), **low-opacity storybook & landscape watermarks** layered strictly beneath telemetry data, **adaptive open-header linear motifs** that fill unused header breathing room, and **hand-painted clickable watercolor stickers** with zero idle overhead, subtle click particles, and bilingual live-data quote bubbles. All 32 Chinese theme WebP backdrops and transparent watercolor stickers lazy-load on demand to keep initial startup instantaneous, with GPU-composited `60 fps / 0 Layout` ambient motion.
 
-| Starlight Atlas (Night Art · Constellations & Gilded Trim) | Daylight Garnet (Minimalist Day) |
+| Emerald Gold-Foil (Chinese Day · Gold-Leaf Landscape & Watercolor Stickers) | Porcelain Indigo Night (Chinese Night · Auspicious Clouds & Osmanthus) |
 | :---: | :---: |
+| ![Agent Confluo Emerald Gold-Foil Chinese Theme](docs/screenshots/en/demo_cn1_emerald.png) | ![Agent Confluo Porcelain Indigo Night Chinese Theme](docs/screenshots/en/demo_cn8_porcelain.png) |
+| **Starlight Atlas (Night Art · Constellations & Gilded Trim)** | **Daylight Garnet (Minimalist Day)** |
 | ![Agent Confluo Starlight Atlas Night Theme](docs/screenshots/en/demo_a3_starlight.png) | ![Agent Confluo Daylight Garnet Minimalist Day Theme](docs/screenshots/en/demo_k2d_day.png) |
 | **Models & Diagnostics (Vinyl Jazz Cat · Waveforms & Interactive Quote)** | **Single-Session Turn-by-Turn Cache Decay and Gap Zoom Modal** |
 | ![Agent Confluo Models and Diagnostics](docs/screenshots/en/demo_a4_jazzcat.png) | ![Agent Confluo Session Zoom Modal](docs/screenshots/en/demo_session_zoom.png) |

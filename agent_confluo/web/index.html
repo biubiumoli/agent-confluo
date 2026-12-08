@@ -63,23 +63,31 @@
       box-shadow: var(--pill-sh);
     }
 
-    /* Single-line smooth horizontal scroll strip for theme bar (keeps Night 7 themes clean!) */
+    /* Single-line smooth horizontal scroll strip for theme bar (razor-thin 2px scrollbar on WebKit/Chromium) */
     #app .theme-scroll {
       position: relative;
       flex-wrap: nowrap;
       overflow-x: auto;
       overflow-y: hidden;
-      max-width: min(860px, calc(100vw - 320px));
-      scrollbar-width: thin;
-      scrollbar-color: var(--scroll-thumb) transparent;
+      max-width: min(860px, calc(100vw - 380px));
       scroll-behavior: smooth;
     }
-    @media (min-width: 1120px) {
-      #app .theme-scroll { max-width: min(920px, calc(100vw - 320px)); }
+    @supports not selector(::-webkit-scrollbar) {
+      #app .theme-scroll {
+        scrollbar-width: thin;
+        scrollbar-color: var(--scroll-thumb) transparent;
+      }
     }
-    #app .theme-scroll::-webkit-scrollbar { height: 3px; }
+    @media (min-width: 1120px) {
+      #app .theme-scroll { max-width: min(920px, calc(100vw - 380px)); }
+    }
+    #app .theme-scroll::-webkit-scrollbar { height: 2px; }
     #app .theme-scroll::-webkit-scrollbar-track { background: transparent; }
-    #app .theme-scroll::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 99px; }
+    #app .theme-scroll::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--scroll-thumb) 62%, transparent);
+      border-radius: 99px;
+    }
+    #app .theme-scroll:hover::-webkit-scrollbar-thumb { background: var(--scroll-thumb); }
 
     #app .leg-btn {
       display: inline-flex;
@@ -1142,9 +1150,98 @@
       transition: opacity 0.35s ease;
     }
     #app.tex-star .card:hover .art-edge-trim { opacity: 0.96; }
+    /* Chinese Aesthetics (国风 CN1-CN8): strictly GPU-composited (transform + opacity ONLY, 0 Layout) */
+    .cn-foil {
+      position: absolute;
+      top: -18px;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: cnFoilDrift var(--cd, 18s) ease-in-out var(--cdl, 0s) infinite;
+    }
+    .cn-foil-chip {
+      display: block;
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(135deg, #f7df92 0%, #d4a441 48%, #fff1bf 75%, #b88224 100%);
+      clip-path: polygon(16% 6%, 84% 14%, 96% 68%, 54% 96%, 6% 74%, 10% 30%);
+    }
+    @keyframes cnFoilDrift {
+      0%   { transform: translate3d(0, 0, 0) rotate(0deg); opacity: 0; }
+      12%  { opacity: var(--cop, 0.72); }
+      35%  { transform: translate3d(var(--cx, 24px), 34vh, 0) rotate(115deg); opacity: calc(var(--cop, 0.72) * 0.45); }
+      62%  { transform: translate3d(calc(var(--cx, 24px) * -0.55), 64vh, 0) rotate(220deg); opacity: var(--cop, 0.72); }
+      88%  { opacity: calc(var(--cop, 0.72) * 0.55); }
+      100% { transform: translate3d(calc(var(--cx, 24px) * 0.4), 108vh, 0) rotate(330deg); opacity: 0; }
+    }
+    .cn-petal {
+      position: absolute;
+      top: -22px;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: cnPetalFall var(--cd, 20s) ease-in-out var(--cdl, 0s) infinite;
+    }
+    .cn-petal-shape {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border-radius: 75% 15% 70% 25% / 75% 25% 70% 15%;
+      background: radial-gradient(circle at 32% 30%, var(--p-hi, #fff0f3) 0%, var(--p-col, #e89ba3) 76%, var(--p-edge, #c76977) 100%);
+    }
+    @keyframes cnPetalFall {
+      0%   { transform: translate3d(0, 0, 0) rotate(-18deg); opacity: 0; }
+      10%  { opacity: var(--cop, 0.72); }
+      32%  { transform: translate3d(var(--cx, 28px), 30vh, 0) rotate(32deg); opacity: var(--cop, 0.72); }
+      65%  { transform: translate3d(calc(var(--cx, 28px) * -0.65), 66vh, 0) rotate(-26deg); opacity: calc(var(--cop, 0.72) * 0.86); }
+      90%  { opacity: calc(var(--cop, 0.72) * 0.50); }
+      100% { transform: translate3d(calc(var(--cx, 28px) * 0.5), 108vh, 0) rotate(42deg); opacity: 0; }
+    }
+    .cn-maple {
+      position: absolute;
+      top: -24px;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: cnMapleFall var(--cd, 19s) ease-in-out var(--cdl, 0s) infinite;
+    }
+    @keyframes cnMapleFall {
+      0%   { transform: translate3d(0, 0, 0) rotate(-22deg); opacity: 0; }
+      10%  { opacity: var(--cop, 0.76); }
+      34%  { transform: translate3d(var(--cx, 30px), 32vh, 0) rotate(44deg); opacity: var(--cop, 0.76); }
+      66%  { transform: translate3d(calc(var(--cx, 30px) * -0.6), 68vh, 0) rotate(-36deg); opacity: calc(var(--cop, 0.76) * 0.82); }
+      90%  { opacity: calc(var(--cop, 0.76) * 0.45); }
+      100% { transform: translate3d(calc(var(--cx, 30px) * 0.45), 108vh, 0) rotate(58deg); opacity: 0; }
+    }
+    .cn-crane {
+      position: absolute;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: cnCraneGlide var(--cd, 42s) linear var(--cdl, 0s) infinite;
+    }
+    @keyframes cnCraneGlide {
+      0%   { transform: translate3d(0, 0, 0) scale(0.92); opacity: 0; }
+      12%  { opacity: var(--cop, 0.46); }
+      50%  { transform: translate3d(var(--cx, -140px), -34px, 0) scale(1.0); opacity: var(--cop, 0.46); }
+      88%  { opacity: calc(var(--cop, 0.46) * 0.78); }
+      100% { transform: translate3d(calc(var(--cx, -140px) * 2), -68px, 0) scale(0.86); opacity: 0; }
+    }
+    .cn-osmanthus {
+      position: absolute;
+      top: -18px;
+      pointer-events: none;
+      backface-visibility: hidden;
+      animation: cnOsmDrift var(--cd, 21s) ease-in-out var(--cdl, 0s) infinite;
+    }
+    @keyframes cnOsmDrift {
+      0%   { transform: translate3d(0, 0, 0) rotate(0deg); opacity: 0; }
+      12%  { opacity: var(--cop, 0.82); }
+      44%  { transform: translate3d(var(--cx, -24px), 44vh, 0) rotate(95deg); opacity: calc(var(--cop, 0.82) * 0.58); }
+      74%  { transform: translate3d(calc(var(--cx, -24px) * 0.65), 76vh, 0) rotate(195deg); opacity: var(--cop, 0.82); }
+      92%  { opacity: calc(var(--cop, 0.82) * 0.45); }
+      100% { transform: translate3d(calc(var(--cx, -24px) * -0.2), 108vh, 0) rotate(280deg); opacity: 0; }
+    }
     @media (prefers-reduced-motion: reduce) {
       .snow-flake, .ocean-bubble, .ocean-jelly, .twinkle-star, .puff-drift, .forest-bfly, .bfly-wing-l, .bfly-wing-r,
-      .cat-feather, .wand-rod-sway, .wand-tassel-sway, .wand-shed-feather, .orrery-sidereal { animation: none !important; }
+      .cat-feather, .wand-rod-sway, .wand-tassel-sway, .wand-shed-feather, .orrery-sidereal,
+      .cn-foil, .cn-petal, .cn-maple, .cn-crane, .cn-osmanthus { animation: none !important; }
       .star-zone, .star-zone .sz-spin, .star-zone .sz-rays, .star-zone .sz-node,
       .star-hero-back, .orrery-r1, .orrery-r2, .orrery-r3 { transition: none !important; }
     }
@@ -1209,12 +1306,13 @@
         <span id="mod-chip"></span>
       </div>
 
-      <!-- 3-GROUP THEME SWITCHER + CARD OPACITY CONTROL: DAY (5) | NIGHT (7) | ART (10) | OPACITY -->
+      <!-- 4-GROUP THEME SWITCHER + CARD OPACITY CONTROL: DAY (5) | NIGHT (7) | ART (8+) | CHINESE (8) | OPACITY -->
       <div class="flex items-center gap-1.5 min-w-0 max-w-full">
         <div class="pill-grp shrink-0">
           <button data-tgrp="day" class="tg-b pill-b">☀ 日间</button>
           <button data-tgrp="night" class="tg-b pill-b">☾ 暗夜</button>
           <button data-tgrp="art" class="tg-b pill-b active">🎨 艺术</button>
+          <button data-tgrp="cn" class="tg-b pill-b">🏮 国风</button>
         </div>
         <div id="theme-bar" class="pill-grp theme-scroll"></div>
         <div class="relative shrink-0">
@@ -1574,6 +1672,88 @@ const THEMES = {
     c:'#7cc4fa', a:'#f0756e', r:'#c9b3f8', w:'#ffd066', g:'#5fd4ad',
     cTx:'#8ad0ff', aTx:'#ff938c', rTx:'#d6c4ff', gTx:'#6fe0ba', wTx:'#ffd678' },
 
+  /* --- CHINESE AESTHETICS (国风 · 8 BUILT-IN LAZY WEBP THEMES) --- */
+  CN1: { id:'CN1', grp:'cn', mode:'day', tex:'tex-cn', art:'cn1', motif:'cn', effect:'goldfoil', bgUrl:'/assets/cn/bg_cn1.webp',
+    name:'青绿金箔', nameEn:'Emerald Gold-Foil', tip:'新中式青绿山水 × 撒金箔 · 暖宣纸留白、孔雀绿山脊、山亭飞瀑与乌篷孤舟', tipEn:'Song emerald-jade landscape with gold leaf · warm Xuan paper, mountain pavilion, waterfall, and drifting skiff',
+    bg:'#f7f4ec', sf:'rgba(255,253,248,0.88)', sfHex:'#fffdf8', actCol:'#298270', well:'rgba(235,244,239,0.86)', hov:'#eef6f1',
+    pillBg:'rgba(41,130,112,0.10)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(30,46,43,0.08)',
+    edge:'rgba(41,130,112,0.22)', edgeStrong:'rgba(41,130,112,0.36)', grid:'rgba(30,45,42,0.075)',
+    track:'rgba(30,45,42,0.095)', scrollThumb:'rgba(30,45,42,0.18)', tileHov:'rgba(196,141,41,0.34)',
+    cardSh:'0 2px 11px rgba(41,130,112,0.06)', tipSh:'0 10px 26px rgba(30,46,43,0.12)', tipBg:'rgba(255,253,248,0.97)',
+    ink:'#1e2e2b', ink2:'#485e5a', ink3:'#708580',
+    c:'#298270', a:'#c48d29', r:'#3a72a6', w:'#c7533b', g:'#3d966c',
+    cTx:'#1b6354', aTx:'#8c6111', rTx:'#245482', gTx:'#216e4a', wTx:'#963320' },
+  CN2: { id:'CN2', grp:'cn', mode:'day', tex:'tex-cn', art:'cn2', motif:'cn', effect:'petals', bgUrl:'/assets/cn/bg_cn2.webp',
+    name:'宣纸泼荷', nameEn:'Splashed Ink Lotus', tip:'宋代泼彩水墨荷韵 · 桑皮宣纸大留白、黛蓝荷叶、粉荷莲蓬与杏黄水痕', tipEn:'Song wet-on-wet watercolor lotus · fibrous Xuan paper, indigo lotus leaves, blush petals, and apricot mist',
+    bg:'#faf6ed', sf:'rgba(255,253,249,0.88)', sfHex:'#fffdf9', actCol:'#cc606d', well:'rgba(246,240,232,0.86)', hov:'#f7efe7',
+    pillBg:'rgba(204,96,109,0.09)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(46,40,37,0.08)',
+    edge:'rgba(181,105,112,0.20)', edgeStrong:'rgba(181,105,112,0.34)', grid:'rgba(46,40,37,0.07)',
+    track:'rgba(46,40,37,0.09)', scrollThumb:'rgba(46,40,37,0.18)', tileHov:'rgba(204,96,109,0.30)',
+    cardSh:'0 2px 11px rgba(181,105,112,0.06)', tipSh:'0 10px 26px rgba(46,40,37,0.12)', tipBg:'rgba(255,253,249,0.97)',
+    ink:'#2e2825', ink2:'#5e534d', ink3:'#857870',
+    c:'#4f7594', a:'#cc606d', r:'#8a6d99', w:'#cf8b42', g:'#4d8c78',
+    cTx:'#335573', aTx:'#9e3b48', rTx:'#634873', gTx:'#2d6956', wTx:'#965d1e' },
+  CN3: { id:'CN3', grp:'cn', mode:'day', tex:'tex-cn', art:'cn3', motif:'cn', effect:'petals', bgUrl:'/assets/cn/bg_cn3.webp',
+    name:'桃源云阁', nameEn:'Peach Pavilion', tip:'新中式丹青工笔 · 暖古绢留白、古枝桃花蛱蝶、石青峰峦、祥云与暖灯飞檐亭', tipEn:'Neo-Chinese gongbi illustration · gnarled peach branch, Song butterflies, ivory clouds, and lantern-lit pavilion',
+    bg:'#faf6ee', sf:'rgba(255,252,248,0.88)', sfHex:'#fffcf8', actCol:'#d16b81', well:'rgba(248,239,238,0.86)', hov:'#faf0f0',
+    pillBg:'rgba(209,107,129,0.10)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(46,37,36,0.08)',
+    edge:'rgba(204,114,132,0.22)', edgeStrong:'rgba(204,114,132,0.35)', grid:'rgba(46,37,36,0.07)',
+    track:'rgba(46,37,36,0.09)', scrollThumb:'rgba(46,37,36,0.18)', tileHov:'rgba(209,107,129,0.30)',
+    cardSh:'0 2px 11px rgba(204,114,132,0.06)', tipSh:'0 10px 26px rgba(46,37,36,0.12)', tipBg:'rgba(255,252,248,0.97)',
+    ink:'#2e2524', ink2:'#61504e', ink3:'#877472',
+    c:'#4478aa', a:'#d16b81', r:'#8b76b8', w:'#cc8c33', g:'#499177',
+    cTx:'#2b5a8a', aTx:'#a14358', rTx:'#634f91', gTx:'#296b53', wTx:'#945f14' },
+  CN4: { id:'CN4', grp:'cn', mode:'day', tex:'tex-cn', art:'cn4', motif:'cn', effect:'inkmist', bgUrl:'/assets/cn/bg_cn4.webp',
+    name:'墨韵烟岚', nameEn:'Monochrome Ink', tip:'经典宋画纯粹水墨 · 焦浓重淡清五墨千峰、崖上古松、云海双鹤与朱砂点睛', tipEn:'Classic Song monochrome pine-soot ink peaks · cliffside pines, soaring cranes, mist sea, and cinnabar accent',
+    bg:'#f7f6f1', sf:'rgba(254,254,251,0.89)', sfHex:'#fefefb', actCol:'#bd4337', well:'rgba(238,238,234,0.86)', hov:'#f1f1ed',
+    pillBg:'rgba(38,42,46,0.08)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(28,30,32,0.08)',
+    edge:'rgba(44,48,52,0.16)', edgeStrong:'rgba(44,48,52,0.28)', grid:'rgba(30,33,36,0.075)',
+    track:'rgba(30,33,36,0.095)', scrollThumb:'rgba(30,33,36,0.18)', tileHov:'rgba(189,67,55,0.32)',
+    cardSh:'0 2px 10px rgba(28,30,32,0.05)', tipSh:'0 10px 26px rgba(28,30,32,0.12)', tipBg:'rgba(254,254,251,0.97)',
+    ink:'#1c1e20', ink2:'#4d5257', ink3:'#767c82',
+    c:'#3e4d5c', a:'#bd4337', r:'#5c6780', w:'#a17935', g:'#496e64',
+    cTx:'#293642', aTx:'#942b21', rTx:'#3f4961', gTx:'#2f5248', wTx:'#78561c' },
+  CN5: { id:'CN5', grp:'cn', mode:'day', tex:'tex-cn', art:'cn5', motif:'cn', effect:'goldfoil', bgUrl:'/assets/cn/bg_cn5.webp',
+    name:'轻纱青月', nameEn:'Jade Silk Moon', tip:'当代空灵新中式 · 素瓷白雾、半透青玉薄纱山峦、细金丝风纹、满月与孤影', tipEn:'Contemporary minimalist Chinese art · gossamer celadon-jade silk ridges, gold filigree, and pale moon',
+    bg:'#f3f7f8', sf:'rgba(252,254,255,0.88)', sfHex:'#fcfeff', actCol:'#399694', well:'rgba(232,244,244,0.86)', hov:'#ecf6f6',
+    pillBg:'rgba(59,153,150,0.10)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(28,50,56,0.08)',
+    edge:'rgba(68,153,150,0.22)', edgeStrong:'rgba(68,153,150,0.36)', grid:'rgba(28,50,56,0.07)',
+    track:'rgba(28,50,56,0.09)', scrollThumb:'rgba(28,50,56,0.18)', tileHov:'rgba(189,146,58,0.34)',
+    cardSh:'0 2px 11px rgba(59,153,150,0.06)', tipSh:'0 10px 26px rgba(28,50,56,0.12)', tipBg:'rgba(252,254,255,0.97)',
+    ink:'#1c3238', ink2:'#47646c', ink3:'#6f8d96',
+    c:'#399694', a:'#bd923a', r:'#4c89bf', w:'#c98249', g:'#37a180',
+    cTx:'#1f6e6c', aTx:'#87631a', rTx:'#2c6496', gTx:'#1d7559', wTx:'#945624' },
+  CN6: { id:'CN6', grp:'cn', mode:'day', tex:'tex-cn', art:'cn6', motif:'cn', effect:'petals', bgUrl:'/assets/cn/bg_cn6.webp',
+    name:'霁蓝烟阁', nameEn:'Misty Indigo Pavilion', tip:'烟雨青蓝水彩古建 · 雾蓝绣球树冠、汉白玉石桥、琉璃飞檐重阁与温润素纸', tipEn:'Misty periwinkle-blue ink architecture · cloud foliage, marble arched bridge, and glazed double-eave hall',
+    bg:'#f8f6ef', sf:'rgba(254,253,249,0.88)', sfHex:'#fefdf9', actCol:'#5679b8', well:'rgba(236,240,248,0.87)', hov:'#f0f3fa',
+    pillBg:'rgba(86,121,184,0.10)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(35,45,66,0.08)',
+    edge:'rgba(86,121,184,0.22)', edgeStrong:'rgba(86,121,184,0.35)', grid:'rgba(35,45,66,0.075)',
+    track:'rgba(35,45,66,0.095)', scrollThumb:'rgba(35,45,66,0.18)', tileHov:'rgba(86,121,184,0.32)',
+    cardSh:'0 2px 11px rgba(86,121,184,0.06)', tipSh:'0 10px 26px rgba(35,45,66,0.12)', tipBg:'rgba(254,253,249,0.97)',
+    ink:'#232d42', ink2:'#4f5d78', ink3:'#7785a1',
+    c:'#5679b8', a:'#b87449', r:'#7f70b8', w:'#c49133', g:'#3d8d88',
+    cTx:'#345591', aTx:'#8a4e28', rTx:'#594b91', gTx:'#216964', wTx:'#8c6215' },
+  CN7: { id:'CN7', grp:'cn', mode:'day', tex:'tex-cn', art:'cn7', motif:'cn', effect:'maple', bgUrl:'/assets/cn/bg_cn7.webp',
+    name:'上春山', nameEn:'Spring Contour Scroll', tip:'现代国潮青绿叠峦 · 嫩春苔绿山丘、斗笠行者、群青等高云纹长卷与红枫点缀', tipEn:'Modern editorial Chinese spring hills · moss ridges, contour-lined lapis peaks, bamboo-hatted traveler, and red maples',
+    bg:'#f8faf7', sf:'rgba(254,255,253,0.88)', sfHex:'#fefffd', actCol:'#469959', well:'rgba(235,246,236,0.86)', hov:'#eff8f0',
+    pillBg:'rgba(72,156,90,0.10)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(30,48,36,0.08)',
+    edge:'rgba(72,150,94,0.22)', edgeStrong:'rgba(72,150,94,0.36)', grid:'rgba(30,48,36,0.07)',
+    track:'rgba(30,48,36,0.09)', scrollThumb:'rgba(30,48,36,0.18)', tileHov:'rgba(207,78,62,0.30)',
+    cardSh:'0 2px 11px rgba(72,150,94,0.06)', tipSh:'0 10px 26px rgba(30,48,36,0.12)', tipBg:'rgba(254,255,253,0.97)',
+    ink:'#1e3024', ink2:'#496151', ink3:'#6f8777',
+    c:'#469959', a:'#cf4e3e', r:'#3a6ca8', w:'#c79428', g:'#2d9480',
+    cTx:'#266e37', aTx:'#9e3123', rTx:'#224e82', gTx:'#186b5b', wTx:'#8f650f' },
+  CN8: { id:'CN8', grp:'cn', mode:'night', tex:'tex-cn', art:'cn8', motif:'cn', effect:'osmanthus', bgUrl:'/assets/cn/bg_cn8.webp',
+    name:'青花墨夜', nameEn:'Porcelain Indigo Night', tip:'暗夜青花瓷韵 · 墨靛织锦夜空、流云青花祥云、青花海浪、枝头金桂与素影满月', tipEn:'Porcelain-indigo night silk · cobalt auspicious clouds, curling blue-and-white waves, harvest moon, and golden osmanthus',
+    bg:'#0d1a2c', sf:'rgba(14,28,48,0.85)', sfHex:'#102138', actCol:'#f0c766', well:'rgba(21,40,68,0.86)', hov:'#1c3559',
+    pillBg:'rgba(186,218,252,0.08)', pillAct:'#213c63', pillSh:'none',
+    edge:'rgba(128,180,235,0.22)', edgeStrong:'rgba(240,199,102,0.36)', grid:'rgba(200,224,252,0.075)',
+    track:'rgba(200,224,252,0.10)', scrollThumb:'rgba(200,224,252,0.22)', tileHov:'rgba(240,199,102,0.38)',
+    cardSh:'none', tipSh:'0 10px 28px rgba(4,12,24,0.62)', tipBg:'rgba(12,24,42,0.97)',
+    ink:'#eef5ff', ink2:'#a8c2e0', ink3:'#7592b5',
+    c:'#6cb8f5', a:'#f0c766', r:'#9aa3f5', w:'#eb9b5e', g:'#58d1c9',
+    cTx:'#7dc4fc', aTx:'#f5d27a', rTx:'#b0b8fc', gTx:'#6de0d8', wTx:'#f2ac74' },
+
   /* --- BALANCED DAY (5): DEEP RICH + FRESH LIGHT --- */
   K2D: { id:'K2D', grp:'day', mode:'day', tex:'', art:null, name:'晴日石榴', nameEn:'Daylight Garnet', tip:'暗夜石榴日间版 · 冰瓷底 × 晴空冰蓝 × 石榴红玉 × 淡丁香', tipEn:'Crisp light edition · porcelain surface with sky blue, garnet crimson, and soft lilac',
     bg:'#f4f6fa', sf:'#ffffff', sfHex:'#ffffff', actCol:'#cf465c', well:'#eaf0f7', hov:'#f0f4fa',
@@ -1690,7 +1870,8 @@ const THEMES = {
 const GROUPS = {
   day: ['K2D','D5','S7','F1','F7'],
   night: ['N6','N8','K2','K3','K4','K5','K6'],
-  art: ['A1','A2','A3','A4','A6','A7','A8','A10']
+  art: ['A1','A2','A3','A4','A6','A7','A8','A10'],
+  cn: ['CN1','CN2','CN3','CN4','CN5','CN6','CN7','CN8']
 };
 
 /* Color mixer for crisp theme-adaptive SVG fills (no CSS color-mix dependency inside SVG attributes) */
@@ -2309,7 +2490,7 @@ function syncStaticI18n() {
       '<strong>Metrics Methodology & Formulas</strong><div>Inspect how each metric is derived from local logs, official formulas, or robust regression (with live fit stats).</div>'
     ));
   }
-  const tgMap = { day: L('☀ 日间', '☀ Day'), night: L('☾ 暗夜', '☾ Night'), art: L('🎨 艺术', '🎨 Art') };
+  const tgMap = { day: L('☀ 日间', '☀ Day'), night: L('☾ 暗夜', '☾ Night'), art: L('🎨 艺术', '🎨 Art'), cn: L('🏮 国风', '🏮 Chinese') };
   document.querySelectorAll('.tg-b').forEach(b => { if (tgMap[b.dataset.tgrp]) b.textContent = tgMap[b.dataset.tgrp]; });
   const alphaBtn = document.getElementById('alpha-btn');
   if (alphaBtn) alphaBtn.dataset.tip = encodeURIComponent(L(
@@ -2664,7 +2845,7 @@ function setAmbientBackdrop(src, overlays = null) {
 
 function resolveThemeMotif(t) {
   if (!t || !t.art) return '';
-  if (!t.custom) return t.art;
+  if (!t.custom) return String(t.art).startsWith('cn') ? 'cn' : t.art;
   if (t.motif) return t.motif;
   if (t.id === 'A5') return 'prince';
   if (t.id === 'A9') return 'totoro';
@@ -2674,6 +2855,7 @@ function resolveThemeMotif(t) {
   if (t.effect === 'butterflies') return 'forest';
   if (t.effect === 'feathers') return 'cat';
   if (t.effect === 'stars') return 'prince';
+  if (['goldfoil', 'petals', 'inkmist', 'maple', 'osmanthus'].includes(t.effect)) return 'cn';
   return 'pastel';
 }
 
@@ -2834,6 +3016,33 @@ function buildLinearMotifSvg(motif, t, variant) {
       <path d="M10 9 Q46 4 82 9 T148 8" stroke="${c2}" stroke-width="0.9" opacity="0.46"/>
       <circle cx="52" cy="9.5" r="2.1" fill="${c2}" opacity="0.82"/><path d="M53.8 9.5 V3.5 L60 4.8" stroke="${c2}" stroke-width="1.1" opacity="0.82"/>
       <circle cx="106" cy="9" r="2.1" fill="${c1}" opacity="0.8"/><path d="M107.8 9 V3 L116 2.2 V8" stroke="${c1}" stroke-width="1.1" opacity="0.8"/><circle cx="114.2" cy="8.5" r="2" fill="${c1}" opacity="0.8"/>
+    </svg>`;
+  }
+
+  if (motif === 'cn') {
+    const cloud = (cx, cy, sc = 1, col = c1) => `<path d="M${cx-10*sc} ${cy+1.5*sc} C${cx-9*sc} ${cy-3*sc} ${cx-4*sc} ${cy-3*sc} ${cx-2.5*sc} ${cy-1*sc} C${cx-1*sc} ${cy-4.5*sc} ${cx+4.5*sc} ${cy-4.5*sc} ${cx+6*sc} ${cy-0.5*sc} C${cx+9*sc} ${cy-1.5*sc} ${cx+11*sc} ${cy+1.5*sc} ${cx+7.5*sc} ${cy+2.5*sc} H${cx-8*sc}" stroke="${col}" stroke-width="1" stroke-linecap="round" opacity="0.62"/>`;
+    if (variant === 'a') {
+      return `<svg width="214" height="18" viewBox="0 0 214 18" fill="none">
+        <path d="M10 9 H68 M146 9 H204" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.46"/>
+        <path d="M22 6 H28 V12 H22 M192 6 H186 V12 H192" stroke="${c2}" stroke-width="0.85" opacity="0.54"/>
+        ${cloud(107, 9.5, 1.05, c1)}
+        <rect x="76" y="7" width="4" height="4" transform="rotate(45 78 9)" fill="${c2}" opacity="0.78"/>
+        <rect x="134" y="7" width="4" height="4" transform="rotate(45 136 9)" fill="${c2}" opacity="0.78"/>
+      </svg>`;
+    }
+    if (variant === 'wing') {
+      return `<svg class="art-wing-svg" width="122" height="16" viewBox="0 0 122 16" fill="none">
+        <path d="M8 8 H42 M74 8 H114" stroke="${c1}" stroke-width="0.9" stroke-linecap="round" opacity="0.48"/>
+        ${cloud(58, 8.5, 0.9, c1)}
+        <circle cx="14" cy="8" r="1.7" fill="${c2}" opacity="0.72"/>
+        <circle cx="108" cy="8" r="1.7" fill="${c3}" opacity="0.68"/>
+      </svg>`;
+    }
+    return `<svg width="160" height="16" viewBox="0 0 160 16" fill="none">
+      <path d="M12 8 H58 M102 8 H148" stroke="${c1}" stroke-width="0.9" stroke-linecap="round" opacity="0.46"/>
+      ${cloud(80, 8.5, 0.95, c1)}
+      <rect x="26" y="6.2" width="3.6" height="3.6" transform="rotate(45 27.8 8)" fill="${c2}" opacity="0.72"/>
+      <rect x="130" y="6.2" width="3.6" height="3.6" transform="rotate(45 131.8 8)" fill="${c2}" opacity="0.72"/>
     </svg>`;
   }
 
@@ -3040,6 +3249,16 @@ function renderCardImmersiveArt(t) {
 
   // Pick a tasteful soft ghosted illustration stamp from current theme's existing assets (zero extra image bytes!)
   const customSt = (t.custom && t.stickers) ? Object.values(t.stickers).flat().map(x => x && x.src).filter(Boolean) : [];
+  const cnStampsById = {
+    CN1: ['/assets/cn/stk_mountain.webp', '/assets/cn/stk_cloud_teal.webp'],
+    CN2: ['/assets/cn/stk_lotus_pink.webp', '/assets/cn/stk_cloud_peach.webp'],
+    CN3: ['/assets/cn/stk_plum.webp', '/assets/cn/stk_butterfly.webp'],
+    CN4: ['/assets/cn/stk_crane.webp', '/assets/cn/stk_bamboo.webp'],
+    CN5: ['/assets/cn/stk_lotus_jade.webp', '/assets/cn/stk_cloud_teal.webp'],
+    CN6: ['/assets/cn/stk_wave.webp', '/assets/cn/stk_pavilion.webp'],
+    CN7: ['/assets/cn/stk_maple.webp', '/assets/cn/stk_mountain.webp'],
+    CN8: ['/assets/cn/stk_n_cloud.webp', '/assets/cn/stk_n_moon.webp'],
+  };
   const stampByMotif = {
     cat: [ART.cat_sleep, ART.cat_hero],
     pastel: [ART.pastel_tulips, ART.pastel_can],
@@ -3051,6 +3270,7 @@ function renderCardImmersiveArt(t) {
     dream: [ART.dr_moon, ART.dr_cloud],
     totoro: [customSt[6] || customSt[0], customSt[5] || customSt[1]],
     winter: [ART.wn_tree, ART.wn_cottage],
+    cn: cnStampsById[t.id] || [customSt[0], customSt[1]],
   };
   const [stA, stB] = stampByMotif[motif] || [];
   const ghostImg = (src, posCss, h) => src
@@ -3069,6 +3289,7 @@ function renderCardImmersiveArt(t) {
     dream: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><path d="M9.5 2.5 A4.2 4.2 0 1 0 9.5 9.8 A3.2 3.2 0 1 1 9.5 2.5 Z" fill="${c2}" opacity="0.82"/><path d="M18 2.5 L18.8 5.2 L21.5 6 L18.8 6.8 L18 9.5 L17.2 6.8 L14.5 6 L17.2 5.2 Z" fill="${c1}" opacity="0.75"/></svg>`,
     totoro: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><circle cx="7" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="10.2" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="8.6" cy="7.4" r="2.1" fill="${c4}" opacity="0.68"/><path d="M14 6.5 Q19 3.5 25 6" stroke="${c1}" stroke-width="1" stroke-dasharray="2 2.5" stroke-linecap="round" opacity="0.65"/></svg>`,
     winter: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><g stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.78"><line x1="7" y1="1.8" x2="7" y2="10.2"/><line x1="3.4" y1="3.9" x2="10.6" y2="8.1"/><line x1="10.6" y1="3.9" x2="3.4" y2="8.1"/></g><circle cx="17" cy="6" r="1.6" fill="${c3}" opacity="0.78"/><circle cx="22" cy="6" r="1" fill="#ffffff" opacity="0.7"/></svg>`,
+    cn: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 7.5 H11 C13 7.5 14 4 16.5 4 C19 4 20 6.8 18.5 7.5 C20.5 7.5 22 5 24.5 5.5 C26.5 6 26.8 8.5 24 8.8 H13.5" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/><rect x="4" y="5.6" width="3.2" height="3.2" transform="rotate(45 5.6 7.2)" fill="${c2}" opacity="0.82"/></svg>`,
   };
   const dSvg = divMap[motif] || divMap.pastel;
   if (decoL) decoL.innerHTML = dSvg;
@@ -3171,6 +3392,16 @@ function renderCardImmersiveArt(t) {
         </g>
       </svg>`;
     }
+    if (kind === 'cn') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <circle cx="164" cy="84" r="46" stroke="${strokeA}" stroke-width="0.95" stroke-dasharray="3 4"/>
+        <path d="M26 132 Q74 86 118 112 T208 98" stroke="${strokeA}" stroke-width="1.15" stroke-linecap="round"/>
+        <path d="M58 140 Q106 106 154 126 T214 118" stroke="${strokeB}" stroke-width="0.9" stroke-linecap="round" opacity="0.78"/>
+        <path d="M126 60 C134 50 150 50 156 58 C164 48 182 52 184 62 C192 62 196 70 186 72 H130" stroke="${strokeA}" stroke-width="0.95" stroke-linecap="round" opacity="0.72"/>
+        <rect x="192" y="114" width="12" height="12" rx="1.5" stroke="${strokeB}" stroke-width="1.1" opacity="0.82"/>
+        <path d="M195 118 H201 V123 H195" stroke="${strokeB}" stroke-width="0.9" opacity="0.82"/>
+      </svg>`;
+    }
     // dream
     return `<svg class="absolute ${pos}" width="215" height="150" viewBox="0 0 215 150" fill="none" style="opacity:${wmOp}">
       <path d="M158 34 A36 36 0 1 0 182 100 A27 27 0 1 1 158 34 Z" stroke="${strokeB}" stroke-width="1.25"/>
@@ -3200,6 +3431,23 @@ function renderCardImmersiveArt(t) {
 function buildEdgeTrimSvg(motif, t, variant) {
   const c1 = t.c || '#60a5fa', c2 = t.a || '#f59e0b', c3 = t.w || '#eab308', c4 = t.g || '#34d399';
   const edge = t.edgeStrong || c1;
+  if (motif === 'cn') {
+    if (variant === 'top') {
+      return `<svg viewBox="0 0 460 22" fill="none">
+        <path d="M22 11 H172 M288 11 H438" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.56"/>
+        <path d="M36 7 H44 V15 H38 V10 H41 M424 7 H416 V15 H422 V10 H419" stroke="${c2}" stroke-width="0.95" opacity="0.64"/>
+        <path d="M180 12 C188 6 198 6 204 10 C212 3 226 3 230 9 C234 3 248 3 256 10 C262 6 272 6 280 12" stroke="${c1}" stroke-width="1.25" stroke-linecap="round" opacity="0.74"/>
+        <path d="M196 14 H264" stroke="${c2}" stroke-width="0.85" stroke-dasharray="3 4" opacity="0.52"/>
+        <rect x="227.2" y="8.2" width="5.6" height="5.6" transform="rotate(45 230 11)" fill="${c2}" opacity="0.86"/>
+        <circle cx="116" cy="11" r="2.2" fill="${c3}" opacity="0.74"/><circle cx="344" cy="11" r="2.2" fill="${c3}" opacity="0.74"/>
+      </svg>`;
+    }
+    return `<svg viewBox="0 0 380 16" fill="none">
+      <path d="M20 8 H144 M236 8 H360" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.50"/>
+      <path d="M152 9 C160 4 170 4 176 8 C184 3 196 3 204 8 C210 4 220 4 228 9" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.68"/>
+      <rect x="187.5" y="5.5" width="5" height="5" transform="rotate(45 190 8)" fill="${c2}" opacity="0.80"/>
+    </svg>`;
+  }
   if (motif === 'cat') {
     if (variant === 'top') {
       return `<svg viewBox="0 0 440 20" fill="none">
@@ -3409,6 +3657,7 @@ function spawnPetBurst(cx, cy, kind, t) {
     totoro:    [['🍀','✦','❀','✧'], [t.g||'#4eab5c', t.c||'#449be0', t.w||'#deb02a']],
     snow:      [['❄','❅','✦','❄'], ['#ffffff', t.c||'#7cc4fa', t.w||'#ffd066']],
     cottage:   [['❄','✦','♡','❅'], [t.w||'#ffd066', '#ffffff', t.a||'#f0756e']],
+    cn:        [['✦','✿','☁','✧'], [t.a||'#c48d29', t.c||'#298270', t.w||'#c7533b']],
   };
   const [glyphs, cols] = palettes[kind] || palettes.star;
   for (let i = 0; i < 4; i++) {
@@ -3490,6 +3739,12 @@ function getPetQuote(motif, kind) {
       L(`雪夜壁炉暖烘烘 ❄ 缓存命中 ${cache}%，省下 $${saved}`, `Cozy fireside glow ❄ ${cache}% hit, $${saved} saved`),
       L(`叮叮雪车准点抵达：已完成 ${calls.toLocaleString()} 次调用 ✦`, `Snow tram right on time: ${calls.toLocaleString()} calls ✦`),
       L(`踏雪飞驰 · 当前输出速率 ${tps} t/s ❅`, `Gliding across fresh snow at ${tps} t/s ❅`),
+    ],
+    cn: [
+      L(`舟行青绿碧波上 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Gliding across emerald mist ✦ ${cache}% hit, $${saved} saved`),
+      L(`落笔生花留白处 ✿ 已稳稳记录 ${calls.toLocaleString()} 次调用`, `Poetic strokes in flow ✿ ${calls.toLocaleString()} calls logged`),
+      L(`行云流水好风色 · 当前输出速率 ${tps} t/s ✧`, `Flowing like ink & clouds · decoding at ${tps} t/s ✧`),
+      L(`印落宣纸见真章 ☁ 本窗口共 ${sess} 条主会话`, `Vermilion seal stamped ☁ ${sess} active sessions charted`),
     ],
   };
   const arr = banks[motif] || banks.cat;
@@ -4017,6 +4272,97 @@ function renderSupportingArt(t) {
     });
   };
 
+  const buildCnGoldFoil = (themeObj) => {
+    // 14 irregular shimmering antique-gold leaf flecks drifting lazily across left & right open corridors (0 Layout)
+    const specs = [
+      [1.8, 10, 18.5,  1.2,  22, 0.72], [4.6,  7, 22.0,  7.4, -18, 0.62],
+      [7.8, 11, 19.6, 13.8,  20, 0.68], [11.2, 8, 24.5,  4.2, -16, 0.56],
+      [2.6,  9, 25.0, 16.5,  18, 0.60], [6.2,  6, 21.2, 10.6, -14, 0.52],
+      [9.6,  8, 23.0, 19.0,  16, 0.58], [86.8, 9, 20.4,  3.5, -20, 0.64],
+      [89.6,11, 17.8,  9.2,  22, 0.74], [92.4, 8, 22.6, 14.8, -18, 0.66],
+      [95.2,10, 19.2,  6.0, -24, 0.72], [97.4, 7, 23.8, 17.2,  16, 0.58],
+      [88.2, 7, 24.8, 12.1, -14, 0.54], [94.0, 9, 21.0,  0.8,  18, 0.66],
+    ];
+    const tint = themeObj && themeObj.id === 'CN5' ? 'opacity:0.86;' : '';
+    return specs.map(([lx, sz, dur, del, dx, op]) => `
+      <span class="cn-foil" style="left:${lx}%;width:${sz}px;height:${sz}px;--cd:${dur}s;--cdl:-${del}s;--cx:${dx}px;--cop:${op};${tint}"><i class="cn-foil-chip"></i></span>
+    `).join('');
+  };
+
+  const buildCnPetals = (themeObj) => {
+    // 12 gentle translucent watercolor petals tinted per theme (CN2 lotus-blush, CN3 peach-pink, CN6 hydrangea-periwinkle)
+    const pal = (themeObj && themeObj.id === 'CN6')
+      ? ['#eef4ff', '#8ea8db', '#5c78b8']
+      : (themeObj && themeObj.id === 'CN3')
+        ? ['#fff0f5', '#f2a2b6', '#cc627c']
+        : ['#fff3f0', '#ea9aa2', '#c45b68'];
+    const specs = [
+      [1.6, 13, 21.0,  2.0,  26, 0.76], [5.4, 10, 24.5,  9.4, -22, 0.66],
+      [8.8, 12, 22.2, 16.0,  24, 0.70], [3.2,  9, 26.0, 12.2, -18, 0.58],
+      [11.0,11, 23.8,  5.8,  20, 0.64], [7.0, 10, 25.4, 19.6, -20, 0.60],
+      [87.4,12, 20.4,  4.2, -26, 0.74], [90.8,14, 19.2, 11.6,  24, 0.78],
+      [93.8,11, 23.0,  7.4, -22, 0.68], [96.6,10, 24.8, 15.8,  18, 0.64],
+      [89.2, 9, 25.6, 18.4, -18, 0.58], [95.0,12, 21.8,  0.9, -20, 0.72],
+    ];
+    return specs.map(([lx, sz, dur, del, dx, op]) => `
+      <span class="cn-petal" style="left:${lx}%;width:${sz}px;height:${Math.round(sz*0.72)}px;--cd:${dur}s;--cdl:-${del}s;--cx:${dx}px;--cop:${op};--p-hi:${pal[0]};--p-col:${pal[1]};--p-edge:${pal[2]};"><i class="cn-petal-shape"></i></span>
+    `).join('');
+  };
+
+  const buildCnInkMist = () => {
+    // CN4 Monochrome Ink: 2 tiny meditative ink-wash cranes gliding serenely across upper sky corridors
+    const cranes = [
+      [92.0, 16, 30, 38,  4.0, -95, 0.44],
+      [14.5, 22, 24, 46, 21.0,  85, 0.36],
+    ];
+    return cranes.map(([lx, ty, sz, dur, del, dx, op]) => `
+      <span class="cn-crane" style="left:${lx}%;top:${ty}%;width:${sz}px;--cd:${dur}s;--cdl:-${del}s;--cx:${dx}px;--cop:${op}">
+        <img src="/assets/cn/stk_crane.webp" alt="" decoding="async" style="width:${sz}px;height:auto;${dx>0?'transform:scaleX(-1);':''}" />
+      </span>`).join('');
+  };
+
+  const buildCnMaple = () => {
+    // CN7 Spring Contour Scroll: 10 delicate vermilion-crimson maple leaves tumbling down outer corridors
+    const specs = [
+      [2.0, 16, 20.5,  1.8,  28, 0.76, '#d64b3a'], [5.8, 13, 24.0,  9.2, -22, 0.66, '#e06d3c'],
+      [9.4, 15, 22.0, 15.6,  24, 0.70, '#c73e32'], [3.6, 12, 26.2, 12.8, -18, 0.58, '#db5a3b'],
+      [87.6,15, 19.6,  4.6, -28, 0.78, '#d64b3a'], [91.2,17, 18.8, 11.4,  26, 0.80, '#c73e32'],
+      [94.4,14, 22.8,  7.2, -24, 0.70, '#e06d3c'], [96.8,13, 25.0, 17.5,  20, 0.62, '#db5a3b'],
+      [89.4,12, 24.4, 19.0, -20, 0.60, '#d64b3a'], [93.0,15, 21.2,  0.8, -22, 0.72, '#c73e32'],
+    ];
+    return specs.map(([lx, sz, dur, del, dx, op, col]) => `
+      <span class="cn-maple" style="left:${lx}%;width:${sz}px;height:${sz}px;--cd:${dur}s;--cdl:-${del}s;--cx:${dx}px;--cop:${op}">
+        <svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none">
+          <path d="M12 2 L14.2 8.2 L20.5 6.8 L16.2 11.6 L21.5 14.5 L15.2 15.6 L14.8 19 L12 16.5 L9.2 19 L8.8 15.6 L2.5 14.5 L7.8 11.6 L3.5 6.8 L9.8 8.2 Z" fill="${col}" opacity="0.92"/>
+          <path d="M12 16.5 V22.5" stroke="${col}" stroke-width="1.2" stroke-linecap="round" opacity="0.82"/>
+        </svg>
+      </span>`).join('');
+  };
+
+  const buildCnOsmanthus = () => {
+    // CN8 Porcelain Indigo Night: 16 luminous tiny pale-gold 4-petal osmanthus blossoms & firefly gold dust
+    const specs = [
+      [1.8, 11, 21.0,  1.5, -22, 0.84], [4.8,  8, 24.5,  8.2,  18, 0.70],
+      [8.2, 10, 22.4, 14.6, -20, 0.78], [11.6, 7, 26.0,  4.8,  16, 0.62],
+      [2.8,  9, 25.2, 17.8, -16, 0.68], [6.4,  7, 23.0, 11.4,  18, 0.64],
+      [9.8, 10, 20.6, 19.2, -18, 0.74], [86.4,10, 21.8,  3.2, -22, 0.80],
+      [89.2,12, 19.0,  9.8,  20, 0.88], [92.0, 9, 23.4, 15.2, -24, 0.78],
+      [94.8,11, 20.2,  6.4, -20, 0.84], [97.2, 8, 24.8, 18.0,  16, 0.68],
+      [87.8, 8, 25.6, 12.6, -16, 0.66], [90.6,10, 22.0,  0.6,  18, 0.82],
+      [93.6, 7, 24.0,  5.0, -14, 0.64], [96.0,10, 21.4, 13.8, -18, 0.76],
+    ];
+    return specs.map(([lx, sz, dur, del, dx, op]) => `
+      <span class="cn-osmanthus" style="left:${lx}%;width:${sz}px;height:${sz}px;--cd:${dur}s;--cdl:-${del}s;--cx:${dx}px;--cop:${op}">
+        <svg viewBox="0 0 16 16" width="${sz}" height="${sz}" fill="none">
+          <circle cx="8" cy="4.2" r="2.2" fill="#fce49c" opacity="0.92"/>
+          <circle cx="8" cy="11.8" r="2.2" fill="#f5cc6b" opacity="0.90"/>
+          <circle cx="4.2" cy="8" r="2.2" fill="#f5cc6b" opacity="0.90"/>
+          <circle cx="11.8" cy="8" r="2.2" fill="#fce49c" opacity="0.92"/>
+          <circle cx="8" cy="8" r="1.4" fill="#fff9e0"/>
+        </svg>
+      </span>`).join('');
+  };
+
   if (t.custom) {
     setAmbientBackdrop(t.bgUrl || '', t.bgOverlays || null);
     if (t.effect === 'snow') {
@@ -4046,6 +4392,16 @@ function renderSupportingArt(t) {
       if (ambFx) ambFx.innerHTML = buildCatFeathers();
     } else if (t.effect === 'stars') {
       if (ambFx) ambFx.innerHTML = buildCustomStars(t);
+    } else if (t.effect === 'goldfoil') {
+      if (ambFx) ambFx.innerHTML = buildCnGoldFoil(t);
+    } else if (t.effect === 'petals') {
+      if (ambFx) ambFx.innerHTML = buildCnPetals(t);
+    } else if (t.effect === 'inkmist') {
+      if (ambFx) ambFx.innerHTML = buildCnInkMist();
+    } else if (t.effect === 'maple') {
+      if (ambFx) ambFx.innerHTML = buildCnMaple();
+    } else if (t.effect === 'osmanthus') {
+      if (ambFx) ambFx.innerHTML = buildCnOsmanthus();
     }
     const slotMap = { qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid };
     const inlineSlots = new Set(['mo', 'actMid', 'ovMid', 'modMid', 'sessMid']);
@@ -4113,8 +4469,8 @@ function renderSupportingArt(t) {
     return;
   }
 
-  // Full-bleed scenic painting backdrop matched to this Art Theme (reuses persistent <img> + decode cache!)
-  setAmbientBackdrop(BG[t.art] || '', t.bgOverlays || null);
+  // Full-bleed scenic painting backdrop matched to this Art/Chinese Theme (lazy WebP URL or inlined BG + decode cache!)
+  setAmbientBackdrop(t.bgUrl || BG[t.art] || '', t.bgOverlays || null);
 
   if (t.art === 'cat') {
     // A1 Sketchbook Cat: breathable layout + 3 living cat heroes + gliding margin feathers + interactive top-left cat wand
@@ -4353,6 +4709,36 @@ function renderSupportingArt(t) {
     if (ovMid) ovMid.innerHTML = midStickerImg(ART.wn_cottage, 28, '');
     if (modMid) modMid.innerHTML = midStickerImg(ART.wn_tram, 28, '', 'transform:scaleX(-1);');
     _dynArtSlots.sessFoot = midStickerImg(ART.wn_bough, 30, '', 'transform:scaleX(-1);');
+  }
+  else if (String(t.art).startsWith('cn')) {
+    const u = k => `/assets/cn/${k}.webp`;
+    if (t.effect === 'goldfoil' && ambFx) ambFx.innerHTML = buildCnGoldFoil(t);
+    else if (t.effect === 'petals' && ambFx) ambFx.innerHTML = buildCnPetals(t);
+    else if (t.effect === 'inkmist' && ambFx) ambFx.innerHTML = buildCnInkMist();
+    else if (t.effect === 'maple' && ambFx) ambFx.innerHTML = buildCnMaple();
+    else if (t.effect === 'osmanthus' && ambFx) ambFx.innerHTML = buildCnOsmanthus();
+
+    const cnLayouts = {
+      cn1: { qo: ['stk_cloud_teal', 32], ac: ['stk_boat', 26], ov: ['stk_pavilion', 44], pl: ['stk_mountain', 40], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_fan', 42], ovM: ['stk_boat', 22], modM: ['stk_cloud_teal', 24], foot: ['stk_mountain', 28] },
+      cn2: { qo: ['stk_cloud_peach', 32], ac: ['stk_lotus_jade', 34], ov: ['stk_lotus_pink', 40], pl: ['stk_koi', 42], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_fan', 42], ovM: ['stk_lotus_pink', 24], modM: ['stk_cloud_peach', 24], foot: ['stk_lotus_jade', 26] },
+      cn3: { qo: ['stk_cloud_peach', 32], ac: ['stk_butterfly', 32], ov: ['stk_pavilion', 44], pl: ['stk_plum', 44], mo: ['stk_seal', 24], dg: ['stk_lotus_pink', 32], se: ['stk_fan', 42], ovM: ['stk_butterfly', 24], modM: ['stk_cloud_peach', 24], foot: ['stk_plum', 28] },
+      cn4: { qo: ['stk_boat', 26], ac: ['stk_bamboo', 36], ov: ['stk_crane', 42], pl: ['stk_pavilion', 42], mo: ['stk_seal', 24], dg: ['stk_fan', 38], se: ['stk_bamboo', 40], ovM: ['stk_boat', 22], modM: ['stk_seal', 22], foot: ['stk_crane', 28] },
+      cn5: { qo: ['stk_cloud_teal', 32], ac: ['stk_lotus_jade', 34], ov: ['stk_crane', 42], pl: ['stk_fan', 44], mo: ['stk_gourd', 28], dg: ['stk_mountain', 34], se: ['stk_bamboo', 40], ovM: ['stk_cloud_teal', 24], modM: ['stk_lotus_jade', 24], foot: ['stk_fan', 28] },
+      cn6: { qo: ['stk_cloud_teal', 32], ac: ['stk_butterfly', 32], ov: ['stk_pavilion', 44], pl: ['stk_wave', 42], mo: ['stk_gourd', 28], dg: ['stk_fan', 38], se: ['stk_crane', 42], ovM: ['stk_wave', 26], modM: ['stk_cloud_teal', 24], foot: ['stk_pavilion', 28] },
+      cn7: { qo: ['stk_cloud_teal', 32], ac: ['stk_bamboo', 36], ov: ['stk_maple', 42], pl: ['stk_mountain', 42], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_koi', 42], ovM: ['stk_maple', 26], modM: ['stk_mountain', 26], foot: ['stk_bamboo', 28] },
+      cn8: { qo: ['stk_n_cloud', 34], ac: ['stk_n_moon', 36], ov: ['stk_n_lantern', 46], pl: ['stk_n_wave', 42], mo: ['stk_n_osmanthus', 28], dg: ['stk_n_koi', 42], se: ['stk_n_osmanthus', 42], ovM: ['stk_n_cloud', 24], modM: ['stk_n_moon', 26], foot: ['stk_n_wave', 28] },
+    };
+    const Lc = cnLayouts[t.art] || cnLayouts.cn1;
+    qo.innerHTML = `<img src="${u(Lc.qo[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-${Math.round(Lc.qo[1]*0.65)}px;left:20%;height:${Lc.qo[1]}px;" />`;
+    ac.innerHTML = `<img src="${u(Lc.ac[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ac[1]*0.68)}px;left:56%;height:${Lc.ac[1]}px;" />`;
+    ov.innerHTML = `<img src="${u(Lc.ov[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ov[1]*0.72)}px;left:72%;height:${Lc.ov[1]}px;transform:translateX(-50%);" />`;
+    pl.innerHTML = `<img src="${u(Lc.pl[0])}" alt="" decoding="async" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.pl[1]*0.68)}px;height:${Lc.pl[1]}px;" />`;
+    mo.innerHTML = `<img src="${u(Lc.mo[0])}" alt="" decoding="async" class="w-auto object-contain" style="height:${Lc.mo[1]}px;" />`;
+    dg.innerHTML = `<img src="${u(Lc.dg[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-13px;left:74%;height:${Lc.dg[1]}px;transform:translateX(-50%);" />`;
+    se.innerHTML = `<img src="${u(Lc.se[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.se[1]*0.68)}px;left:36%;height:${Lc.se[1]}px;transform:translateX(-50%);" />`;
+    if (ovMid) ovMid.innerHTML = midStickerImg(u(Lc.ovM[0]), Lc.ovM[1], 'cn');
+    if (modMid) modMid.innerHTML = midStickerImg(u(Lc.modM[0]), Lc.modM[1], '');
+    _dynArtSlots.sessFoot = midStickerImg(u(Lc.foot[0]), Lc.foot[1], '');
   }
   populateEmptyHeaderMotifs(t);
   syncDynamicArtSlots();
