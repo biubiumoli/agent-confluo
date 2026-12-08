@@ -2845,7 +2845,7 @@ function setAmbientBackdrop(src, overlays = null) {
 
 function resolveThemeMotif(t) {
   if (!t || !t.art) return '';
-  if (!t.custom) return String(t.art).startsWith('cn') ? 'cn' : t.art;
+  if (!t.custom) return t.art;
   if (t.motif) return t.motif;
   if (t.id === 'A5') return 'prince';
   if (t.id === 'A9') return 'totoro';
@@ -2855,7 +2855,11 @@ function resolveThemeMotif(t) {
   if (t.effect === 'butterflies') return 'forest';
   if (t.effect === 'feathers') return 'cat';
   if (t.effect === 'stars') return 'prince';
-  if (['goldfoil', 'petals', 'inkmist', 'maple', 'osmanthus'].includes(t.effect)) return 'cn';
+  if (t.effect === 'goldfoil') return 'cn1';
+  if (t.effect === 'petals') return 'cn2';
+  if (t.effect === 'inkmist') return 'cn4';
+  if (t.effect === 'maple') return 'cn7';
+  if (t.effect === 'osmanthus') return 'cn8';
   return 'pastel';
 }
 
@@ -3019,30 +3023,85 @@ function buildLinearMotifSvg(motif, t, variant) {
     </svg>`;
   }
 
-  if (motif === 'cn') {
-    const cloud = (cx, cy, sc = 1, col = c1) => `<path d="M${cx-10*sc} ${cy+1.5*sc} C${cx-9*sc} ${cy-3*sc} ${cx-4*sc} ${cy-3*sc} ${cx-2.5*sc} ${cy-1*sc} C${cx-1*sc} ${cy-4.5*sc} ${cx+4.5*sc} ${cy-4.5*sc} ${cx+6*sc} ${cy-0.5*sc} C${cx+9*sc} ${cy-1.5*sc} ${cx+11*sc} ${cy+1.5*sc} ${cx+7.5*sc} ${cy+2.5*sc} H${cx-8*sc}" stroke="${col}" stroke-width="1" stroke-linecap="round" opacity="0.62"/>`;
-    if (variant === 'a') {
-      return `<svg width="214" height="18" viewBox="0 0 214 18" fill="none">
-        <path d="M10 9 H68 M146 9 H204" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.46"/>
-        <path d="M22 6 H28 V12 H22 M192 6 H186 V12 H192" stroke="${c2}" stroke-width="0.85" opacity="0.54"/>
-        ${cloud(107, 9.5, 1.05, c1)}
-        <rect x="76" y="7" width="4" height="4" transform="rotate(45 78 9)" fill="${c2}" opacity="0.78"/>
-        <rect x="134" y="7" width="4" height="4" transform="rotate(45 136 9)" fill="${c2}" opacity="0.78"/>
+  if (motif === 'cn' || String(motif).startsWith('cn')) {
+    const ck = motif === 'cn' ? 'cn1' : motif;
+    const isWing = variant === 'wing';
+    const w = variant === 'a' ? 214 : isWing ? 122 : 160;
+    const cls = isWing ? ' class="art-wing-svg"' : '';
+    const mid = w / 2;
+    if (ck === 'cn1') {
+      // Emerald Gold-Foil: undulating layered mountain ridge + scattered antique gold-leaf diamonds
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M10 12 Q${w*0.24} 6 ${w*0.38} 10 Q${mid} 3 ${w*0.64} 10 Q${w*0.78} 6 ${w-10} 12" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.55"/>
+        <path d="M24 13 Q${mid} 8 ${w-24} 13" stroke="${c4}" stroke-width="0.75" stroke-dasharray="3 4" opacity="0.42"/>
+        <rect x="${mid-2.2}" y="2.2" width="4.4" height="4.4" transform="rotate(45 ${mid} 4.4)" fill="${c2}" opacity="0.86"/>
+        <rect x="${w*0.26}" y="7.5" width="3" height="3" transform="rotate(45 ${w*0.26+1.5} 9)" fill="${c2}" opacity="0.70"/>
+        <rect x="${w*0.72}" y="7.5" width="3" height="3" transform="rotate(45 ${w*0.72+1.5} 9)" fill="${c2}" opacity="0.70"/>
       </svg>`;
     }
-    if (variant === 'wing') {
-      return `<svg class="art-wing-svg" width="122" height="16" viewBox="0 0 122 16" fill="none">
-        <path d="M8 8 H42 M74 8 H114" stroke="${c1}" stroke-width="0.9" stroke-linecap="round" opacity="0.48"/>
-        ${cloud(58, 8.5, 0.9, c1)}
-        <circle cx="14" cy="8" r="1.7" fill="${c2}" opacity="0.72"/>
-        <circle cx="108" cy="8" r="1.7" fill="${c3}" opacity="0.68"/>
+    if (ck === 'cn2') {
+      // Splashed Ink Lotus: graceful lotus stem arc + blooming 3-petal lotus bud + dew dots
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M12 10 Q${w*0.32} 5 ${mid} 10 T${w-12} 9" stroke="${c4}" stroke-width="1" stroke-linecap="round" opacity="0.52"/>
+        <path d="M${mid} 3.5 C${mid-3} 7 ${mid-2.5} 10.5 ${mid} 11 C${mid+2.5} 10.5 ${mid+3} 7 ${mid} 3.5 Z" fill="${c2}" opacity="0.78"/>
+        <path d="M${mid} 10.5 C${mid-6.5} 9.5 ${mid-7.5} 6.2 ${mid-4.5} 5.2 C${mid-2.5} 6.5 ${mid-1} 8.8 ${mid} 10.5 Z" fill="${c2}" opacity="0.52"/>
+        <path d="M${mid} 10.5 C${mid+6.5} 9.5 ${mid+7.5} 6.2 ${mid+4.5} 5.2 C${mid+2.5} 6.5 ${mid+1} 8.8 ${mid} 10.5 Z" fill="${c2}" opacity="0.52"/>
+        <circle cx="${w*0.22}" cy="8.5" r="1.6" fill="${c1}" opacity="0.58"/><circle cx="${w*0.78}" cy="8.5" r="1.6" fill="${c3}" opacity="0.62"/>
       </svg>`;
     }
-    return `<svg width="160" height="16" viewBox="0 0 160 16" fill="none">
-      <path d="M12 8 H58 M102 8 H148" stroke="${c1}" stroke-width="0.9" stroke-linecap="round" opacity="0.46"/>
-      ${cloud(80, 8.5, 0.95, c1)}
-      <rect x="26" y="6.2" width="3.6" height="3.6" transform="rotate(45 27.8 8)" fill="${c2}" opacity="0.72"/>
-      <rect x="130" y="6.2" width="3.6" height="3.6" transform="rotate(45 131.8 8)" fill="${c2}" opacity="0.72"/>
+    if (ck === 'cn3') {
+      // Peach Pavilion: slender curving peach twig + blush 5-petal blossom + warm lantern dot
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M10 10 C${w*0.28} 6 ${w*0.42} 12 ${mid} 8 C${w*0.62} 5 ${w*0.78} 11 ${w-10} 8" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.48"/>
+        <g transform="translate(${mid},8)" fill="${c2}" opacity="0.80">
+          <circle cx="0" cy="-3.2" r="1.8"/><circle cx="3" cy="-1" r="1.8"/><circle cx="1.9" cy="2.6" r="1.8"/><circle cx="-1.9" cy="2.6" r="1.8"/><circle cx="-3" cy="-1" r="1.8"/>
+          <circle cx="0" cy="0" r="1.2" fill="${c3}"/>
+        </g>
+        <circle cx="${w*0.24}" cy="8.5" r="2" fill="${c2}" opacity="0.55"/><circle cx="${w*0.76}" cy="8" r="2" fill="${c2}" opacity="0.55"/>
+      </svg>`;
+    }
+    if (ck === 'cn4') {
+      // Monochrome Ink: minimalist broken pine-soot brush stroke + tiny soaring crane V + vermilion dot
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M12 9.5 Q${w*0.30} 8 ${w*0.43} 9.5 M${w*0.58} 9.2 Q${w*0.74} 10.5 ${w-12} 8.8" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.54"/>
+        <path d="M${mid-6} 7.5 Q${mid-2.5} 4.2 ${mid} 7.2 Q${mid+2.5} 4.2 ${mid+6} 7.5" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.72"/>
+        <rect x="${w*0.22}" y="7.5" width="3.2" height="3.2" rx="0.5" fill="${c2}" opacity="0.82"/>
+      </svg>`;
+    }
+    if (ck === 'cn5') {
+      // Jade Silk Moon: ethereal double translucent silk wave + hollow pale moon ring + hairline gold dot
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M10 10 C${w*0.26} 4 ${w*0.40} 13 ${mid} 8 C${w*0.60} 3 ${w*0.76} 12 ${w-10} 7" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.58"/>
+        <path d="M16 11.5 C${w*0.30} 7 ${w*0.44} 14 ${mid} 9.5 C${w*0.64} 5 ${w*0.78} 13 ${w-16} 9" stroke="${c2}" stroke-width="0.65" stroke-linecap="round" opacity="0.55"/>
+        <circle cx="${mid}" cy="8" r="4.6" stroke="${c1}" stroke-width="0.95" opacity="0.72"/>
+        <circle cx="${mid+4.6}" cy="6.2" r="1.3" fill="${c2}" opacity="0.88"/>
+      </svg>`;
+    }
+    if (ck === 'cn6') {
+      // Misty Indigo Pavilion: Song carved marble balustrade fretwork + misty periwinkle blossom dots
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M12 8 H${mid-18} M${mid+18} 8 H${w-12}" stroke="${c1}" stroke-width="0.9" opacity="0.46"/>
+        <path d="M${mid-16} 5 H${mid-6} V11 H${mid+6} V5 H${mid+16}" stroke="${c1}" stroke-width="1" opacity="0.64"/>
+        <rect x="${mid-2.5}" y="5.5" width="5" height="5" stroke="${c2}" stroke-width="0.9" opacity="0.74"/>
+        <circle cx="${w*0.20}" cy="8" r="2" fill="${c1}" opacity="0.54"/><circle cx="${w*0.80}" cy="8" r="2" fill="${c1}" opacity="0.54"/>
+      </svg>`;
+    }
+    if (ck === 'cn7') {
+      // Spring Contour Scroll: modern nested topographic contour mountain arcs + crimson maple diamonds
+      return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+        <path d="M10 12 Q${w*0.26} 5 ${w*0.40} 11 Q${mid} 3 ${w*0.62} 11 Q${w*0.76} 6 ${w-10} 12" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.62"/>
+        <path d="M22 13 Q${mid} 6.5 ${w-22} 13" stroke="${c4}" stroke-width="0.8" stroke-linecap="round" opacity="0.48"/>
+        <rect x="${mid-2.1}" y="2.8" width="4.2" height="4.2" transform="rotate(45 ${mid} 4.9)" fill="${c2}" opacity="0.88"/>
+        <rect x="${w*0.24}" y="7.8" width="2.8" height="2.8" transform="rotate(45 ${w*0.24+1.4} 9.2)" fill="${c2}" opacity="0.72"/>
+      </svg>`;
+    }
+    // cn8: Porcelain Indigo Night — curling seigaiha scallops + luminous 4-petal golden osmanthus
+    return `<svg${cls} width="${w}" height="16" viewBox="0 0 ${w} 16" fill="none">
+      <path d="M12 11 Q${w*0.22} 5 ${w*0.32} 11 Q${w*0.42} 5 ${mid} 11 Q${w*0.58} 5 ${w*0.68} 11 Q${w*0.78} 5 ${w-12} 11" stroke="${c1}" stroke-width="1" stroke-linecap="round" opacity="0.56"/>
+      <g transform="translate(${mid},6.5)" fill="${c2}" opacity="0.92">
+        <circle cx="0" cy="-2.2" r="1.4"/><circle cx="0" cy="2.2" r="1.4"/><circle cx="-2.2" cy="0" r="1.4"/><circle cx="2.2" cy="0" r="1.4"/>
+      </g>
+      <circle cx="${w*0.22}" cy="7.5" r="1.5" fill="${c2}" opacity="0.72"/><circle cx="${w*0.78}" cy="7.5" r="1.5" fill="${c2}" opacity="0.72"/>
     </svg>`;
   }
 
@@ -3251,12 +3310,12 @@ function renderCardImmersiveArt(t) {
   const customSt = (t.custom && t.stickers) ? Object.values(t.stickers).flat().map(x => x && x.src).filter(Boolean) : [];
   const cnStampsById = {
     CN1: ['/assets/cn/stk_cn1_peak.webp', '/assets/cn/stk_cloud_teal.webp'],
-    CN2: ['/assets/cn/stk_lotus_pink.webp', '/assets/cn/stk_cn2_pod.webp'],
-    CN3: ['/assets/cn/stk_plum.webp', '/assets/cn/stk_butterfly.webp'],
-    CN4: ['/assets/cn/stk_crane.webp', '/assets/cn/stk_cn4_peak.webp'],
-    CN5: ['/assets/cn/stk_cn5_peak.webp', '/assets/cn/stk_cn5_veil.webp'],
-    CN6: ['/assets/cn/stk_cn6_branch.webp', '/assets/cn/stk_cn6_cloud.webp'],
-    CN7: ['/assets/cn/stk_maple.webp', '/assets/cn/stk_cn7_peak.webp'],
+    CN2: ['/assets/cn/stk_cn2_leaf.webp', '/assets/cn/stk_lotus_pink.webp'],
+    CN3: ['/assets/cn/stk_cn3_blossom.webp', '/assets/cn/stk_butterfly.webp'],
+    CN4: ['/assets/cn/stk_crane.webp', '/assets/cn/stk_cn4_pine.webp'],
+    CN5: ['/assets/cn/stk_cn5_moon.webp', '/assets/cn/stk_cn5_veil.webp'],
+    CN6: ['/assets/cn/stk_cn6_branch.webp', '/assets/cn/stk_cn6_bridge.webp'],
+    CN7: ['/assets/cn/stk_maple.webp', '/assets/cn/stk_cn7_pine.webp'],
     CN8: ['/assets/cn/stk_n_cloud.webp', '/assets/cn/stk_n_moon.webp'],
   };
   const stampByMotif = {
@@ -3272,7 +3331,7 @@ function renderCardImmersiveArt(t) {
     winter: [ART.wn_tree, ART.wn_cottage],
     cn: cnStampsById[t.id] || [customSt[0], customSt[1]],
   };
-  const [stA, stB] = stampByMotif[motif] || [];
+  const [stA, stB] = (String(motif).startsWith('cn') ? cnStampsById[t.id] : stampByMotif[motif]) || [customSt[0], customSt[1]];
   const ghostImg = (src, posCss, h) => src
     ? `<img src="${src}" alt="" class="absolute w-auto object-contain" style="${posCss};height:${h}px;opacity:${imgOp};filter:saturate(0.75);" />`
     : '';
@@ -3289,6 +3348,14 @@ function renderCardImmersiveArt(t) {
     dream: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><path d="M9.5 2.5 A4.2 4.2 0 1 0 9.5 9.8 A3.2 3.2 0 1 1 9.5 2.5 Z" fill="${c2}" opacity="0.82"/><path d="M18 2.5 L18.8 5.2 L21.5 6 L18.8 6.8 L18 9.5 L17.2 6.8 L14.5 6 L17.2 5.2 Z" fill="${c1}" opacity="0.75"/></svg>`,
     totoro: `<svg width="28" height="12" viewBox="0 0 28 12" fill="none"><circle cx="7" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="10.2" cy="4.8" r="2.1" fill="${c4}" opacity="0.68"/><circle cx="8.6" cy="7.4" r="2.1" fill="${c4}" opacity="0.68"/><path d="M14 6.5 Q19 3.5 25 6" stroke="${c1}" stroke-width="1" stroke-dasharray="2 2.5" stroke-linecap="round" opacity="0.65"/></svg>`,
     winter: `<svg width="26" height="12" viewBox="0 0 26 12" fill="none"><g stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.78"><line x1="7" y1="1.8" x2="7" y2="10.2"/><line x1="3.4" y1="3.9" x2="10.6" y2="8.1"/><line x1="10.6" y1="3.9" x2="3.4" y2="8.1"/></g><circle cx="17" cy="6" r="1.6" fill="${c3}" opacity="0.78"/><circle cx="22" cy="6" r="1" fill="#ffffff" opacity="0.7"/></svg>`,
+    cn1: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 9.5 L8.5 3.5 L14 8 L19.5 4.5 L26 9.5" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/><rect x="12.5" y="1.4" width="3" height="3" transform="rotate(45 14 2.9)" fill="${c2}" opacity="0.88"/></svg>`,
+    cn2: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M12 2.5 C9.5 5.5 9.8 8.8 12 9.5 C14.2 8.8 14.5 5.5 12 2.5 Z" fill="${c2}" opacity="0.74"/><path d="M12 9 C7 8.5 5.5 5.8 7.5 4.8 C9.5 5.5 10.8 7.5 12 9 Z" fill="${c2}" opacity="0.50"/><path d="M12 9 C17 8.5 18.5 5.8 16.5 4.8 C14.5 5.5 13.2 7.5 12 9 Z" fill="${c2}" opacity="0.50"/><path d="M19 8.5 Q23 6 28 8" stroke="${c4}" stroke-width="1" stroke-linecap="round" opacity="0.62"/></svg>`,
+    cn3: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 8.5 Q10 4.5 22 7.5" stroke="${c1}" stroke-width="1" stroke-linecap="round" opacity="0.52"/><g transform="translate(15,6)" fill="${c2}" opacity="0.78"><circle cx="0" cy="-2.4" r="1.4"/><circle cx="2.3" cy="-0.7" r="1.4"/><circle cx="1.4" cy="2" r="1.4"/><circle cx="-1.4" cy="2" r="1.4"/><circle cx="-2.3" cy="-0.7" r="1.4"/><circle cx="0" cy="0" r="1" fill="${c3}"/></g></svg>`,
+    cn4: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M3 8 Q7.5 3.5 11.5 7.5 Q15 4 19 7.5" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/><rect x="23" y="4.5" width="4" height="4" rx="0.6" fill="${c2}" opacity="0.82"/></svg>`,
+    cn5: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><circle cx="10" cy="6" r="3.8" stroke="${c1}" stroke-width="1" opacity="0.72"/><path d="M4 8.2 C10 10.5 18 3.5 27 6.8" stroke="${c2}" stroke-width="0.95" stroke-linecap="round" opacity="0.74"/></svg>`,
+    cn6: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M3 9.5 Q12 2.5 21 9.5 M5 9.5 H19" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.70"/><rect x="23" y="4.8" width="3.5" height="3.5" stroke="${c2}" stroke-width="0.95" opacity="0.74"/></svg>`,
+    cn7: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 9.5 Q11 2 20 9.5 M6 9.5 Q11 5.5 16 9.5" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.70"/><rect x="23" y="4.2" width="3.6" height="3.6" transform="rotate(45 24.8 6)" fill="${c2}" opacity="0.86"/></svg>`,
+    cn8: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 8.5 Q6 3.5 10 8.5 Q14 3.5 18 8.5" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.74"/><g transform="translate(24,6)" fill="${c2}" opacity="0.90"><circle cx="0" cy="-2" r="1.2"/><circle cx="0" cy="2" r="1.2"/><circle cx="-2" cy="0" r="1.2"/><circle cx="2" cy="0" r="1.2"/></g></svg>`,
     cn: `<svg width="30" height="12" viewBox="0 0 30 12" fill="none"><path d="M2 7.5 H11 C13 7.5 14 4 16.5 4 C19 4 20 6.8 18.5 7.5 C20.5 7.5 22 5 24.5 5.5 C26.5 6 26.8 8.5 24 8.8 H13.5" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.72"/><rect x="4" y="5.6" width="3.2" height="3.2" transform="rotate(45 5.6 7.2)" fill="${c2}" opacity="0.82"/></svg>`,
   };
   const dSvg = divMap[motif] || divMap.pastel;
@@ -3392,14 +3459,65 @@ function renderCardImmersiveArt(t) {
         </g>
       </svg>`;
     }
-    if (kind === 'cn') {
+    if (kind === 'cn1' || kind === 'cn') {
       return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <circle cx="164" cy="84" r="46" stroke="${strokeA}" stroke-width="0.95" stroke-dasharray="3 4"/>
-        <path d="M26 132 Q74 86 118 112 T208 98" stroke="${strokeA}" stroke-width="1.15" stroke-linecap="round"/>
-        <path d="M58 140 Q106 106 154 126 T214 118" stroke="${strokeB}" stroke-width="0.9" stroke-linecap="round" opacity="0.78"/>
-        <path d="M126 60 C134 50 150 50 156 58 C164 48 182 52 184 62 C192 62 196 70 186 72 H130" stroke="${strokeA}" stroke-width="0.95" stroke-linecap="round" opacity="0.72"/>
-        <rect x="192" y="114" width="12" height="12" rx="1.5" stroke="${strokeB}" stroke-width="1.1" opacity="0.82"/>
-        <path d="M195 118 H201 V123 H195" stroke="${strokeB}" stroke-width="0.9" opacity="0.82"/>
+        <path d="M22 132 Q74 68 124 106 Q162 56 212 96" stroke="${strokeA}" stroke-width="1.2" stroke-linecap="round"/>
+        <path d="M52 140 Q112 92 162 124 T214 114" stroke="${strokeB}" stroke-width="0.9" stroke-linecap="round" opacity="0.78"/>
+        <path d="M40 138 H118 M62 144 H144" stroke="${strokeA}" stroke-width="0.75" stroke-dasharray="6 5" opacity="0.55"/>
+        <rect x="158" y="62" width="6" height="6" transform="rotate(45 161 65)" fill="${strokeB}" opacity="0.8"/>
+      </svg>`;
+    }
+    if (kind === 'cn2') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <ellipse cx="164" cy="118" rx="64" ry="30" stroke="${strokeA}" stroke-width="1.05"/>
+        <path d="M164 118 L112 104 M164 118 L136 92 M164 118 L168 88 M164 118 L206 100 M164 118 L216 122" stroke="${strokeA}" stroke-width="0.8" opacity="0.65"/>
+        <ellipse cx="78" cy="128" rx="40" ry="12" stroke="${strokeB}" stroke-width="0.85" stroke-dasharray="4 4" opacity="0.7"/>
+        <ellipse cx="78" cy="128" rx="22" ry="6" stroke="${strokeB}" stroke-width="0.7" opacity="0.55"/>
+      </svg>`;
+    }
+    if (kind === 'cn3') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M116 74 Q162 62 208 74 M126 60 Q162 46 198 60 M138 74 V116 M186 74 V116" stroke="${strokeA}" stroke-width="1.05" stroke-linecap="round"/>
+        <path d="M24 134 C68 104 98 92 148 54" stroke="${strokeB}" stroke-width="1.05" stroke-linecap="round" opacity="0.78"/>
+        <circle cx="94" cy="88" r="6" stroke="${strokeB}" stroke-width="0.9" opacity="0.7"/><circle cx="128" cy="66" r="5" stroke="${strokeB}" stroke-width="0.9" opacity="0.7"/>
+      </svg>`;
+    }
+    if (kind === 'cn4') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M28 138 Q86 64 146 112 M104 128 Q154 74 210 108" stroke="${strokeA}" stroke-width="1.35" stroke-linecap="round"/>
+        <path d="M132 48 Q140 38 148 46 Q156 38 164 48" stroke="${strokeA}" stroke-width="1" stroke-linecap="round" opacity="0.75"/>
+        <rect x="186" y="114" width="14" height="14" rx="1.5" stroke="${strokeB}" stroke-width="1.2"/>
+        <path d="M190 118 H196 V124 H190" stroke="${strokeB}" stroke-width="0.9"/>
+      </svg>`;
+    }
+    if (kind === 'cn5') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <circle cx="158" cy="76" r="46" stroke="${strokeA}" stroke-width="1"/>
+        <circle cx="158" cy="76" r="56" stroke="${strokeB}" stroke-width="0.75" stroke-dasharray="4 5" opacity="0.72"/>
+        <path d="M18 122 C74 88 128 134 212 94" stroke="${strokeA}" stroke-width="1.15" stroke-linecap="round"/>
+        <path d="M32 132 C88 100 142 142 214 108" stroke="${strokeB}" stroke-width="0.8" stroke-linecap="round" opacity="0.72"/>
+      </svg>`;
+    }
+    if (kind === 'cn6') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <polygon points="148,34 180,34 202,56 202,88 180,110 148,110 126,88 126,56" stroke="${strokeA}" stroke-width="1.05"/>
+        <path d="M126 72 H202 M164 34 V110 M138 46 L190 98 M190 46 L138 98" stroke="${strokeA}" stroke-width="0.7" opacity="0.58"/>
+        <path d="M26 134 Q78 96 130 134 M34 134 H122" stroke="${strokeB}" stroke-width="1" stroke-linecap="round" opacity="0.78"/>
+      </svg>`;
+    }
+    if (kind === 'cn7') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M18 138 Q92 48 166 138 M42 138 Q92 76 142 138 M66 138 Q92 104 118 138" stroke="${strokeA}" stroke-width="1.05" stroke-linecap="round"/>
+        <path d="M116 138 Q166 74 216 138 M136 138 Q166 96 196 138" stroke="${strokeA}" stroke-width="0.95" stroke-linecap="round" opacity="0.78"/>
+        <rect x="163" y="68" width="6" height="6" transform="rotate(45 166 71)" fill="${strokeB}" opacity="0.82"/>
+      </svg>`;
+    }
+    if (kind === 'cn8') {
+      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
+        <path d="M112 142 A36 36 0 0 1 184 142 M122 142 A26 26 0 0 1 174 142 M132 142 A16 16 0 0 1 164 142" stroke="${strokeA}" stroke-width="1"/>
+        <path d="M56 142 A36 36 0 0 1 128 142 M66 142 A26 26 0 0 1 118 142 M76 142 A16 16 0 0 1 108 142" stroke="${strokeA}" stroke-width="0.95" opacity="0.75"/>
+        <circle cx="174" cy="54" r="24" stroke="${strokeB}" stroke-width="1" stroke-dasharray="3 4"/>
+        <circle cx="144" cy="64" r="2.2" fill="${strokeB}"/><circle cx="194" cy="76" r="2" fill="${strokeB}"/>
       </svg>`;
     }
     // dream
@@ -3431,21 +3549,135 @@ function renderCardImmersiveArt(t) {
 function buildEdgeTrimSvg(motif, t, variant) {
   const c1 = t.c || '#60a5fa', c2 = t.a || '#f59e0b', c3 = t.w || '#eab308', c4 = t.g || '#34d399';
   const edge = t.edgeStrong || c1;
-  if (motif === 'cn') {
+  if (motif === 'cn' || String(motif).startsWith('cn')) {
+    const ck = motif === 'cn' ? 'cn1' : motif;
+    if (ck === 'cn1') {
+      // Emerald Gold-Foil: undulating layered mountain ridge + scattered antique gold-leaf diamond flecks
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M18 16 Q72 8 118 14 Q168 5 212 13 Q230 3 252 13 Q298 6 346 14 Q396 8 442 16" stroke="${c1}" stroke-width="1.2" stroke-linecap="round" opacity="0.66"/>
+          <path d="M52 17 Q148 11 230 15 T408 17" stroke="${c4}" stroke-width="0.85" stroke-dasharray="4 4" opacity="0.46"/>
+          <rect x="227" y="2.5" width="5.5" height="5.5" transform="rotate(45 229.8 5.2)" fill="${c2}" opacity="0.90"/>
+          <rect x="142" y="7" width="3.8" height="3.8" transform="rotate(45 143.9 8.9)" fill="${c2}" opacity="0.78"/>
+          <rect x="316" y="7" width="3.8" height="3.8" transform="rotate(45 317.9 8.9)" fill="${c2}" opacity="0.78"/>
+          <circle cx="88" cy="10" r="1.6" fill="${c2}" opacity="0.66"/><circle cx="372" cy="10" r="1.6" fill="${c2}" opacity="0.66"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M18 12 Q104 4 190 10 Q276 4 362 12" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.56"/>
+        <rect x="187.8" y="4.8" width="4.4" height="4.4" transform="rotate(45 190 7)" fill="${c2}" opacity="0.84"/>
+      </svg>`;
+    }
+    if (ck === 'cn2') {
+      // Splashed Ink Lotus: sweeping lotus stem tendrils + central blooming 5-petal lotus + curled leaf rim
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M22 14 C86 18 148 7 204 13 M256 13 C312 7 374 18 438 14" stroke="${c4}" stroke-width="1.15" stroke-linecap="round" opacity="0.58"/>
+          <path d="M230 3 C226 8 226.5 13 230 14.5 C233.5 13 234 8 230 3 Z" fill="${c2}" opacity="0.82"/>
+          <path d="M230 14 C220 12.5 218 7.5 222.5 6 C226 7.5 228 11 230 14 Z" fill="${c2}" opacity="0.56"/>
+          <path d="M230 14 C240 12.5 242 7.5 237.5 6 C234 7.5 232 11 230 14 Z" fill="${c2}" opacity="0.56"/>
+          <path d="M118 12 C126 7 140 7 148 12 C140 15 126 15 118 12 Z" stroke="${c1}" stroke-width="0.95" opacity="0.58"/>
+          <path d="M312 12 C320 7 334 7 342 12 C334 15 320 15 312 12 Z" stroke="${c1}" stroke-width="0.95" opacity="0.58"/>
+          <circle cx="72" cy="13" r="2" fill="${c3}" opacity="0.68"/><circle cx="388" cy="13" r="2" fill="${c3}" opacity="0.68"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M22 10 Q106 4 190 10 T358 10" stroke="${c4}" stroke-width="1" stroke-linecap="round" opacity="0.54"/>
+        <path d="M190 3.5 C187 7.5 187.5 11 190 12 C192.5 11 193 7.5 190 3.5 Z" fill="${c2}" opacity="0.78"/>
+        <circle cx="116" cy="8.5" r="2" fill="${c2}" opacity="0.58"/><circle cx="264" cy="8.5" r="2" fill="${c2}" opacity="0.58"/>
+      </svg>`;
+    }
+    if (ck === 'cn3') {
+      // Peach Pavilion: curved pavilion eave crest + gnarled peach twig scroll + blush 5-petal blossoms
+      const blos = (x, y) => `<g transform="translate(${x},${y})" fill="${c2}" opacity="0.76"><circle cx="0" cy="-2.6" r="1.6"/><circle cx="2.5" cy="-0.8" r="1.6"/><circle cx="1.5" cy="2.1" r="1.6"/><circle cx="-1.5" cy="2.1" r="1.6"/><circle cx="-2.5" cy="-0.8" r="1.6"/><circle cx="0" cy="0" r="1" fill="${c3}"/></g>`;
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M24 14 C84 8 136 16 198 11 M262 11 C324 16 376 8 436 14" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.52"/>
+          <path d="M204 12 Q230 2 256 12 Q230 9.5 204 12 Z" stroke="${c3}" stroke-width="1.15" fill="${c3}" fill-opacity="0.16" opacity="0.86"/>
+          <circle cx="230" cy="14" r="2.2" fill="${c3}" opacity="0.88"/>
+          ${blos(104, 11.5)}${blos(166, 12.5)}${blos(294, 12.5)}${blos(356, 11.5)}
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M20 9 C96 4 176 13 264 7 C308 5 338 9 360 10" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.50"/>
+        ${blos(124, 8.5)}${blos(256, 8)}
+      </svg>`;
+    }
+    if (ck === 'cn4') {
+      // Monochrome Ink: ultra-minimalist Song broken dry-brush stroke + soaring ink crane + tiny red square seal
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M28 12 Q112 9 196 12.5 M264 12.5 Q348 9 432 12" stroke="${c1}" stroke-width="1.25" stroke-linecap="round" opacity="0.56"/>
+          <path d="M64 14.5 Q128 13 184 14.5 M276 14.5 Q332 13 396 14.5" stroke="${c1}" stroke-width="0.65" stroke-dasharray="8 6" opacity="0.34"/>
+          <path d="M214 11 Q222 5 230 10.5 Q238 5 246 11" stroke="${c1}" stroke-width="1.2" stroke-linecap="round" opacity="0.74"/>
+          <rect x="227" y="13.5" width="6" height="6" rx="0.8" fill="${c2}" opacity="0.84"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M24 9 Q106 7.5 168 9.5 M212 9.5 Q274 7.5 356 9" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.50"/>
+        <rect x="187.5" y="6.5" width="5" height="5" rx="0.7" fill="${c2}" opacity="0.80"/>
+      </svg>`;
+    }
+    if (ck === 'cn5') {
+      // Jade Silk Moon: ethereal double-layered translucent silk ribbon waves + hairline gold thread + hollow full-moon ring
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M18 14 C86 4 152 19 230 11 C308 3 374 18 442 10" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.64"/>
+          <path d="M36 16 C104 7 166 20 230 13.5 C294 6 356 19 424 12" stroke="${c2}" stroke-width="0.75" stroke-linecap="round" opacity="0.62"/>
+          <circle cx="230" cy="11" r="7.2" stroke="${c1}" stroke-width="1.05" opacity="0.76"/>
+          <circle cx="230" cy="11" r="9.6" stroke="${c2}" stroke-width="0.65" stroke-dasharray="3 4" opacity="0.62"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M20 10 C104 3 188 15 276 7 C318 4 344 9 360 10" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.58"/>
+        <circle cx="190" cy="8.5" r="5" stroke="${c2}" stroke-width="0.9" opacity="0.72"/>
+      </svg>`;
+    }
+    if (ck === 'cn6') {
+      // Misty Indigo Pavilion: classical Song marble balustrade geometric lattice + soft periwinkle mist arcs
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M22 11 H178 M282 11 H438" stroke="${c1}" stroke-width="1" opacity="0.50"/>
+          <path d="M46 7 H58 V15 H70 V7 H82 M378 7 H390 V15 H402 V7 H414" stroke="${c1}" stroke-width="0.9" opacity="0.56"/>
+          <path d="M186 15 Q230 2 274 15 M194 15 H266" stroke="${c1}" stroke-width="1.2" stroke-linecap="round" opacity="0.74"/>
+          <rect x="227.5" y="9" width="5" height="5" stroke="${c2}" stroke-width="1" opacity="0.80"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M20 8 H148 M232 8 H360" stroke="${c1}" stroke-width="0.9" opacity="0.46"/>
+        <path d="M156 5 H172 V11 H188 V5 H204 V11 H224" stroke="${c1}" stroke-width="0.95" opacity="0.66"/>
+      </svg>`;
+    }
+    if (ck === 'cn7') {
+      // Spring Contour Scroll: modern nested topographic contour waves + vibrant crimson maple diamonds
+      if (variant === 'top') {
+        return `<svg viewBox="0 0 460 22" fill="none">
+          <path d="M18 16 Q76 5 134 15 Q182 3 230 14 Q278 3 326 15 Q384 5 442 16" stroke="${c1}" stroke-width="1.2" stroke-linecap="round" opacity="0.68"/>
+          <path d="M42 18 Q106 9 168 17 Q230 7 292 17 Q354 9 418 18" stroke="${c4}" stroke-width="0.9" stroke-linecap="round" opacity="0.52"/>
+          <rect x="179" y="5.5" width="4.4" height="4.4" transform="rotate(45 181.2 7.7)" fill="${c2}" opacity="0.90"/>
+          <rect x="276" y="5.5" width="4.4" height="4.4" transform="rotate(45 278.2 7.7)" fill="${c2}" opacity="0.90"/>
+          <circle cx="230" cy="14" r="2.2" fill="${c3}" opacity="0.78"/>
+        </svg>`;
+      }
+      return `<svg viewBox="0 0 380 16" fill="none">
+        <path d="M20 12 Q105 3 190 12 Q275 3 360 12" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.60"/>
+        <path d="M52 13 Q120 7 190 13 Q260 7 328 13" stroke="${c4}" stroke-width="0.8" stroke-linecap="round" opacity="0.46"/>
+        <rect x="187.8" y="4.5" width="4.4" height="4.4" transform="rotate(45 190 6.7)" fill="${c2}" opacity="0.86"/>
+      </svg>`;
+    }
+    // cn8: Porcelain Indigo Night — blue-and-white curling seigaiha wave scallops + luminous 4-petal golden osmanthus!
+    const osm = (x, y) => `<g transform="translate(${x},${y})" fill="${c2}" opacity="0.92"><circle cx="0" cy="-2.2" r="1.4"/><circle cx="0" cy="2.2" r="1.4"/><circle cx="-2.2" cy="0" r="1.4"/><circle cx="2.2" cy="0" r="1.4"/><circle cx="0" cy="0" r="0.9" fill="#fff9df"/></g>`;
     if (variant === 'top') {
       return `<svg viewBox="0 0 460 22" fill="none">
-        <path d="M22 11 H172 M288 11 H438" stroke="${c1}" stroke-width="1.05" stroke-linecap="round" opacity="0.56"/>
-        <path d="M36 7 H44 V15 H38 V10 H41 M424 7 H416 V15 H422 V10 H419" stroke="${c2}" stroke-width="0.95" opacity="0.64"/>
-        <path d="M180 12 C188 6 198 6 204 10 C212 3 226 3 230 9 C234 3 248 3 256 10 C262 6 272 6 280 12" stroke="${c1}" stroke-width="1.25" stroke-linecap="round" opacity="0.74"/>
-        <path d="M196 14 H264" stroke="${c2}" stroke-width="0.85" stroke-dasharray="3 4" opacity="0.52"/>
-        <rect x="227.2" y="8.2" width="5.6" height="5.6" transform="rotate(45 230 11)" fill="${c2}" opacity="0.86"/>
-        <circle cx="116" cy="11" r="2.2" fill="${c3}" opacity="0.74"/><circle cx="344" cy="11" r="2.2" fill="${c3}" opacity="0.74"/>
+        <path d="M20 15 Q42 6 64 15 Q86 6 108 15 Q130 6 152 15 Q174 6 196 15" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.62"/>
+        <path d="M264 15 Q286 6 308 15 Q330 6 352 15 Q374 6 396 15 Q418 6 440 15" stroke="${c1}" stroke-width="1.1" stroke-linecap="round" opacity="0.62"/>
+        <circle cx="230" cy="11" r="6.2" stroke="${c2}" stroke-width="1.05" opacity="0.85"/>
+        ${osm(230, 11)}${osm(130, 8)}${osm(330, 8)}
       </svg>`;
     }
     return `<svg viewBox="0 0 380 16" fill="none">
-      <path d="M20 8 H144 M236 8 H360" stroke="${c1}" stroke-width="0.95" stroke-linecap="round" opacity="0.50"/>
-      <path d="M152 9 C160 4 170 4 176 8 C184 3 196 3 204 8 C210 4 220 4 228 9" stroke="${c1}" stroke-width="1.15" stroke-linecap="round" opacity="0.68"/>
-      <rect x="187.5" y="5.5" width="5" height="5" transform="rotate(45 190 8)" fill="${c2}" opacity="0.80"/>
+      <path d="M22 11 Q48 4 74 11 Q100 4 126 11 M254 11 Q280 4 306 11 Q332 4 358 11" stroke="${c1}" stroke-width="1" stroke-linecap="round" opacity="0.56"/>
+      ${osm(190, 8)}
     </svg>`;
   }
   if (motif === 'cat') {
@@ -3740,11 +3972,50 @@ function getPetQuote(motif, kind) {
       L(`叮叮雪车准点抵达：已完成 ${calls.toLocaleString()} 次调用 ✦`, `Snow tram right on time: ${calls.toLocaleString()} calls ✦`),
       L(`踏雪飞驰 · 当前输出速率 ${tps} t/s ❅`, `Gliding across fresh snow at ${tps} t/s ❅`),
     ],
+    cn1: [
+      L(`舟行青绿碧波上 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Gliding across emerald peaks ✦ ${cache}% hit, $${saved} saved`),
+      L(`金箔层峦入画来 · 已稳稳记录 ${calls.toLocaleString()} 次调用`, `Gold-leaf ridges aglow · ${calls.toLocaleString()} calls logged`),
+      L(`轻舟过万山 · 当前输出速率 ${tps} t/s ✧`, `Swift skiff past emerald ridges · ${tps} t/s ✧`),
+    ],
+    cn2: [
+      L(`一池荷风清雅 ✿ 缓存命中 ${cache}%，省下 $${saved}`, `Serene Song lotus pond ✿ ${cache}% hit, $${saved} saved`),
+      L(`泼墨荷叶承露 · 已记录 ${calls.toLocaleString()} 次调用`, `Dewdrops on splashed lotus leaves · ${calls.toLocaleString()} calls`),
+      L(`宣纸留白意自闲 · 输出速率 ${tps} t/s ✧`, `Open Xuan paper calm · decoding at ${tps} t/s ✧`),
+    ],
+    cn3: [
+      L(`桃源暖灯映花影 ✿ 缓存命中 ${cache}%，省下 $${saved}`, `Warm pavilion lantern among peach blossoms ✿ ${cache}% hit, $${saved} saved`),
+      L(`花间彩蝶轻舞 · 本窗口共 ${sess} 条主会话`, `Song butterflies fluttering · ${sess} active sessions`),
+      L(`灼灼桃花春风疾 · 输出速率 ${tps} t/s ✦`, `Peach blossoms in breeze · ${tps} t/s ✦`),
+    ],
+    cn4: [
+      L(`墨色留白见真章 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Timeless ink & negative space ✦ ${cache}% hit, $${saved} saved`),
+      L(`孤鹤穿云烟 · 已记录 ${calls.toLocaleString()} 次调用`, `Ink crane gliding through mist · ${calls.toLocaleString()} calls`),
+      L(`枯笔行云流水 · 当前输出速率 ${tps} t/s ✧`, `Fluid brushwork · decoding at ${tps} t/s ✧`),
+    ],
+    cn5: [
+      L(`轻纱青月映空明 ✧ 缓存命中 ${cache}%，省下 $${saved}`, `Jade silk & luminous moon ✧ ${cache}% hit, $${saved} saved`),
+      L(`细金流丝无声息 · 已记录 ${calls.toLocaleString()} 次调用`, `Gossamer gold threads · ${calls.toLocaleString()} calls logged`),
+      L(`清月照流云 · 当前输出速率 ${tps} t/s ✦`, `Moonlit serenity · ${tps} t/s ✦`),
+    ],
+    cn6: [
+      L(`霁蓝烟雨过石桥 ☁ 缓存命中 ${cache}%，省下 $${saved}`, `Misty indigo clouds over marble bridge ☁ ${cache}% hit, $${saved} saved`),
+      L(`重檐飞阁静观云 · 本窗口共 ${sess} 条主会话`, `Glazed eaves in blue mist · ${sess} active sessions`),
+      L(`烟雨清风送爽 · 当前输出速率 ${tps} t/s ✧`, `Cool misty breeze · ${tps} t/s ✧`),
+    ],
+    cn7: [
+      L(`春山叠翠红枫映 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Spring hills & crimson maples ✦ ${cache}% hit, $${saved} saved`),
+      L(`拾级上春山 · 已记录 ${calls.toLocaleString()} 次调用`, `Ascending spring peaks · ${calls.toLocaleString()} calls logged`),
+      L(`山风拂松林 · 当前输出速率 ${tps} t/s ✧`, `Mountain breeze through pines · ${tps} t/s ✧`),
+    ],
+    cn8: [
+      L(`青花夜色桂香浮 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Porcelain indigo night & osmanthus ✦ ${cache}% hit, $${saved} saved`),
+      L(`清月潮声伴代码 · 已记录 ${calls.toLocaleString()} 次调用`, `Moonlit porcelain waves · ${calls.toLocaleString()} calls`),
+      L(`金桂流光夜未央 · 输出速率 ${tps} t/s ✧`, `Golden osmanthus glow · ${tps} t/s ✧`),
+    ],
     cn: [
       L(`舟行青绿碧波上 ✦ 缓存命中 ${cache}%，省下 $${saved}`, `Gliding across emerald mist ✦ ${cache}% hit, $${saved} saved`),
       L(`落笔生花留白处 ✿ 已稳稳记录 ${calls.toLocaleString()} 次调用`, `Poetic strokes in flow ✿ ${calls.toLocaleString()} calls logged`),
       L(`行云流水好风色 · 当前输出速率 ${tps} t/s ✧`, `Flowing like ink & clouds · decoding at ${tps} t/s ✧`),
-      L(`印落宣纸见真章 ☁ 本窗口共 ${sess} 条主会话`, `Vermilion seal stamped ☁ ${sess} active sessions charted`),
     ],
   };
   const arr = banks[motif] || banks.cat;
@@ -4718,16 +4989,16 @@ function renderSupportingArt(t) {
     else if (t.effect === 'maple' && ambFx) ambFx.innerHTML = buildCnMaple();
     else if (t.effect === 'osmanthus' && ambFx) ambFx.innerHTML = buildCnOsmanthus();
 
-    // Strictly subject-, palette-, and elevation-matched stickers with Song-dynasty restraint (留白 — never stuff unrelated props!)
+    // Strictly subject-, palette-, and elevation-matched stickers enriched per theme (with generous Song-dynasty 留白!)
     const cnLayouts = {
       cn1: { qo: ['stk_cloud_teal', 32], ov: ['stk_cn1_peak', 38], mo: ['stk_seal', 22], se: ['stk_boat', 26], ovM: ['stk_cloud_teal', 22] },
-      cn2: { ac: ['stk_cn2_pod', 34], ov: ['stk_lotus_pink', 38], mo: ['stk_seal', 22], se: ['stk_lotus_jade', 36], ovM: ['stk_lotus_pink', 24] },
-      cn3: { qo: ['stk_cloud_peach', 32], ac: ['stk_butterfly', 30], pl: ['stk_plum', 44], se: ['stk_butterfly', 30], ovM: ['stk_cloud_peach', 22] },
-      cn4: { ac: ['stk_cn4_bamboo', 34], ov: ['stk_crane', 40], pl: ['stk_cn4_peak', 36], mo: ['stk_seal', 22] },
-      cn5: { qo: ['stk_cn5_veil', 30], pl: ['stk_cn5_peak', 36], ovM: ['stk_cn5_veil', 22] },
-      cn6: { qo: ['stk_cn6_cloud', 32], ov: ['stk_cn6_pavilion', 42], pl: ['stk_cn6_branch', 44], ovM: ['stk_cn6_cloud', 22] },
-      cn7: { ac: ['stk_bamboo', 34], ov: ['stk_maple', 40], pl: ['stk_cn7_peak', 36], mo: ['stk_seal', 22], ovM: ['stk_maple', 24] },
-      cn8: { qo: ['stk_n_cloud', 34], ac: ['stk_n_moon', 34], ov: ['stk_n_osmanthus', 40], se: ['stk_n_wave', 38], ovM: ['stk_n_cloud', 24] },
+      cn2: { ac: ['stk_cn2_pod', 34], ov: ['stk_lotus_pink', 38], pl: ['stk_cn2_leaf', 46], mo: ['stk_seal', 22], se: ['stk_cn2_bud', 38], ovM: ['stk_lotus_pink', 24], foot: ['stk_cn2_leaf', 30] },
+      cn3: { qo: ['stk_cloud_peach', 32], ac: ['stk_butterfly', 30], ov: ['stk_cn3_lantern', 46], pl: ['stk_cn3_blossom', 48], se: ['stk_plum', 44], ovM: ['stk_butterfly', 24], foot: ['stk_cn3_blossom', 30] },
+      cn4: { ac: ['stk_cn4_pine', 36], ov: ['stk_crane', 40], pl: ['stk_cn4_peak', 38], mo: ['stk_seal', 22], se: ['stk_cn4_bamboo', 38] },
+      cn5: { qo: ['stk_cn5_veil', 30], ov: ['stk_cn5_moon', 40], pl: ['stk_cn5_peak', 36], ovM: ['stk_cn5_veil', 22] },
+      cn6: { qo: ['stk_cn6_cloud', 32], ov: ['stk_cn6_pavilion', 42], pl: ['stk_cn6_branch', 44], se: ['stk_cn6_bridge', 34], ovM: ['stk_cn6_cloud', 22] },
+      cn7: { ac: ['stk_cn7_pine', 36], ov: ['stk_maple', 40], pl: ['stk_cn7_peak', 36], mo: ['stk_seal', 22], se: ['stk_bamboo', 38], ovM: ['stk_maple', 24] },
+      cn8: { qo: ['stk_n_cloud', 34], ac: ['stk_n_moon', 34], ov: ['stk_n_osmanthus', 42], se: ['stk_n_wave', 38], ovM: ['stk_n_cloud', 24], foot: ['stk_n_wave', 28] },
     };
     const Lc = cnLayouts[t.art] || cnLayouts.cn1;
     if (Lc.qo) qo.innerHTML = `<img src="${u(Lc.qo[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-${Math.round(Lc.qo[1]*0.65)}px;left:20%;height:${Lc.qo[1]}px;" />`;
