@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "endpoint": "https://confluo.example.com/api/cloud/push",
+  "sync_token": "REPLACE_WITH_YOUR_CONFLUO_SYNC_TOKEN",
+  "cf_access_client_id": "YOUR_SERVICE_TOKEN_CLIENT_ID.access",
+  "cf_access_client_secret": "YOUR_SERVICE_TOKEN_CLIENT_SECRET",
+  "host_label": "My-Workstation",
+  "min_interval_sec": 180,
+  "include_titles": true
+}

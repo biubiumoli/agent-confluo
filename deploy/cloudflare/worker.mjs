@@ -1,0 +1,439 @@
+/**
+ * Reference Cloudflare Worker for private self-hosted Agent Confluo snapshots.
+ *
+ * Security model (defense in depth):
+ *  - Place this Worker behind Cloudflare Access (works with a custom domain or *.workers.dev).
+ *  - `run_worker_first: true` ensures EVERY request executes this Worker before static assets.
+ *  - Fail-closed RS256 verification of `Cf-Access-Jwt-Assertion` against your Zero Trust JWKS.
+ *  - Browser routes strictly require `payload.email === env.ALLOWED_EMAIL`.
+ *  - `POST /api/cloud/push` strictly requires BOTH a valid Access Service Token JWT
+ *    (`payload.common_name === env.ALLOWED_SERVICE_CLIENT_ID`) AND a timing-safe
+ *    `Authorization: Bearer <CONFLUO_SYNC_TOKEN>` secret check.
+ *  - Streams pre-rendered JSON snapshots directly from Workers KV with near-zero Worker CPU.
+ */
+
+const MAX_UPLOAD_COMPRESSED_BYTES = 4 * 1024 * 1024;
+const MAX_UPLOAD_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
+const KEY_RE = /^(?:meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|turn:[a-zA-Z0-9_|.:/@ -]{1,220})$/;
+const CN_ASSET_RE = /^[a-z0-9_-]{1,48}\.webp$/;
+const ART_ASSET_RE = /^[a-f0-9]{16}\.(?:webp|png|jpg)$/;
+const THEME_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+const BASE_SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+};
+
+const JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+let jwksCache = { fetchedAt: 0, keys: new Map() };
+
+function b64UrlToBytes(input) {
+  const norm = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function decodeJwtPart(part) {
+  const text = new TextDecoder().decode(b64UrlToBytes(part));
+  return JSON.parse(text);
+}
+
+async function fetchJwks(teamDomain, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && jwksCache.keys.size > 0 && now - jwksCache.fetchedAt < 300_000) {
+    return jwksCache.keys;
+  }
+  const resp = await fetch(`${teamDomain.replace(/\/$/, "")}/cdn-cgi/access/certs`, {
+    cf: { cacheTtl: 300, cacheEverything: true },
+  });
+  if (!resp.ok) {
+    throw new Error(`JWKS fetch failed: HTTP ${resp.status}`);
+  }
+  const data = await resp.json();
+  const next = new Map();
+  for (const jwk of data.keys || []) {
+    if (!jwk || !jwk.kid || jwk.kty !== "RSA") continue;
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      jwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"]
+    );
+    next.set(jwk.kid, key);
+  }
+  jwksCache = { fetchedAt: now, keys: next };
+  return next;
+}
+
+async function verifyAccessJwt(request, env) {
+  const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
+  if (!jwt) return null;
+  const parts = jwt.split(".");
+  if (parts.length !== 3) return null;
+
+  let header;
+  let payload;
+  try {
+    header = decodeJwtPart(parts[0]);
+    payload = decodeJwtPart(parts[1]);
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== "RS256" || !header.kid) return null;
+
+  const teamDomain = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/$/, "");
+  const expectedAud = env.ACCESS_AUD || "";
+  if (!teamDomain || !expectedAud) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
+  if (String(payload.iss || "").replace(/\/$/, "") !== teamDomain) return null;
+
+  const audList = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!audList.includes(expectedAud)) return null;
+
+  let keys = await fetchJwks(teamDomain, false);
+  let pubKey = keys.get(header.kid);
+  if (!pubKey) {
+    keys = await fetchJwks(teamDomain, true);
+    pubKey = keys.get(header.kid);
+  }
+  if (!pubKey) return null;
+
+  const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  const sigBytes = b64UrlToBytes(parts[2]);
+  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signingInput);
+  return valid ? payload : null;
+}
+
+async function timingSafeSecretEqual(candidate, expected) {
+  if (typeof candidate !== "string" || typeof expected !== "string" || !expected) {
+    return false;
+  }
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode("confluo-sync-token-compare-v1"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const [a, b] = await Promise.all([
+    crypto.subtle.sign("HMAC", key, enc.encode(candidate)),
+    crypto.subtle.sign("HMAC", key, enc.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(new Uint8Array(a), new Uint8Array(b));
+}
+
+function jsonResp(obj, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": JSON_CSP,
+      ...BASE_SECURITY_HEADERS,
+      ...extraHeaders,
+    },
+  });
+}
+
+function streamJsonResp(stream, cacheCtl = "no-store") {
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheCtl,
+      "Content-Security-Policy": JSON_CSP,
+      ...BASE_SECURITY_HEADERS,
+    },
+  });
+}
+
+async function readBoundedBytes(stream, maxBytes) {
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error("payload_too_large");
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+async function handleCloudPush(request, env, url, jwtPayload) {
+  if (request.method !== "POST") {
+    return jsonResp({ ok: false, error: "method_not_allowed" }, 405);
+  }
+  // 1. Verify Access Service Token identity
+  const expectedCid = (env.ALLOWED_SERVICE_CLIENT_ID || "").trim();
+  const tokenCn = String(jwtPayload.common_name || "").trim();
+  if (!expectedCid || tokenCn !== expectedCid) {
+    return jsonResp({ ok: false, error: "forbidden_service_identity" }, 403);
+  }
+
+  // 2. Verify second-layer Bearer sync secret (timing-safe)
+  const auth = request.headers.get("Authorization") || "";
+  const match = auth.match(/^Bearer\s+(.+)$/);
+  const providedSecret = match ? match[1].trim() : "";
+  if (!(await timingSafeSecretEqual(providedSecret, env.CONFLUO_SYNC_TOKEN || ""))) {
+    return jsonResp({ ok: false, error: "unauthorized_sync_token" }, 401);
+  }
+
+  const key = (url.searchParams.get("key") || "").trim();
+  if (!KEY_RE.test(key)) {
+    return jsonResp({ ok: false, error: "invalid_key" }, 400);
+  }
+
+  const clen = Number(request.headers.get("Content-Length") || 0);
+  if (Number.isFinite(clen) && clen > MAX_UPLOAD_COMPRESSED_BYTES) {
+    return jsonResp({ ok: false, error: "payload_too_large" }, 413);
+  }
+
+  let plainBytes;
+  try {
+    const rawCompressed = await readBoundedBytes(request.body, MAX_UPLOAD_COMPRESSED_BYTES);
+    const encHeader = (request.headers.get("X-Confluo-Encoding") || "").toLowerCase();
+    if (encHeader === "gzip") {
+      if (rawCompressed.byteLength < 2 || rawCompressed[0] !== 0x1f || rawCompressed[1] !== 0x8b) {
+        return jsonResp({ ok: false, error: "invalid_gzip" }, 400);
+      }
+      const decompStream = new Blob([rawCompressed]).stream().pipeThrough(new DecompressionStream("gzip"));
+      plainBytes = await readBoundedBytes(decompStream, MAX_UPLOAD_DECOMPRESSED_BYTES);
+    } else {
+      plainBytes = rawCompressed;
+    }
+  } catch (err) {
+    const code = String(err?.message || "") === "payload_too_large" ? 413 : 400;
+    return jsonResp({ ok: false, error: String(err?.message || "bad_payload") }, code);
+  }
+
+  if (plainBytes.byteLength < 2 || plainBytes[0] !== 0x7b) {
+    return jsonResp({ ok: false, error: "expected_json_object" }, 400);
+  }
+
+  await env.CONFLUO_KV.put(key, plainBytes.buffer);
+  return jsonResp({ ok: true, key, bytes: plainBytes.byteLength }, 200);
+}
+
+function notModifiedResp(etag, cacheCtl, csp) {
+  return new Response(null, {
+    status: 304,
+    headers: {
+      ETag: etag,
+      "Cache-Control": cacheCtl,
+      "Content-Security-Policy": csp || JSON_CSP,
+      ...BASE_SECURITY_HEADERS,
+    },
+  });
+}
+
+function etagMatches(request, etag) {
+  if (!etag) return false;
+  const inm = (request.headers.get("If-None-Match") || "").trim();
+  if (!inm) return false;
+  return inm === etag || inm === `W/${etag}` || inm.split(",").map(s => s.trim()).includes(etag);
+}
+
+async function serveAssetWithHeaders(env, assetPath, request, extraHeaders = {}) {
+  const assetUrl = new URL(assetPath, request.url);
+  const reqHeaders = new Headers();
+  const inm = request.headers.get("If-None-Match");
+  if (inm) reqHeaders.set("If-None-Match", inm);
+  const resp = await env.ASSETS.fetch(new Request(assetUrl.toString(), { method: "GET", headers: reqHeaders }));
+  if (!resp.ok && resp.status !== 304) return null;
+  const headers = new Headers(resp.headers);
+  for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) headers.set(k, v);
+  for (const [k, v] of Object.entries(extraHeaders)) headers.set(k, v);
+  return new Response(resp.status === 304 ? null : resp.body, { status: resp.status, headers });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    // Optionally enforce a single expected hostname (custom domain or *.workers.dev)
+    const expectedHost = (env.ALLOWED_HOST || "").trim().toLowerCase();
+    if (expectedHost && url.hostname.toLowerCase() !== expectedHost) {
+      return jsonResp({ ok: false, error: "forbidden_host" }, 403);
+    }
+
+    // Fail-closed cryptographic verification of Cloudflare Access JWT on EVERY request
+    let jwtPayload = null;
+    try {
+      jwtPayload = await verifyAccessJwt(request, env);
+    } catch (err) {
+      console.error(JSON.stringify({ event: "access_jwt_error", detail: String(err?.message || err) }));
+      return jsonResp({ ok: false, error: "auth_verification_error" }, 503);
+    }
+    if (!jwtPayload) {
+      return jsonResp({ ok: false, error: "unauthorized" }, 401);
+    }
+
+    // Machine-to-machine push endpoint (strictly Service Token + Bearer secret)
+    if (path === "/api/cloud/push") {
+      return handleCloudPush(request, env, url, jwtPayload);
+    }
+
+    // All browser/dashboard routes strictly require owner's verified email
+    const allowedEmail = (env.ALLOWED_EMAIL || "").trim().toLowerCase();
+    const userEmail = String(jwtPayload.email || "").trim().toLowerCase();
+    if (!allowedEmail || userEmail !== allowedEmail) {
+      return jsonResp({ ok: false, error: "forbidden_user" }, 403);
+    }
+
+    // Block direct access to internal private-themes static prefix
+    if (path.startsWith("/private-themes/")) {
+      return jsonResp({ ok: false, error: "not_found" }, 404);
+    }
+
+    if (request.method === "POST") {
+      if (path === "/api/refresh") {
+        return jsonResp({ ok: true, cloud: true, status: "cloud_readonly" });
+      }
+      if (path === "/api/quota/sync") {
+        return jsonResp({ ok: true, synced: false, cloud: true, status: "cloud_readonly" });
+      }
+      return jsonResp({ ok: false, error: "not_found" }, 404);
+    }
+
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonResp({ ok: false, error: "method_not_allowed" }, 405);
+    }
+
+    // HTML entry (strong ETag + 304 Not Modified -> 0 bytes on refresh)
+    if (path === "/" || path === "/index.html") {
+      const htmlCsp = env.HTML_CSP || JSON_CSP;
+      const htmlEtag = env.HTML_ETAG || "";
+      if (etagMatches(request, htmlEtag)) {
+        return notModifiedResp(htmlEtag, "private, no-cache", htmlCsp);
+      }
+      const extra = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "private, no-cache",
+        "Content-Security-Policy": htmlCsp,
+      };
+      if (htmlEtag) extra.ETag = htmlEtag;
+      const htmlResp = await serveAssetWithHeaders(env, "/index.html", request, extra);
+      return htmlResp || jsonResp({ ok: false, error: "ui_missing" }, 500);
+    }
+
+    if (path === "/api/health") {
+      return jsonResp({ ok: true, mode: "cloud", host: expectedHost || url.hostname });
+    }
+
+    if (path === "/api/version") {
+      const metaStream = await env.CONFLUO_KV.get("meta", "stream");
+      if (!metaStream) {
+        return jsonResp({ ok: true, mode: "cloud", cloud: true, revision: "0", quotaRev: 0, syncedAt: 0 });
+      }
+      return streamJsonResp(metaStream, "no-store");
+    }
+
+    if (path === "/api/snapshot") {
+      const rng = url.searchParams.get("rng") || "7d";
+      const pf = url.searchParams.get("pf") || "all";
+      const client = url.searchParams.get("client") || "all";
+      const mod = url.searchParams.get("mod") || "";
+      const modPf = url.searchParams.get("mod_pf") || "";
+
+      const candidates = [
+        `snap:${rng}|${pf}|${client}|${mod}|${modPf}`,
+        `snap:${rng}|${pf}|${client}||`,
+        `snap:${rng}|all|all||`,
+        "snap:7d|all|all||",
+      ];
+      const tried = new Set();
+      for (const k of candidates) {
+        if (tried.has(k)) continue;
+        tried.add(k);
+        const s = await env.CONFLUO_KV.get(k, "stream");
+        if (s) return streamJsonResp(s, "no-store");
+      }
+      return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
+    }
+
+    if (path === "/api/session/turns") {
+      const pf = url.searchParams.get("pf") || "";
+      const sid = url.searchParams.get("sid") || "";
+      if (!pf || !sid) return jsonResp({ ok: false, error: "missing_params" }, 400);
+      const tStream = await env.CONFLUO_KV.get(`turn:${pf}|${sid}`, "stream");
+      if (!tStream) return jsonResp({ ok: false, turns: [], cloudMissing: true });
+      return streamJsonResp(tStream, "no-store");
+    }
+
+    if (path === "/api/themes") {
+      const themesEtag = env.THEMES_ETAG || "";
+      if (etagMatches(request, themesEtag)) {
+        return notModifiedResp(themesEtag, "private, no-cache", JSON_CSP);
+      }
+      const extra = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "private, no-cache",
+        "Content-Security-Policy": JSON_CSP,
+      };
+      if (themesEtag) extra.ETag = themesEtag;
+      const tResp = await serveAssetWithHeaders(env, "/private-themes/themes.json", request, extra);
+      return tResp || jsonResp({ ok: true, themesDir: "cloud-private", themes: [] });
+    }
+
+    if (path.startsWith("/assets/art/")) {
+      const fname = decodeURIComponent(path.slice("/assets/art/".length));
+      if (!ART_ASSET_RE.test(fname)) return jsonResp({ ok: false, error: "not_found" }, 404);
+      const r = await serveAssetWithHeaders(env, `/assets/art/${fname}`, request, {
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "Content-Security-Policy": JSON_CSP,
+      });
+      return r || jsonResp({ ok: false, error: "not_found" }, 404);
+    }
+
+    if (path.startsWith("/assets/cn/")) {
+      const fname = decodeURIComponent(path.slice("/assets/cn/".length));
+      if (!CN_ASSET_RE.test(fname)) return jsonResp({ ok: false, error: "not_found" }, 404);
+      const r = await serveAssetWithHeaders(env, `/assets/cn/${fname}`, request, {
+        "Cache-Control": "private, max-age=604800",
+        "Content-Security-Policy": JSON_CSP,
+      });
+      return r || jsonResp({ ok: false, error: "not_found" }, 404);
+    }
+
+    if (path.startsWith("/api/themes/asset/")) {
+      const rest = path.slice("/api/themes/asset/".length);
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx <= 0) return jsonResp({ ok: false, error: "not_found" }, 404);
+      const tid = decodeURIComponent(rest.slice(0, slashIdx));
+      const rel = decodeURIComponent(rest.slice(slashIdx + 1));
+      if (!THEME_ID_RE.test(tid) || !rel || rel.includes("..") || rel.includes("\\") || rel.startsWith("/")) {
+        return jsonResp({ ok: false, error: "not_found" }, 404);
+      }
+      const r = await serveAssetWithHeaders(env, `/private-themes/assets/${tid}/${rel}`, request, {
+        "Cache-Control": "private, max-age=604800",
+        "Content-Security-Policy": JSON_CSP,
+      });
+      return r || jsonResp({ ok: false, error: "not_found" }, 404);
+    }
+
+    return jsonResp({ ok: false, error: "not_found" }, 404);
+  },
+};

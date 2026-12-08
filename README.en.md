@@ -153,6 +153,38 @@ confluo service uninstall
 
 > Running from a source clone without global install? Use `python3 -m agent_confluo service install` / `uninstall`.
 
+### Optional: Remote & Mobile Access (Off by Default)
+
+By default, Agent Confluo strictly binds to loopback with **zero external exposure**. If you want to view your workstation's dashboard from your phone or another computer, we recommend choosing between two self-hosted architectures depending on whether you need offline viewing or a custom domain:
+
+| Option | Recommended For | Custom Domain? | Works When Host Sleeps? | Highlights |
+| :--- | :--- | :---: | :---: | :--- |
+| **Option A: Tailscale Private Mesh** | **Fastest Zero-Domain Setup (3 min)** | Not needed | No (host must be awake) | Install Tailscale on host & phone under one account; encrypted private `*.ts.net` HTTPS with zero cloud deployment and live local refresh/quota sync |
+| **Option B: Cloudflare Workers + KV + Access Snapshots** | **★ Our Recommended Cloud Architecture** | Optional (custom domain best; free `*.workers.dev` also supported) | **Yes** | Host pushes gzipped incremental diffs one-way to your own Cloudflare KV; mobile/remote browsers view read-only snapshots behind Zero Trust email OTP with zero open host ports and generous free tiers |
+
+#### Option A: Tailscale Private Mesh (No Domain, Live Local View)
+
+1. Install [Tailscale](https://tailscale.com/) on both your workstation and phone and sign in to the same account.
+2. Start the local loopback background service and expose it privately to your Tailnet:
+
+```bash
+confluo service install
+tailscale serve --bg 7890
+```
+
+Open the printed `https://<machine>.<tailnet>.ts.net` URL on your phone (strictly accessible only inside your private Tailnet).
+
+#### Option B: Cloudflare Workers + KV + Access Private Snapshots (★ Our Recommended Cloud Architecture)
+
+Agent Confluo ships with a built-in, opt-in incremental snapshot publisher (`confluo cloud push` / `confluo cloud status` — strictly silent with zero network calls unless configured) plus a complete, sanitized deployment kit and pure-Python asset builder in the repository:
+
+- Reference Worker: [deploy/cloudflare/worker.mjs](deploy/cloudflare/worker.mjs)
+- Pure-Python slim HTML + ETag/CSP builder: [deploy/cloudflare/build_assets.py](deploy/cloudflare/build_assets.py)
+- Config templates: [deploy/cloudflare/wrangler.jsonc.example](deploy/cloudflare/wrangler.jsonc.example), [deploy/cloudflare/cloud.json.example](deploy/cloudflare/cloud.json.example)
+- Full step-by-step walkthrough: [Cloudflare Self-Hosted Deployment Guide](deploy/cloudflare/README.en.md)
+
+> Privacy boundary: Option B uploads only aggregated usage and performance metric snapshots (never raw conversation text, prompts, code snippets, or local credentials; set `"include_titles": false` in `cloud.json` to redact session titles). All snapshots remain exclusively inside your own Cloudflare account and KV namespace.
+
 ## CLI Options
 
 | Flag | Default | Description |

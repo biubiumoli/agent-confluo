@@ -153,6 +153,38 @@ confluo service uninstall
 
 > 源码克隆运行但未全局安装时，同样可用 `python3 -m agent_confluo service install` / `uninstall`。
 
+### 可选：手机与跨设备远端访问部署（默认关闭）
+
+Agent Confluo 默认严格仅监听本机回环地址，**零公网暴露**。如果希望在手机或其它电脑上也能查看这台机器的看板数据，我们推荐按是否有自备域名与离线查看需求，选择以下两套自托管方案：
+
+| 方案 | 推荐定位 | 需要域名？ | 电脑关机能看？ | 核心特点 |
+| :--- | :--- | :---: | :---: | :--- |
+| **方案 A：Tailscale 私有组网** | **无域名 / 3 分钟上手首选** | 不需要 | 不能（需本机在线） | 电脑与手机登录同一 Tailscale 账号即可直连本机看板，自带端到端加密与免费 `*.ts.net` HTTPS，零云端配置且支持实时刷新与额度同步 |
+| **方案 B：Cloudflare Workers + KV + Access 私有快照** | **★ 我们的推荐云端自托管方案** | 可选（自定义域名最稳，亦支持免费 `*.workers.dev`） | **能** | 本机后台单向加密增量推送快照至个人 Cloudflare KV，手机/其它电脑经零信任邮箱验证码登录查看；个人免费额度充足、零公网端口暴露、电脑合盖也能随时看 |
+
+#### 方案 A：Tailscale 私有组网（零域名、实时直连）
+
+1. 在电脑与手机端安装 [Tailscale](https://tailscale.com/) 并登录同一个账号。
+2. 在本机启动后台常驻服务并通过 `tailscale serve` 暴露给你的私有 Tailnet：
+
+```bash
+confluo service install
+tailscale serve --bg 7890
+```
+
+终端输出的 `https://<你的设备名>.<tailnet>.ts.net` 即可直接在手机浏览器打开（仅你同一 Tailscale 账号下的设备可访问）。
+
+#### 方案 B：Cloudflare Workers + KV + Access 私有快照（★ 我们的推荐云端方案）
+
+项目已内置通用增量推送引擎（`confluo cloud push` / `confluo cloud status`，未配置时完全静默、零外网请求），并在仓库提供了完整的脱敏部署模板与纯 Python 静态瘦身脚本：
+
+- 通用 Worker 源码：[deploy/cloudflare/worker.mjs](deploy/cloudflare/worker.mjs)
+- 静态资源瘦身与 ETag/CSP 自动构建脚本：[deploy/cloudflare/build_assets.py](deploy/cloudflare/build_assets.py)
+- 配置样例：[deploy/cloudflare/wrangler.jsonc.example](deploy/cloudflare/wrangler.jsonc.example)、[deploy/cloudflare/cloud.json.example](deploy/cloudflare/cloud.json.example)
+- 完整分步部署教程：详见 [Cloudflare 私有云端部署指南](deploy/cloudflare/README.md)
+
+> 安全边界：开启方案 B 后，本机仅推送聚合统计 JSON 快照（绝不上传原始对话正文、提示词或本地凭证，并支持在 `cloud.json` 中设置 `"include_titles": false` 脱敏会话标题）；数据完全保存在用户自己的 Cloudflare 账号与 KV 中。
+
 ## 命令行参数
 
 | 参数 | 默认值 | 说明 |

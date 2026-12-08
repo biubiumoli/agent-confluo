@@ -1,0 +1,38 @@
+{
+  // Copy this file to `deploy/cloudflare/wrangler.jsonc` (gitignored) and replace placeholders.
+  "name": "agent-confluo-cloud",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-01-01",
+  // Set `workers_dev: false` when binding a custom domain; keep `true` when using `*.workers.dev` + Access.
+  "workers_dev": true,
+  // Optional: bind a custom domain managed on Cloudflare DNS (recommended for best latency/reachability).
+  // "routes": [
+  //   { "pattern": "confluo.example.com", "custom_domain": true }
+  // ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "none"
+  },
+  "kv_namespaces": [
+    {
+      "binding": "CONFLUO_KV",
+      "id": "YOUR_KV_NAMESPACE_ID"
+    }
+  ],
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "https://your-team.cloudflareaccess.com",
+    "ACCESS_AUD": "YOUR_ACCESS_APPLICATION_AUD",
+    "ALLOWED_EMAIL": "you@example.com",
+    // Set to your custom domain or your `*.workers.dev` hostname (leave empty to skip host lock).
+    "ALLOWED_HOST": "confluo.example.com",
+    "ALLOWED_SERVICE_CLIENT_ID": "YOUR_SERVICE_TOKEN_CLIENT_ID.access",
+    // Auto-populated when running `python3 deploy/cloudflare/build_assets.py --write-wrangler deploy/cloudflare/wrangler.jsonc`
+    "HTML_ETAG": "\"REPLACE_BY_BUILD_ASSETS\"",
+    "THEMES_ETAG": "\"REPLACE_BY_BUILD_ASSETS\"",
+    "HTML_CSP": "default-src 'self'; script-src 'sha256-REPLACE_BY_BUILD_ASSETS'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+  }
+  // Store the push secret via Wrangler (never commit it to disk):
+  //   npx wrangler secret put CONFLUO_SYNC_TOKEN
+}

@@ -29,3 +29,9 @@ quota_cache.json
 Thumbs.db
 .vscode/
 .idea/
+
+# Self-hosted cloud deployment build outputs & personal configs (NEVER commit!)
+deploy/cloudflare/dist/
+deploy/cloudflare/wrangler.jsonc
+deploy/cloudflare/wrangler.toml
+deploy/cloudflare/cloud.json
