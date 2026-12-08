@@ -26,6 +26,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 
 SERVICE_LABEL = "com.agentconfluo.server"
+MACOS_PROCESS_NAME = "Agent Confluo"
 SYSTEMD_UNIT_NAME = "agent-confluo.service"
 WINDOWS_STARTUP_FILENAME = "agent-confluo.vbs"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -71,6 +72,8 @@ def build_service_path(base_env_path: str | None = None, home_dir: Path | None =
         p = item.strip()
         if not p or _has_control_chars(p) or p in seen:
             continue
+        if p.startswith(("/var/folders/", "/tmp/", "/private/tmp/")):
+            continue
         seen.add(p)
         parts.append(p)
     return os.pathsep.join(parts)
@@ -115,6 +118,68 @@ def macos_log_path(home_dir: Path | None = None) -> Path:
     return home / "Library" / "Logs" / "agent-confluo.log"
 
 
+def macos_launcher_dir(home_dir: Path | None = None) -> Path:
+    home = home_dir if home_dir is not None else Path.home()
+    return home / "Library" / "Application Support" / MACOS_PROCESS_NAME
+
+
+def prepare_macos_named_launcher(
+    *,
+    python_exe: str | None = None,
+    pkg_parent: str | None = None,
+    home_dir: Path | None = None,
+    env_path: str | None = None,
+) -> tuple[Path, str] | None:
+    """Create a zero-extra-block APFS clone named 'Agent Confluo' so macOS Activity Monitor
+    displays 'Agent Confluo' instead of 'python3.12'. Falls back cleanly to None on failure."""
+    real_py = Path(python_exe or sys.executable).resolve()
+    if not real_py.is_file():
+        return None
+    pkg_root = str(Path(pkg_parent).resolve() if pkg_parent else Path(__file__).resolve().parent.parent)
+    home = home_dir if home_dir is not None else Path.home()
+    launcher_dir = macos_launcher_dir(home)
+    bin_dir = launcher_dir / "bin"
+    launcher_bin = bin_dir / MACOS_PROCESS_NAME
+
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if launcher_bin.exists() or launcher_bin.is_symlink():
+            launcher_bin.unlink()
+        cp_res = subprocess.run(
+            ["cp", "-c", str(real_py), str(launcher_bin)],
+            check=False,
+            capture_output=True,
+        )
+        if cp_res.returncode != 0 or not launcher_bin.is_file():
+            shutil.copy2(real_py, launcher_bin)
+        os.chmod(launcher_bin, 0o755)
+        (launcher_dir / "pyvenv.cfg").write_text(
+            f"home = {real_py.parent}\ninclude-system-site-packages = false\n",
+            encoding="utf-8",
+        )
+        probe_env = dict(os.environ)
+        probe_env["HOME"] = str(home)
+        probe_env["PYTHONPATH"] = pkg_root
+        if env_path:
+            probe_env["PATH"] = env_path
+        probe = subprocess.run(
+            [str(launcher_bin), "-c", "import agent_confluo; print(agent_confluo.__version__)"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=probe_env,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            return launcher_bin, pkg_root
+    except Exception:
+        pass
+
+    shutil.rmtree(launcher_dir, ignore_errors=True)
+    return None
+
+
 def linux_unit_path(home_dir: Path | None = None, xdg_config_home: str | None = None) -> Path:
     home = home_dir if home_dir is not None else Path.home()
     xdg = xdg_config_home if xdg_config_home is not None else os.environ.get("XDG_CONFIG_HOME", "")
@@ -135,6 +200,7 @@ def render_macos_plist(
     log_path: Path,
     home_dir: Path,
     env_path: str,
+    pythonpath: str | None = None,
 ) -> str:
     args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in program_args)
     wd_block = (
@@ -145,6 +211,11 @@ def render_macos_plist(
     log_str = xml_escape(str(log_path))
     home_str = xml_escape(str(home_dir))
     path_str = xml_escape(env_path)
+    pypath_block = (
+        f"\n    <key>PYTHONPATH</key>\n    <string>{xml_escape(pythonpath)}</string>"
+        if pythonpath
+        else ""
+    )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -163,7 +234,7 @@ def render_macos_plist(
         "    <key>HOME</key>\n"
         f"    <string>{home_str}</string>\n"
         "    <key>PATH</key>\n"
-        f"    <string>{path_str}</string>\n"
+        f"    <string>{path_str}</string>{pypath_block}\n"
         "  </dict>\n\n"
         "  <key>RunAtLoad</key>\n"
         "  <true/>\n\n"
@@ -256,28 +327,59 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
         home = Path.home()
         plist = macos_plist_path(home)
         log_path = macos_log_path(home)
+        env_path = build_service_path(home_dir=home)
         plist.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        pythonpath: str | None = None
+        named = prepare_macos_named_launcher(home_dir=home, env_path=env_path)
+        if named is not None:
+            launcher_bin, pkg_root = named
+            tail = ["--host", clean_host, "--port", str(clean_port), "--no-open"]
+            if clean_themes:
+                tail.extend(["--themes-dir", clean_themes])
+            argv = [str(launcher_bin), "-m", "agent_confluo", *tail]
+            wd = pkg_root
+            pythonpath = pkg_root
         content = render_macos_plist(
             argv,
             working_dir=wd,
             log_path=log_path,
             home_dir=home,
-            env_path=build_service_path(home_dir=home),
+            env_path=env_path,
+            pythonpath=pythonpath,
         )
         plist.write_text(content, encoding="utf-8")
         uid = os.getuid()
         domain = f"gui/{uid}"
         target = f"{domain}/{SERVICE_LABEL}"
         subprocess.run(["launchctl", "bootout", target], check=False, capture_output=True)
-        boot = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=False, capture_output=True, text=True)
-        if boot.returncode != 0:
-            err = (boot.stderr or boot.stdout or "").strip()
+        # launchd tears down bootout asynchronously; wait briefly so bootstrap does not race with error 5.
+        for _ in range(15):
+            chk = subprocess.run(["launchctl", "print", target], check=False, capture_output=True)
+            if chk.returncode != 0:
+                break
+            time.sleep(0.15)
+        subprocess.run(["launchctl", "enable", target], check=False, capture_output=True)
+        boot = None
+        for attempt in range(4):
+            boot = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if boot.returncode == 0:
+                break
+            time.sleep(0.35 * (attempt + 1))
+        if boot is None or boot.returncode != 0:
+            err = ((boot.stderr or boot.stdout) if boot is not None else "").strip()
             print(f"[Agent Confluo] Wrote {plist}, but launchctl bootstrap failed: {err}", file=sys.stderr)
             return 1
         subprocess.run(["launchctl", "kickstart", "-k", target], check=False, capture_output=True)
         healthy = _wait_health(clean_host, clean_port)
         print(f"[Agent Confluo] Installed macOS LaunchAgent: {plist}")
+        if named is not None:
+            print(f"[Agent Confluo] Process name: {MACOS_PROCESS_NAME} (Activity Monitor)")
         print(f"[Agent Confluo] Dashboard URL: {url} ({'LIVE' if healthy else 'starting...'})")
         print(f"[Agent Confluo] Logs: {log_path}")
         print("[Agent Confluo] Remove anytime with: confluo service uninstall")
@@ -344,11 +446,14 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
 def uninstall_service() -> int:
     if sys.platform == "darwin":
         plist = macos_plist_path()
+        launcher_dir = macos_launcher_dir()
         uid = os.getuid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{SERVICE_LABEL}"], check=False, capture_output=True)
         existed = plist.exists()
         if existed:
             plist.unlink()
+        if launcher_dir.exists():
+            shutil.rmtree(launcher_dir, ignore_errors=True)
         print(
             f"[Agent Confluo] Uninstalled macOS LaunchAgent ({plist})."
             if existed

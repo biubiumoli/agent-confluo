@@ -1416,9 +1416,12 @@ class TestParsersAndReconciliation(unittest.TestCase):
 
     def test_optional_service_templates_and_security_guards(self) -> None:
         import plistlib
+        import sys
         from agent_confluo.cli import main as cli_main
         from agent_confluo.service import (
+            MACOS_PROCESS_NAME,
             SERVICE_LABEL,
+            prepare_macos_named_launcher,
             render_linux_systemd_unit,
             render_macos_plist,
             render_windows_vbs,
@@ -1437,6 +1440,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         # CLI refuses non-loopback host cleanly with exit code 2 (never touches OS files!)
         self.assertEqual(cli_main(["service", "install", "--host", "0.0.0.0", "--port", "7890"]), 2)
         self.assertEqual(cli_main(["service", "install", "--port", "0"]), 2)
+        self.assertEqual(cli_main(["service", "status", "--host", "0.0.0.0", "--port", "7890"]), 2)
 
         # macOS plist template parses cleanly with stdlib plistlib even with XML-special chars
         sample_args = ["/opt/bin/confluo", "--host", "127.0.0.1", "--port", "7890", "--no-open", "--themes-dir", "/tmp/a&b<1>"]
@@ -1446,14 +1450,25 @@ class TestParsersAndReconciliation(unittest.TestCase):
             log_path=Path("/tmp/confluo.log"),
             home_dir=Path("/tmp/home"),
             env_path="/tmp/bin:/usr/bin",
+            pythonpath="/tmp/site&packages",
         )
         parsed = plistlib.loads(plist_xml.encode("utf-8"))
         self.assertEqual(parsed["Label"], SERVICE_LABEL)
         self.assertEqual(parsed["ProgramArguments"], sample_args)
         self.assertEqual(parsed["WorkingDirectory"], "/tmp/work&dir")
+        self.assertEqual(parsed["EnvironmentVariables"]["PYTHONPATH"], "/tmp/site&packages")
         self.assertTrue(parsed["RunAtLoad"])
         self.assertTrue(parsed["KeepAlive"])
         self.assertEqual(parsed["ProcessType"], "Background")
+
+        if sys.platform == "darwin":
+            with tempfile.TemporaryDirectory() as fake_home:
+                res = prepare_macos_named_launcher(home_dir=Path(fake_home))
+                if res is not None:
+                    launcher_bin, pkg_root = res
+                    self.assertEqual(launcher_bin.name, MACOS_PROCESS_NAME)
+                    self.assertTrue(launcher_bin.is_file())
+                    self.assertTrue((Path(pkg_root) / "agent_confluo").is_dir())
 
         # Linux systemd unit properly quotes and escapes % and spaces
         unit = render_linux_systemd_unit(

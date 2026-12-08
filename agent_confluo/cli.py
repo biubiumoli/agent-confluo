@@ -34,11 +34,25 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _set_process_title(name: str = "agent-confluo") -> None:
+    """Set a friendly process name on Linux via prctl(PR_SET_NAME) with zero external deps."""
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None)
+            # PR_SET_NAME = 15 (Linux kernel truncates at 15 bytes + NUL)
+            libc.prctl(15, name.encode("utf-8")[:15], 0, 0, 0)
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "service":
         return run_service_cli(raw_argv[1:])
 
+    _set_process_title("agent-confluo")
     args = build_parser().parse_args(raw_argv)
     themes_dir = Path(args.themes_dir).expanduser() if args.themes_dir else None
     try:

@@ -225,6 +225,7 @@ def open_third_party_sqlite_ro(
         return
 
     con: sqlite3.Connection | None = None
+    yielded = False
     try:
         with tempfile.TemporaryDirectory(prefix="confluo-ro-") as tmp_dir:
             try:
@@ -241,16 +242,24 @@ def open_third_party_sqlite_ro(
                 except OSError:
                     pass
             con = sqlite3.connect(str(dst_db), timeout=2.0)
-            con.execute("PRAGMA query_only=ON")
-            yield con
+            try:
+                con.execute("PRAGMA query_only=ON")
+                yielded = True
+                yield con
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
     except Exception:
-        yield None
-    finally:
         if con is not None:
             try:
                 con.close()
             except Exception:
                 pass
+        if not yielded:
+            yield None
 
 
 def parse_ts(val: object) -> float:

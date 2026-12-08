@@ -624,16 +624,18 @@ def sync_agy_quota(
         return cached_cols, cached_ts, "agy_not_found"
 
     try:
-        proc = subprocess.run(
-            [agy_bin, "usage", "--json"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-            check=False,
-        )
+        run_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 15,
+            "check": False,
+        }
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run([agy_bin, "usage", "--json"], **run_kwargs)
         if proc.returncode != 0 or not proc.stdout.strip():
             _LAST_AGY_FAIL_TS = now
             return cached_cols, cached_ts, f"cli_rc_{proc.returncode}"
