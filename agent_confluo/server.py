@@ -118,16 +118,13 @@ class ConfluoContext:
         self._snap_cache: dict[tuple[Any, ...], bytes] = {}
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._html_cache: tuple[int, int, bytes, str, str] | None = None
-        self._cn_asset_cache: dict[str, bytes] = {}
+        self._cn_asset_cache: dict[str, tuple[int, int, bytes, str]] = {}
         self._theme_asset_roots: dict[str, Path] = {}
 
-    def get_builtin_cn_asset(self, filename: str) -> bytes | None:
-        """Serve immutable built-in Chinese theme WebP assets safely with strict filename/magic checks."""
+    def get_builtin_cn_asset(self, filename: str) -> tuple[bytes, str] | None:
+        """Serve built-in Chinese theme WebP assets safely with mtime-validated ETag caching."""
         if not _CN_ASSET_NAME_RE.fullmatch(filename):
             return None
-        cached = self._cn_asset_cache.get(filename)
-        if cached is not None:
-            return cached
         target = (WEB_ASSETS_CN_DIR / filename).resolve()
         try:
             target.relative_to(WEB_ASSETS_CN_DIR)
@@ -136,13 +133,21 @@ class ConfluoContext:
         if not is_safe_regular_file(target):
             return None
         try:
+            st = target.stat()
+        except OSError:
+            return None
+        cached = self._cn_asset_cache.get(filename)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2], cached[3]
+        try:
             raw = target.read_bytes()
         except OSError:
             return None
         if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
             return None
-        self._cn_asset_cache[filename] = raw
-        return raw
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        self._cn_asset_cache[filename] = (st.st_mtime_ns, st.st_size, raw, etag)
+        return raw, etag
 
     def get_external_themes(self) -> dict[str, Any]:
         """Discover validated custom local themes on demand (zero restart required)."""
@@ -428,15 +433,27 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
 
                 if path.startswith("/assets/cn/"):
                     fname = unquote(path[len("/assets/cn/") :])
-                    raw_webp = ctx.get_builtin_cn_asset(fname)
-                    if raw_webp is None:
+                    asset = ctx.get_builtin_cn_asset(fname)
+                    if asset is None:
                         self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    raw_webp, etag = asset
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm and inm == etag:
+                        self._send_bytes(
+                            b"",
+                            "image/webp",
+                            status=HTTPStatus.NOT_MODIFIED,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                        )
                         return
                     self._send_bytes(
                         raw_webp,
                         "image/webp",
                         status=HTTPStatus.OK,
-                        cache_ctl="public, max-age=604800",
+                        cache_ctl="no-cache",
+                        etag=etag,
                     )
                     return
 

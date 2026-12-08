@@ -1683,7 +1683,7 @@ const THEMES = {
     ink:'#1e2e2b', ink2:'#485e5a', ink3:'#708580',
     c:'#298270', a:'#c48d29', r:'#3a72a6', w:'#c7533b', g:'#3d966c',
     cTx:'#1b6354', aTx:'#8c6111', rTx:'#245482', gTx:'#216e4a', wTx:'#963320' },
-  CN2: { id:'CN2', grp:'cn', mode:'day', tex:'tex-cn', art:'cn2', motif:'cn', effect:'petals', bgUrl:'/assets/cn/bg_cn2.webp',
+  CN2: { id:'CN2', grp:'cn', mode:'day', tex:'tex-cn', art:'cn2', motif:'cn', effect:'petals', bgUrl:'/assets/cn/bg_cn2.webp?v=2',
     name:'宣纸泼荷', nameEn:'Splashed Ink Lotus', tip:'宋代泼彩水墨荷韵 · 桑皮宣纸大留白、黛蓝荷叶、粉荷莲蓬与杏黄水痕', tipEn:'Song wet-on-wet watercolor lotus · fibrous Xuan paper, indigo lotus leaves, blush petals, and apricot mist',
     bg:'#faf6ed', sf:'rgba(255,253,249,0.88)', sfHex:'#fffdf9', actCol:'#cc606d', well:'rgba(246,240,232,0.86)', hov:'#f7efe7',
     pillBg:'rgba(204,96,109,0.09)', pillAct:'#ffffff', pillSh:'0 1px 2px rgba(46,40,37,0.08)',
@@ -4982,7 +4982,7 @@ function renderSupportingArt(t) {
     _dynArtSlots.sessFoot = midStickerImg(ART.wn_bough, 30, '', 'transform:scaleX(-1);');
   }
   else if (String(t.art).startsWith('cn')) {
-    const u = k => `/assets/cn/${k}.webp`;
+    const u = k => `/assets/cn/${k}.webp?v=2`;
     if (t.effect === 'goldfoil' && ambFx) ambFx.innerHTML = buildCnGoldFoil(t);
     else if (t.effect === 'petals' && ambFx) ambFx.innerHTML = buildCnPetals(t);
     else if (t.effect === 'inkmist' && ambFx) ambFx.innerHTML = buildCnInkMist();
