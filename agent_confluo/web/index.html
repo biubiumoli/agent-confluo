@@ -2783,6 +2783,57 @@ let _lastArtRenderKey = null;
 let _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
 const _bgDecodeCache = new Map();
 let _bgImgLoadBound = false;
+let _bgSwapSeq = 0;
+let _themeRafId = 0;
+const _prewarmedGroups = new Set();
+
+function getThemeBgSrc(t) {
+  if (!t || !t.art) return '';
+  return t.bgUrl || BG[t.art] || '';
+}
+
+function prewarmImageSrc(src, highPriority = false) {
+  if (!src || _bgDecodeCache.has(src)) return _bgDecodeCache.get(src) || null;
+  const img = new Image();
+  img.decoding = 'async';
+  if ('fetchPriority' in img) img.fetchPriority = highPriority ? 'high' : 'low';
+  img.src = src;
+  if (img.decode) img.decode().catch(() => {});
+  _bgDecodeCache.set(src, img);
+  return img;
+}
+
+function prewarmThemeAssets(themeId, highPriority = false) {
+  const t = THEMES[themeId];
+  if (!t || !t.art) return;
+  const bg = getThemeBgSrc(t);
+  if (bg) prewarmImageSrc(bg, highPriority);
+  if (Array.isArray(t.bgOverlays)) {
+    for (const ov of t.bgOverlays) {
+      if (ov && ov.src) prewarmImageSrc(ov.src, highPriority);
+    }
+  }
+  if (highPriority && t.custom && t.stickers) {
+    Object.values(t.stickers).forEach(items => {
+      if (!Array.isArray(items)) return;
+      items.forEach(it => { if (it && it.src) prewarmImageSrc(it.src, false); });
+    });
+  }
+}
+
+function prewarmThemeGroup(grp) {
+  if (!grp || _prewarmedGroups.has(grp)) return;
+  const ids = GROUPS[grp] || [];
+  const artIds = ids.filter(id => THEMES[id] && THEMES[id].art);
+  if (!artIds.length) return;
+  _prewarmedGroups.add(grp);
+  artIds.forEach((id, idx) => {
+    setTimeout(() => {
+      if (document.visibilityState === 'hidden') return;
+      prewarmThemeAssets(id, false);
+    }, 120 * idx + 180);
+  });
+}
 function syncAmbientBgOverlays() {
   const ovWrap = document.getElementById('ambient-bg-overlays');
   const bgEl = document.getElementById('ambient-bg-img');
@@ -2840,26 +2891,31 @@ function setAmbientBackdrop(src, overlays = null) {
     _bgImgLoadBound = true;
     bgEl.addEventListener('load', syncAmbientBgOverlays);
   }
+  const seq = ++_bgSwapSeq;
   if (!src) {
     bgEl.classList.add('hidden');
     if (bgEl.hasAttribute('src')) bgEl.removeAttribute('src');
     setAmbientBgOverlays(null);
     return;
   }
-  if (!_bgDecodeCache.has(src)) {
-    const pre = new Image();
-    pre.decoding = 'async';
-    pre.src = src;
-    if (pre.decode) pre.decode().catch(() => {});
-    _bgDecodeCache.set(src, pre);
+  const pre = prewarmImageSrc(src, true);
+  const applyNow = () => {
+    if (seq !== _bgSwapSeq) return;
+    if (bgEl.getAttribute('src') !== src) bgEl.src = src;
+    bgEl.classList.remove('hidden');
+    setAmbientBgOverlays(overlays);
+    if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
+  };
+  if (pre && pre.complete && pre.naturalWidth > 0) {
+    applyNow();
+    return;
   }
-  if (bgEl.getAttribute('src') !== src) {
-    bgEl.src = src;
-    if (bgEl.decode) bgEl.decode().catch(() => {});
+  // Keep previous frame steady while fetching/decoding cold network image, then swap cleanly
+  if (pre && pre.decode) {
+    pre.decode().then(applyNow, applyNow);
+  } else {
+    applyNow();
   }
-  bgEl.classList.remove('hidden');
-  setAmbientBgOverlays(overlays);
-  if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
 }
 
 function resolveThemeMotif(t) {
@@ -5036,6 +5092,35 @@ function renderSupportingArt(t) {
   renderCardEdgeTrims(t);
 }
 
+function switchThemeFast(themeId, groupChanged = false) {
+  if (!themeId || !THEMES[themeId]) return;
+  ST.theme = themeId;
+  try { localStorage.setItem('confluo_theme', ST.theme); } catch(_) {}
+  const t = THEMES[ST.theme];
+  hideAllFixedTips();
+
+  // Phase 1 (immediate same-frame visual paint: button state + CSS palette + pre-decoded backdrop)
+  if (groupChanged) {
+    renderThemeBar();
+  } else {
+    document.querySelectorAll('#theme-bar .th-b').forEach(el => {
+      el.classList.toggle('active', el.dataset.th === ST.theme);
+    });
+  }
+  applyThemeTokens(t);
+  renderSupportingArt(t);
+
+  const actBtn = Array.from(document.querySelectorAll('#theme-bar .th-b')).find(el => el.dataset.th === ST.theme);
+  if (actBtn && actBtn.scrollIntoView) actBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+
+  // Phase 2 (coalesced next-frame SVG chart recolor so rapid clicks never block UI)
+  if (_themeRafId) cancelAnimationFrame(_themeRafId);
+  _themeRafId = requestAnimationFrame(() => {
+    _themeRafId = 0;
+    render({ skipThemeChrome: true });
+  });
+}
+
 function renderThemeBar() {
   document.querySelectorAll('.tg-b').forEach(b => b.classList.toggle('active', b.dataset.tgrp === ST.tgrp));
   const ids = GROUPS[ST.tgrp];
@@ -5060,13 +5145,12 @@ function renderThemeBar() {
       tb.scrollLeft = Math.max(0, rLeft - (tb.clientWidth - initActBtn.offsetWidth) / 2);
     }
   }
-  document.querySelectorAll('.th-b').forEach(b => b.onclick = () => {
-    ST.theme = b.dataset.th;
-    try { localStorage.setItem('confluo_theme', ST.theme); } catch(_) {}
-    render();
-    const actBtn = Array.from(document.querySelectorAll('#theme-bar .th-b')).find(el => el.dataset.th === ST.theme);
-    if (actBtn && actBtn.scrollIntoView) actBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+  document.querySelectorAll('.th-b').forEach(b => {
+    b.onpointerenter = () => prewarmThemeAssets(b.dataset.th, true);
+    b.ontouchstart = () => prewarmThemeAssets(b.dataset.th, true);
+    b.onclick = () => switchThemeFast(b.dataset.th, false);
   });
+  prewarmThemeGroup(ST.tgrp);
 }
 
 async function loadExternalThemes() {
@@ -5093,7 +5177,11 @@ async function loadExternalThemes() {
         ST.tgrp = THEMES[saved].grp;
       }
     } catch (_) {}
-    if (added > 0) render();
+    if (added > 0) {
+      _prewarmedGroups.delete('art');
+      _prewarmedGroups.delete('cn');
+      render();
+    }
   } catch (_) {}
 }
 
@@ -6368,14 +6456,16 @@ function buildOfflineSnapshot() {
   };
 }
 
-function render() {
+function render(opts = {}) {
   hideAllFixedTips();
   syncStaticI18n();
   const ep = estPfx();
   const t = THEMES[ST.theme];
-  applyThemeTokens(t);
-  renderThemeBar();
-  renderSupportingArt(t);
+  if (!opts.skipThemeChrome) {
+    applyThemeTokens(t);
+    renderThemeBar();
+    renderSupportingArt(t);
+  }
   renderLiveBadge();
 
   document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
@@ -8089,13 +8179,15 @@ document.querySelectorAll('.tm-b').forEach(b=>b.onclick=()=>{ ST.tm=b.dataset.tm
 document.querySelectorAll('.hm-b').forEach(b=>b.onclick=()=>{ ST.hm=b.dataset.hm; document.querySelectorAll('.hm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
 document.querySelectorAll('.bm-b').forEach(b=>b.onclick=()=>{ ST.bm=b.dataset.bm; document.querySelectorAll('.bm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
 document.querySelectorAll('.lang-b').forEach(b => b.onclick = () => setLang(b.dataset.lang));
-document.querySelectorAll('.tg-b').forEach(b=>b.onclick=()=>{
-  ST.tgrp = b.dataset.tgrp;
-  ST.theme = GROUPS[ST.tgrp][0];
-  try { localStorage.setItem('confluo_theme', ST.theme); } catch(_) {}
-  render();
-  const tb = document.getElementById('theme-bar');
-  if (tb) tb.scrollLeft = 0;
+document.querySelectorAll('.tg-b').forEach(b => {
+  b.onpointerenter = () => prewarmThemeGroup(b.dataset.tgrp);
+  b.ontouchstart = () => prewarmThemeGroup(b.dataset.tgrp);
+  b.onclick = () => {
+    ST.tgrp = b.dataset.tgrp;
+    switchThemeFast(GROUPS[ST.tgrp][0], true);
+    const tb = document.getElementById('theme-bar');
+    if (tb) tb.scrollLeft = 0;
+  };
 });
 
 const modalMaskEl = document.getElementById('modal-mask');
