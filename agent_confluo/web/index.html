@@ -3250,13 +3250,13 @@ function renderCardImmersiveArt(t) {
   // Pick a tasteful soft ghosted illustration stamp from current theme's existing assets (zero extra image bytes!)
   const customSt = (t.custom && t.stickers) ? Object.values(t.stickers).flat().map(x => x && x.src).filter(Boolean) : [];
   const cnStampsById = {
-    CN1: ['/assets/cn/stk_mountain.webp', '/assets/cn/stk_cloud_teal.webp'],
-    CN2: ['/assets/cn/stk_lotus_pink.webp', '/assets/cn/stk_cloud_peach.webp'],
+    CN1: ['/assets/cn/stk_cn1_peak.webp', '/assets/cn/stk_cloud_teal.webp'],
+    CN2: ['/assets/cn/stk_lotus_pink.webp', '/assets/cn/stk_cn2_pod.webp'],
     CN3: ['/assets/cn/stk_plum.webp', '/assets/cn/stk_butterfly.webp'],
-    CN4: ['/assets/cn/stk_crane.webp', '/assets/cn/stk_bamboo.webp'],
-    CN5: ['/assets/cn/stk_lotus_jade.webp', '/assets/cn/stk_cloud_teal.webp'],
-    CN6: ['/assets/cn/stk_wave.webp', '/assets/cn/stk_pavilion.webp'],
-    CN7: ['/assets/cn/stk_maple.webp', '/assets/cn/stk_mountain.webp'],
+    CN4: ['/assets/cn/stk_crane.webp', '/assets/cn/stk_cn4_peak.webp'],
+    CN5: ['/assets/cn/stk_cn5_peak.webp', '/assets/cn/stk_cn5_veil.webp'],
+    CN6: ['/assets/cn/stk_cn6_branch.webp', '/assets/cn/stk_cn6_cloud.webp'],
+    CN7: ['/assets/cn/stk_maple.webp', '/assets/cn/stk_cn7_peak.webp'],
     CN8: ['/assets/cn/stk_n_cloud.webp', '/assets/cn/stk_n_moon.webp'],
   };
   const stampByMotif = {
@@ -4718,27 +4718,28 @@ function renderSupportingArt(t) {
     else if (t.effect === 'maple' && ambFx) ambFx.innerHTML = buildCnMaple();
     else if (t.effect === 'osmanthus' && ambFx) ambFx.innerHTML = buildCnOsmanthus();
 
+    // Strictly subject-, palette-, and elevation-matched stickers with Song-dynasty restraint (留白 — never stuff unrelated props!)
     const cnLayouts = {
-      cn1: { qo: ['stk_cloud_teal', 32], ac: ['stk_boat', 26], ov: ['stk_pavilion', 44], pl: ['stk_mountain', 40], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_fan', 42], ovM: ['stk_boat', 22], modM: ['stk_cloud_teal', 24], foot: ['stk_mountain', 28] },
-      cn2: { qo: ['stk_cloud_peach', 32], ac: ['stk_lotus_jade', 34], ov: ['stk_lotus_pink', 40], pl: ['stk_koi', 42], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_fan', 42], ovM: ['stk_lotus_pink', 24], modM: ['stk_cloud_peach', 24], foot: ['stk_lotus_jade', 26] },
-      cn3: { qo: ['stk_cloud_peach', 32], ac: ['stk_butterfly', 32], ov: ['stk_pavilion', 44], pl: ['stk_plum', 44], mo: ['stk_seal', 24], dg: ['stk_lotus_pink', 32], se: ['stk_fan', 42], ovM: ['stk_butterfly', 24], modM: ['stk_cloud_peach', 24], foot: ['stk_plum', 28] },
-      cn4: { qo: ['stk_boat', 26], ac: ['stk_bamboo', 36], ov: ['stk_crane', 42], pl: ['stk_pavilion', 42], mo: ['stk_seal', 24], dg: ['stk_fan', 38], se: ['stk_bamboo', 40], ovM: ['stk_boat', 22], modM: ['stk_seal', 22], foot: ['stk_crane', 28] },
-      cn5: { qo: ['stk_cloud_teal', 32], ac: ['stk_lotus_jade', 34], ov: ['stk_crane', 42], pl: ['stk_fan', 44], mo: ['stk_gourd', 28], dg: ['stk_mountain', 34], se: ['stk_bamboo', 40], ovM: ['stk_cloud_teal', 24], modM: ['stk_lotus_jade', 24], foot: ['stk_fan', 28] },
-      cn6: { qo: ['stk_cloud_teal', 32], ac: ['stk_butterfly', 32], ov: ['stk_pavilion', 44], pl: ['stk_wave', 42], mo: ['stk_gourd', 28], dg: ['stk_fan', 38], se: ['stk_crane', 42], ovM: ['stk_wave', 26], modM: ['stk_cloud_teal', 24], foot: ['stk_pavilion', 28] },
-      cn7: { qo: ['stk_cloud_teal', 32], ac: ['stk_bamboo', 36], ov: ['stk_maple', 42], pl: ['stk_mountain', 42], mo: ['stk_seal', 24], dg: ['stk_gourd', 34], se: ['stk_koi', 42], ovM: ['stk_maple', 26], modM: ['stk_mountain', 26], foot: ['stk_bamboo', 28] },
-      cn8: { qo: ['stk_n_cloud', 34], ac: ['stk_n_moon', 36], ov: ['stk_n_lantern', 46], pl: ['stk_n_wave', 42], mo: ['stk_n_osmanthus', 28], dg: ['stk_n_koi', 42], se: ['stk_n_osmanthus', 42], ovM: ['stk_n_cloud', 24], modM: ['stk_n_moon', 26], foot: ['stk_n_wave', 28] },
+      cn1: { qo: ['stk_cloud_teal', 32], ov: ['stk_cn1_peak', 38], mo: ['stk_seal', 22], se: ['stk_boat', 26], ovM: ['stk_cloud_teal', 22] },
+      cn2: { ac: ['stk_cn2_pod', 34], ov: ['stk_lotus_pink', 38], mo: ['stk_seal', 22], se: ['stk_lotus_jade', 36], ovM: ['stk_lotus_pink', 24] },
+      cn3: { qo: ['stk_cloud_peach', 32], ac: ['stk_butterfly', 30], pl: ['stk_plum', 44], se: ['stk_butterfly', 30], ovM: ['stk_cloud_peach', 22] },
+      cn4: { ac: ['stk_cn4_bamboo', 34], ov: ['stk_crane', 40], pl: ['stk_cn4_peak', 36], mo: ['stk_seal', 22] },
+      cn5: { qo: ['stk_cn5_veil', 30], pl: ['stk_cn5_peak', 36], ovM: ['stk_cn5_veil', 22] },
+      cn6: { qo: ['stk_cn6_cloud', 32], ov: ['stk_cn6_pavilion', 42], pl: ['stk_cn6_branch', 44], ovM: ['stk_cn6_cloud', 22] },
+      cn7: { ac: ['stk_bamboo', 34], ov: ['stk_maple', 40], pl: ['stk_cn7_peak', 36], mo: ['stk_seal', 22], ovM: ['stk_maple', 24] },
+      cn8: { qo: ['stk_n_cloud', 34], ac: ['stk_n_moon', 34], ov: ['stk_n_osmanthus', 40], se: ['stk_n_wave', 38], ovM: ['stk_n_cloud', 24] },
     };
     const Lc = cnLayouts[t.art] || cnLayouts.cn1;
-    qo.innerHTML = `<img src="${u(Lc.qo[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-${Math.round(Lc.qo[1]*0.65)}px;left:20%;height:${Lc.qo[1]}px;" />`;
-    ac.innerHTML = `<img src="${u(Lc.ac[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ac[1]*0.68)}px;left:56%;height:${Lc.ac[1]}px;" />`;
-    ov.innerHTML = `<img src="${u(Lc.ov[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ov[1]*0.72)}px;left:72%;height:${Lc.ov[1]}px;transform:translateX(-50%);" />`;
-    pl.innerHTML = `<img src="${u(Lc.pl[0])}" alt="" decoding="async" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.pl[1]*0.68)}px;height:${Lc.pl[1]}px;" />`;
-    mo.innerHTML = `<img src="${u(Lc.mo[0])}" alt="" decoding="async" class="w-auto object-contain" style="height:${Lc.mo[1]}px;" />`;
-    dg.innerHTML = `<img src="${u(Lc.dg[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-13px;left:74%;height:${Lc.dg[1]}px;transform:translateX(-50%);" />`;
-    se.innerHTML = `<img src="${u(Lc.se[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.se[1]*0.68)}px;left:36%;height:${Lc.se[1]}px;transform:translateX(-50%);" />`;
-    if (ovMid) ovMid.innerHTML = midStickerImg(u(Lc.ovM[0]), Lc.ovM[1], 'cn');
-    if (modMid) modMid.innerHTML = midStickerImg(u(Lc.modM[0]), Lc.modM[1], '');
-    _dynArtSlots.sessFoot = midStickerImg(u(Lc.foot[0]), Lc.foot[1], '');
+    if (Lc.qo) qo.innerHTML = `<img src="${u(Lc.qo[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95" style="top:-${Math.round(Lc.qo[1]*0.65)}px;left:20%;height:${Lc.qo[1]}px;" />`;
+    if (Lc.ac) ac.innerHTML = `<img src="${u(Lc.ac[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain opacity-95 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ac[1]*0.68)}px;left:56%;height:${Lc.ac[1]}px;" />`;
+    if (Lc.ov) ov.innerHTML = `<img src="${u(Lc.ov[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.ov[1]*0.72)}px;left:72%;height:${Lc.ov[1]}px;transform:translateX(-50%);" />`;
+    if (Lc.pl) pl.innerHTML = `<img src="${u(Lc.pl[0])}" alt="" decoding="async" class="hidden sm:block absolute right-7 w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.pl[1]*0.68)}px;height:${Lc.pl[1]}px;" />`;
+    if (Lc.mo) mo.innerHTML = `<img src="${u(Lc.mo[0])}" alt="" decoding="async" class="w-auto object-contain" style="height:${Lc.mo[1]}px;" />`;
+    if (Lc.dg) dg.innerHTML = `<img src="${u(Lc.dg[0])}" alt="" decoding="async" class="hidden sm:block absolute w-auto object-contain z-10" style="bottom:-13px;left:74%;height:${Lc.dg[1]}px;transform:translateX(-50%);" />`;
+    if (Lc.se) se.innerHTML = `<img src="${u(Lc.se[0])}" alt="" decoding="async" class="absolute w-auto object-contain z-10 art-pet" data-pet="cn" style="top:-${Math.round(Lc.se[1]*0.68)}px;left:36%;height:${Lc.se[1]}px;transform:translateX(-50%);" />`;
+    if (ovMid && Lc.ovM) ovMid.innerHTML = midStickerImg(u(Lc.ovM[0]), Lc.ovM[1], 'cn');
+    if (modMid && Lc.modM) modMid.innerHTML = midStickerImg(u(Lc.modM[0]), Lc.modM[1], '');
+    if (Lc.foot) _dynArtSlots.sessFoot = midStickerImg(u(Lc.foot[0]), Lc.foot[1], '');
   }
   populateEmptyHeaderMotifs(t);
   syncDynamicArtSlots();

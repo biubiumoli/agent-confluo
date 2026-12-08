@@ -1398,7 +1398,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{port}"
                 # Valid built-in Chinese backdrop & transparent sticker WebP
-                for fname in ("bg_cn1.webp", "bg_cn8.webp", "stk_cloud_teal.webp", "stk_n_lantern.webp"):
+                for fname in ("bg_cn1.webp", "bg_cn8.webp", "stk_cloud_teal.webp", "stk_n_osmanthus.webp"):
                     with urllib.request.urlopen(f"{base}/assets/cn/{fname}", timeout=5) as resp:
                         self.assertEqual(resp.status, 200)
                         self.assertEqual(resp.headers.get("Content-Type"), "image/webp")
