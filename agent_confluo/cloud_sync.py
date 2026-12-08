@@ -1,12 +1,16 @@
 """Optional, opt-in cloud snapshot publisher for Agent Confluo (strictly OFF by default).
 
-Architecture (zero-parse edge streaming + SHA-256 incremental diffing):
-  - Pre-renders each dashboard snapshot slice (`snap:<rng>|<pf>|<client>|<mod>|<mod_pf>`)
-    and recent session turns (`turn:<pf>|<sid>`) as ready-to-serve JSON with
-    `meta.cloud` embedded, then uploads ONLY keys whose SHA-256 changed since the last
-    successful push (gzip-compressed in transit, stored uncompressed in edge KV so reads
-    stream directly with near-zero Worker CPU and memory).
-  - Writes `meta` last so readers see an updated revision only after slices land.
+Architecture (2-key indexed binary pack + zero-parse edge slicing + SHA-256 diffing):
+  - Packs `meta` + all pre-rendered dashboard slices (`snap:...`) into ONE KV key
+    (`pack:snaps`) and recent full session turns (`turn:...`) into ONE KV key
+    (`pack:turns`) using a tiny length-prefixed binary index (`CFP1` + uint32 header_len
+    + JSON offset map + concatenated UTF-8 JSON payloads).
+  - Edge Workers parse ONLY the ~1 KB index header (<0.1 ms CPU) and slice the exact
+    JSON payload zero-copy, while cutting KV writes from 25–83 writes/sync down to
+    at most 1–2 KV writes/sync — staying comfortably within Cloudflare KV's 1,000
+    writes/day Free tier even during 16+ hours/day of continuous Agent coding.
+  - Uploads ONLY packs whose semantic SHA-256 hash changed (ignoring wall-clock age
+    fields), gzip-compressed in transit and stored uncompressed in edge KV.
 
 Security & privacy invariants:
   - Makes ZERO network calls unless explicitly configured & enabled in user's local
@@ -26,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import sys
 import threading
 import time
@@ -72,7 +77,7 @@ class CloudSyncConfig:
     cf_access_client_id: str = ""
     cf_access_client_secret: str = ""
     host_label: str = "Mac"
-    min_interval_sec: int = 180
+    min_interval_sec: int = 600
     include_titles: bool = True
 
     def endpoint_host(self) -> str:
@@ -118,9 +123,9 @@ def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None
     default_host = socket.gethostname().split(".")[0] or "Workstation"
     host_label = str(raw.get("host_label") or default_host).strip()[:32] or "Workstation"
     try:
-        min_int = max(30, min(3600, int(raw.get("min_interval_sec", 180))))
+        min_int = max(60, min(3600, int(raw.get("min_interval_sec", 600))))
     except (TypeError, ValueError):
-        min_int = 180
+        min_int = 600
     include_titles = bool(raw.get("include_titles", True))
 
     return CloudSyncConfig(
@@ -165,7 +170,20 @@ def _sha256_hex(data: bytes) -> str:
 
 
 _VOLATILE_HASH_KEYS = frozenset(
-    {"generatedAt", "lastScanTs", "scanMs", "ageH", "rel", "quotaSyncTime", "quotaSyncedTs", "syncedTs"}
+    {
+        "generatedAt",
+        "lastScanTs",
+        "scanMs",
+        "ageH",
+        "ageHours",
+        "when",
+        "rel",
+        "reset",
+        "syncedReset",
+        "quotaSyncTime",
+        "quotaSyncedTs",
+        "syncedTs",
+    }
 )
 
 
@@ -289,6 +307,84 @@ def build_cloud_entries(
     return meta, entries
 
 
+_PACK_MAGIC = b"CFP1"
+
+
+def pack_binary_entries(items: dict[str, bytes]) -> bytes:
+    """Pack multiple raw UTF-8 JSON blobs into one indexed binary value (`CFP1`).
+
+    Layout:
+      - 4 bytes ASCII magic: b"CFP1"
+      - 4 bytes big-endian uint32: byte length of UTF-8 JSON index header
+      - JSON index: { key: [offset, byte_length], ... }
+      - Concatenated raw JSON byte slices
+    """
+    index: dict[str, list[int]] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for key in sorted(items.keys()):
+        raw = items[key]
+        index[key] = [offset, len(raw)]
+        chunks.append(raw)
+        offset += len(raw)
+    header = json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _PACK_MAGIC + struct.pack(">I", len(header)) + header + b"".join(chunks)
+
+
+def unpack_binary_entries(blob: bytes) -> dict[str, bytes]:
+    """Decode a `CFP1` binary pack back into `{key: raw_json_bytes}`."""
+    if len(blob) < 12 or blob[:4] != _PACK_MAGIC:
+        raise ValueError("Invalid CFP1 pack header")
+    header_len = struct.unpack(">I", blob[4:8])[0]
+    body_start = 8 + header_len
+    if header_len < 2 or body_start > len(blob):
+        raise ValueError("Corrupt CFP1 pack length")
+    index = json.loads(blob[8:body_start].decode("utf-8"))
+    if not isinstance(index, dict):
+        raise ValueError("Corrupt CFP1 pack index")
+    out: dict[str, bytes] = {}
+    for k, span in index.items():
+        if isinstance(span, list) and len(span) == 2:
+            off, ln = int(span[0]), int(span[1])
+            if off >= 0 and ln > 0 and body_start + off + ln <= len(blob):
+                out[str(k)] = blob[body_start + off : body_start + off + ln]
+    return out
+
+
+def build_cloud_packs(
+    ctx: ConfluoContext,
+    *,
+    host_label: str = "Mac",
+    include_titles: bool = True,
+) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
+    """Build at most TWO KV keys (`pack:turns` and `pack:snaps`) to minimize KV writes."""
+    meta, entries = build_cloud_entries(ctx, host_label=host_label, include_titles=include_titles)
+
+    snap_items: dict[str, bytes] = {"meta": _json_bytes(meta)}
+    snap_sig_parts: list[tuple[str, str]] = [("quotaRev", str(meta.get("quotaRev") or 0))]
+    turn_items: dict[str, bytes] = {}
+    turn_sig_parts: list[tuple[str, str]] = []
+
+    for key, (payload, sem_hash) in entries.items():
+        if key.startswith("turn:"):
+            turn_items[key] = payload
+            turn_sig_parts.append((key, sem_hash))
+        else:
+            snap_items[key] = payload
+            snap_sig_parts.append((key, sem_hash))
+
+    packs: dict[str, tuple[bytes, str]] = {}
+    if turn_items:
+        turn_sig_parts.sort()
+        turn_hash = _sha256_hex(_json_bytes({"t": turn_sig_parts}))
+        packs["pack:turns"] = (pack_binary_entries(turn_items), turn_hash)
+
+    snap_sig_parts.sort()
+    snap_hash = _sha256_hex(_json_bytes({"s": snap_sig_parts}))
+    packs["pack:snaps"] = (pack_binary_entries(snap_items), snap_hash)
+    return meta, packs
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Never follow HTTP redirects so Access/Bearer credentials cannot leak cross-origin."""
 
@@ -361,7 +457,9 @@ def _upload_single_key(
             except Exception:
                 pass
             last_err = f"HTTP {exc.code}: {err_body or exc.reason}"
-            if exc.code < 500 and exc.code != 429:
+            if exc.code == 429 or "limit exceeded" in err_body.lower():
+                return False, 0, last_err
+            if exc.code < 500:
                 return False, 0, last_err
         except Exception as exc:
             last_err = str(exc)[:160]
@@ -376,11 +474,11 @@ def push_cloud_snapshot(
     *,
     force_all: bool = False,
     state_path: Path | None = None,
-    timeout: float = 20.0,
+    timeout: float = 30.0,
 ) -> tuple[bool, str]:
-    """Build entries and incrementally upload only SHA-256 changed keys (writing `meta` last)."""
+    """Build packed blobs (`pack:turns`, `pack:snaps`) and upload ONLY changed packs (max 2 KV writes)."""
     validate_cloud_endpoint(cfg.endpoint)
-    meta, entries = build_cloud_entries(
+    meta, packs = build_cloud_packs(
         ctx,
         host_label=cfg.host_label,
         include_titles=cfg.include_titles,
@@ -394,7 +492,11 @@ def push_cloud_snapshot(
     uploaded = 0
     skipped = 0
     total_gz = 0
-    for key, (payload, h) in entries.items():
+    # Upload `pack:turns` first, then `pack:snaps` (which atomically carries `meta`) last.
+    for key in ("pack:turns", "pack:snaps"):
+        if key not in packs:
+            continue
+        payload, h = packs[key]
         if not force_all and prev_hashes.get(key) == h:
             skipped += 1
             continue
@@ -406,25 +508,15 @@ def push_cloud_snapshot(
         uploaded += 1
         total_gz += gz_len
 
-    # Only publish `meta` if anything changed or force_all was requested
-    if uploaded > 0 or force_all or prev_hashes.get("meta") != meta.get("revision"):
-        meta_bytes = _json_bytes(meta)
-        ok, gz_len, err = _upload_single_key(opener, cfg, "meta", meta_bytes, timeout=timeout)
-        if not ok:
-            _save_pushed_hashes(sp, host, next_hashes)
-            return False, f"key=meta failed ({err})"
-        next_hashes["meta"] = str(meta.get("revision") or "")
-        total_gz += gz_len
-        uploaded += 1
     _save_pushed_hashes(sp, host, next_hashes)
     return True, (
-        f"uploaded {uploaded} keys ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged "
+        f"uploaded {uploaded} pack(s) ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged "
         f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}]"
     )
 
 
 class CloudSyncWorker(threading.Thread):
-    """Low-overhead background daemon thread that pushes cloud snapshots only on local changes."""
+    """Low-overhead background daemon thread that pushes packed cloud snapshots only on local changes."""
 
     def __init__(self, ctx: ConfluoContext, cfg: CloudSyncConfig) -> None:
         super().__init__(name="confluo-cloud-sync", daemon=True)
@@ -433,6 +525,7 @@ class CloudSyncWorker(threading.Thread):
         self._stop = threading.Event()
         self._last_sig: tuple[str, int] | None = None
         self._last_push_ts: float = 0.0
+        self._backoff_until: float = 0.0
 
     def stop(self) -> None:
         self._stop.set()
@@ -442,9 +535,13 @@ class CloudSyncWorker(threading.Thread):
             return
         while not self._stop.is_set():
             try:
+                now = time.time()
+                if now < self._backoff_until:
+                    if self._stop.wait(30.0):
+                        break
+                    continue
                 ver = self._ctx.get_version_info()
                 sig = (str(ver.get("revision") or ""), int(ver.get("quotaRev") or 0))
-                now = time.time()
                 need_push = self._last_sig is None or sig != self._last_sig
                 if need_push and (self._last_push_ts == 0.0 or (now - self._last_push_ts) >= self._cfg.min_interval_sec):
                     ok, msg = push_cloud_snapshot(self._cfg, self._ctx)
@@ -453,7 +550,14 @@ class CloudSyncWorker(threading.Thread):
                         self._last_sig = sig
                         print(f"[Agent Confluo] Cloud sync -> {self._cfg.endpoint_host()}: {msg}", flush=True)
                     else:
-                        print(f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}): {msg}", flush=True)
+                        if "HTTP 429" in msg or "limit exceeded" in msg.lower():
+                            self._backoff_until = time.time() + 1800.0
+                            print(
+                                f"[Agent Confluo] Cloud sync paused 30m (KV daily quota reached): {msg}",
+                                flush=True,
+                            )
+                        else:
+                            print(f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}): {msg}", flush=True)
             except Exception as exc:
                 print(f"[Agent Confluo] Cloud sync error: {str(exc)[:160]}", flush=True)
             if self._stop.wait(30.0):

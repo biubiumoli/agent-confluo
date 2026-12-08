@@ -1535,6 +1535,21 @@ class TestParsersAndReconciliation(unittest.TestCase):
             # Semantic hash must stay stable across consecutive builds when data is unchanged
             _, entries2 = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
             self.assertEqual(entries2[k7][1], h7)
+
+            # Binary packs consolidate all slices into at most 2 KV keys (`pack:snaps`, `pack:turns`)
+            from unittest.mock import patch
+            from agent_confluo.cloud_sync import build_cloud_packs, unpack_binary_entries
+
+            with patch("time.time", return_value=1796756000.0):
+                _, packs1 = build_cloud_packs(ctx, host_label="TestMac", include_titles=False)
+                _, packs2 = build_cloud_packs(ctx, host_label="TestMac", include_titles=False)
+            self.assertIn("pack:snaps", packs1)
+            self.assertLessEqual(len(packs1), 2)
+            unpacked = unpack_binary_entries(packs1["pack:snaps"][0])
+            self.assertIn("meta", unpacked)
+            self.assertIn(k7, unpacked)
+            self.assertEqual(json.loads(unpacked["meta"].decode("utf-8"))["mode"], "cloud")
+            self.assertEqual(packs1["pack:snaps"][1], packs2["pack:snaps"][1])
         finally:
             srv.server_close()
 

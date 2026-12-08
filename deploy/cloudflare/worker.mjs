@@ -12,9 +12,9 @@
  *  - Streams pre-rendered JSON snapshots directly from Workers KV with near-zero Worker CPU.
  */
 
-const MAX_UPLOAD_COMPRESSED_BYTES = 4 * 1024 * 1024;
-const MAX_UPLOAD_DECOMPRESSED_BYTES = 8 * 1024 * 1024;
-const KEY_RE = /^(?:meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|turn:[a-zA-Z0-9_|.:/@ -]{1,220})$/;
+const MAX_UPLOAD_COMPRESSED_BYTES = 8 * 1024 * 1024;
+const MAX_UPLOAD_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
+const KEY_RE = /^(?:pack:(?:snaps|turns)|meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|turn:[a-zA-Z0-9_|.:/@ -]{1,220})$/;
 const CN_ASSET_RE = /^[a-z0-9_-]{1,48}\.webp$/;
 const ART_ASSET_RE = /^[a-f0-9]{16}\.(?:webp|png|jpg)$/;
 const THEME_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -157,6 +157,45 @@ function streamJsonResp(stream, cacheCtl = "no-store") {
   });
 }
 
+function isValidPack(bytes) {
+  if (!bytes || bytes.byteLength < 12) return false;
+  if (bytes[0] !== 0x43 || bytes[1] !== 0x46 || bytes[2] !== 0x50 || bytes[3] !== 0x31) return false;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerLen = dv.getUint32(4, false);
+  return headerLen >= 2 && 8 + headerLen <= bytes.byteLength;
+}
+
+function sliceFromPack(buf, candidateKeys) {
+  if (!buf || buf.byteLength < 12) return null;
+  const u8 = new Uint8Array(buf);
+  if (u8[0] !== 0x43 || u8[1] !== 0x46 || u8[2] !== 0x50 || u8[3] !== 0x31) return null;
+  const headerLen = new DataView(buf).getUint32(4, false);
+  const bodyStart = 8 + headerLen;
+  if (headerLen < 2 || bodyStart > buf.byteLength) return null;
+  let index;
+  try {
+    index = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)));
+  } catch {
+    return null;
+  }
+  for (const k of candidateKeys) {
+    const span = index && index[k];
+    if (Array.isArray(span) && span.length === 2) {
+      const [off, len] = span;
+      if (off >= 0 && len > 0 && bodyStart + off + len <= buf.byteLength) {
+        return new Uint8Array(buf, bodyStart + off, len);
+      }
+    }
+  }
+  return null;
+}
+
+async function readFromPack(env, packKey, candidateKeys) {
+  const buf = await env.CONFLUO_KV.get(packKey, "arrayBuffer");
+  if (!buf) return null;
+  return sliceFromPack(buf, candidateKeys);
+}
+
 async function readBoundedBytes(stream, maxBytes) {
   if (!stream) return new Uint8Array(0);
   const reader = stream.getReader();
@@ -228,11 +267,21 @@ async function handleCloudPush(request, env, url, jwtPayload) {
     return jsonResp({ ok: false, error: String(err?.message || "bad_payload") }, code);
   }
 
-  if (plainBytes.byteLength < 2 || plainBytes[0] !== 0x7b) {
+  if (key.startsWith("pack:")) {
+    if (!isValidPack(plainBytes)) {
+      return jsonResp({ ok: false, error: "invalid_pack_format" }, 400);
+    }
+  } else if (plainBytes.byteLength < 2 || plainBytes[0] !== 0x7b) {
     return jsonResp({ ok: false, error: "expected_json_object" }, 400);
   }
 
-  await env.CONFLUO_KV.put(key, plainBytes.buffer);
+  try {
+    await env.CONFLUO_KV.put(key, plainBytes.buffer);
+  } catch (err) {
+    const msg = String(err?.message || err);
+    const status = msg.toLowerCase().includes("limit") ? 429 : 500;
+    return jsonResp({ ok: false, error: status === 429 ? "kv_write_limit_exceeded" : "kv_put_failed", detail: msg.slice(0, 180) }, status);
+  }
   return jsonResp({ ok: true, key, bytes: plainBytes.byteLength }, 200);
 }
 
@@ -344,6 +393,8 @@ export default {
     }
 
     if (path === "/api/version") {
+      const packedMeta = await readFromPack(env, "pack:snaps", ["meta"]);
+      if (packedMeta) return streamJsonResp(packedMeta, "no-store");
       const metaStream = await env.CONFLUO_KV.get("meta", "stream");
       if (!metaStream) {
         return jsonResp({ ok: true, mode: "cloud", cloud: true, revision: "0", quotaRev: 0, syncedAt: 0 });
@@ -364,6 +415,8 @@ export default {
         `snap:${rng}|all|all||`,
         "snap:7d|all|all||",
       ];
+      const packedSnap = await readFromPack(env, "pack:snaps", candidates);
+      if (packedSnap) return streamJsonResp(packedSnap, "no-store");
       const tried = new Set();
       for (const k of candidates) {
         if (tried.has(k)) continue;
@@ -378,7 +431,10 @@ export default {
       const pf = url.searchParams.get("pf") || "";
       const sid = url.searchParams.get("sid") || "";
       if (!pf || !sid) return jsonResp({ ok: false, error: "missing_params" }, 400);
-      const tStream = await env.CONFLUO_KV.get(`turn:${pf}|${sid}`, "stream");
+      const tKey = `turn:${pf}|${sid}`;
+      const packedTurns = await readFromPack(env, "pack:turns", [tKey]);
+      if (packedTurns) return streamJsonResp(packedTurns, "no-store");
+      const tStream = await env.CONFLUO_KV.get(tKey, "stream");
       if (!tStream) return jsonResp({ ok: false, turns: [], cloudMissing: true });
       return streamJsonResp(tStream, "no-store");
     }

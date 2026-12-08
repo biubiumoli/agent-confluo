@@ -5,6 +5,7 @@
 本目录提供 **Agent Confluo 私有云端快照**的完整脱敏参考模板，即「**本机单向增量推送 → Cloudflare Workers + KV + Zero Trust Access → 手机 / 其它电脑只读查看**」方案：
 
 - **电脑关机也能看**：快照保存在你自己的 Cloudflare Workers KV 中，无需让电脑 24 小时开机，也无需暴露任何本机公网端口。
+- **极省 KV 写入额度（每次同步仅 1–2 次写入）**：Cloudflare KV 免费档包含每日 `100,000` 次读取与 **`1,000` 次写入**（UTC 00:00 / 北京时间早上 08:00 重置）。同步引擎会将全部时间窗切片与会话轮次打包成最多 2 个二进制索引包（`pack:snaps` 与 `pack:turns`），Worker 仅解析约 1 KB 偏移索引即可零拷贝切片返回；配合默认 `600s`（10 分钟）增量同步间隔，即使全天连续使用 Agent 16 小时也仅消耗约 15%–20% 的免费写入额度，空闲时 0 写入。
 - **零信任双重保护**：网页访问走 Cloudflare Access 邮箱一次性验证码（OTP）；机器推送接口同时校验 Access Service Token 与定时安全比对的 `CONFLUO_SYNC_TOKEN`。
 - **精简高速加载**：[build_assets.py](build_assets.py) 自动将前端内置的 73 张图片拆分为带内容哈希的独立静态资源（1 年强缓存），HTML 体积从约 6.7 MB 降至约 600 KB，配合强 `ETag / 304` 刷新秒开。
 - **有无域名皆可用**：推荐绑定托管在 Cloudflare DNS 下的自定义域名（国内外网络最稳定）；若没有域名，也可直接使用免费 `*.workers.dev` 子域名并在 Cloudflare 后台一键开启 **Access for `workers.dev`**。
