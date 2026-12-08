@@ -2906,7 +2906,7 @@ function setAmbientBackdrop(src, overlays = null) {
     setAmbientBgOverlays(overlays);
     if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
   };
-  if (pre && pre.complete && pre.naturalWidth > 0) {
+  if (bgEl.classList.contains('hidden') || (pre && pre.complete && pre.naturalWidth > 0)) {
     applyNow();
     return;
   }
@@ -5153,35 +5153,56 @@ function renderThemeBar() {
   prewarmThemeGroup(ST.tgrp);
 }
 
+function applyExternalThemesPayload(data, allowRender = true) {
+  if (!data || !Array.isArray(data.themes)) return false;
+  ST.extThemesDir = String(data.themesDir || '');
+  ST.extThemeCount = data.themes.length;
+  let changed = false;
+  for (const th of data.themes) {
+    if (!th || !th.id || !th.name) continue;
+    const prev = THEMES[th.id];
+    const nextStr = JSON.stringify(th);
+    if (!prev || JSON.stringify(prev) !== nextStr) changed = true;
+    THEMES[th.id] = th;
+    const g = GROUPS[th.grp] ? th.grp : 'art';
+    if (!GROUPS[g].includes(th.id)) {
+      GROUPS[g].push(th.id);
+      changed = true;
+    }
+  }
+  try {
+    const saved = localStorage.getItem('confluo_theme');
+    if (saved && THEMES[saved] && saved !== ST.theme) {
+      ST.theme = saved;
+      ST.tgrp = THEMES[saved].grp;
+      changed = true;
+    }
+  } catch (_) {}
+  if (changed && allowRender) {
+    _prewarmedGroups.delete('art');
+    _prewarmedGroups.delete('cn');
+    render();
+  }
+  return changed;
+}
+
+function restoreCachedExternalThemes() {
+  try {
+    const raw = localStorage.getItem('confluo_ext_themes_v1');
+    if (!raw) return;
+    applyExternalThemesPayload(JSON.parse(raw), false);
+  } catch (_) {}
+}
+
 async function loadExternalThemes() {
   if (window.location.protocol === 'file:') return;
   try {
-    const resp = await fetch('/api/themes', { cache: 'no-store' });
+    const resp = await fetch('/api/themes', { cache: 'no-cache' });
     if (!resp.ok) return;
     const data = await resp.json();
     if (!data || !Array.isArray(data.themes)) return;
-    ST.extThemesDir = String(data.themesDir || '');
-    ST.extThemeCount = data.themes.length;
-    let added = 0;
-    for (const th of data.themes) {
-      if (!th || !th.id || !th.name) continue;
-      THEMES[th.id] = th;
-      const g = GROUPS[th.grp] ? th.grp : 'art';
-      if (!GROUPS[g].includes(th.id)) GROUPS[g].push(th.id);
-      added++;
-    }
-    try {
-      const saved = localStorage.getItem('confluo_theme');
-      if (saved && THEMES[saved] && saved !== ST.theme) {
-        ST.theme = saved;
-        ST.tgrp = THEMES[saved].grp;
-      }
-    } catch (_) {}
-    if (added > 0) {
-      _prewarmedGroups.delete('art');
-      _prewarmedGroups.delete('cn');
-      render();
-    }
+    try { localStorage.setItem('confluo_ext_themes_v1', JSON.stringify(data)); } catch (_) {}
+    applyExternalThemesPayload(data, true);
   } catch (_) {}
 }
 
@@ -5273,9 +5294,14 @@ async function fetchSnapshot(opts = {}) {
     ST.connectionError = false;
     ST.serverMode = data.meta?.mode || 'live';
     ST.isCloud = Boolean(data.meta?.cloud?.enabled);
-    ST.cloudSyncedAt = Number(data.meta?.cloud?.syncedAt || 0);
-    ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || '');
+    if (data.meta?.cloud?.syncedAt) ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
+    ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
     ST.snap = data;
+    if (ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
+      try {
+        localStorage.setItem('confluo_boot_snap_v1', JSON.stringify({ rng: ST.rng, savedAt: Date.now(), data }));
+      } catch (_) {}
+    }
     const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
     const curAgyCalls = agyH ? Number(agyH.calls || 0) : 0;
     if (data.installed) {
@@ -8291,7 +8317,10 @@ async function pollVersionHeartbeat() {
     if (!resp.ok) return;
     const v = await resp.json();
     if (!v || !v.ok || (v.mode !== 'live' && v.mode !== 'cloud')) return;
-    if (v.cloud && v.syncedAt) ST.cloudSyncedAt = Number(v.syncedAt);
+    if (v.cloud && v.syncedAt) {
+      ST.cloudSyncedAt = Number(v.syncedAt);
+      try { localStorage.setItem('confluo_cloud_synced_at_v1', String(ST.cloudSyncedAt)); } catch (_) {}
+    }
     if (v.cloud && v.hostLabel) ST.cloudHostLabel = String(v.hostLabel);
     if (v.lastScanTs) ST.lastCheckTs = v.lastScanTs;
     if (v.scanMs !== undefined) ST.lastCheckScanMs = v.scanMs;
@@ -8313,8 +8342,41 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') pollVersionHeartbeat();
 });
 window.addEventListener('focus', () => pollVersionHeartbeat());
+function restoreBootSnapshot() {
+  try {
+    const raw = localStorage.getItem('confluo_boot_snap_v1');
+    if (!raw) return false;
+    const obj = JSON.parse(raw);
+    if (!obj || !obj.data || obj.rng !== ST.rng) return false;
+    const data = obj.data;
+    ST.serverConnected = true;
+    ST.connectionError = false;
+    ST.serverMode = data.meta?.mode || 'live';
+    ST.isCloud = Boolean(data.meta?.cloud?.enabled);
+    ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || '');
+    const cachedSyncAt = Number(localStorage.getItem('confluo_cloud_synced_at_v1') || 0);
+    ST.cloudSyncedAt = Number(data.meta?.cloud?.syncedAt || cachedSyncAt || 0);
+    ST.snap = data;
+    if (data.installed) ST.installed = { ...data.installed };
+    if (data.meta?.quotaSyncTime) ST.quotaSyncTime = data.meta.quotaSyncTime;
+    render();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 initArtPetInteractions();
 if (window.location.protocol !== 'file:') {
+  restoreCachedExternalThemes();
+  if (!restoreBootSnapshot()) {
+    const initTheme = THEMES[ST.theme];
+    if (initTheme) {
+      applyThemeTokens(initTheme);
+      renderThemeBar();
+      renderSupportingArt(initTheme);
+    }
+  }
   loadExternalThemes();
   fetchSnapshot().then(() => { _lastFullRenderMs = Date.now(); pollVersionHeartbeat(); });
   setInterval(() => pollVersionHeartbeat(), 3000);
