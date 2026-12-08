@@ -2,7 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Agent Confluo" />
   <title>Agent Confluo · 多平台 Agent 本地用量与日志分析看板</title>
   <style>
     #m-tip.hidden, #quota-strip.hidden, #live-refresh-btn.hidden { display: none !important; }
@@ -88,6 +91,19 @@
       border-radius: 99px;
     }
     #app .theme-scroll:hover::-webkit-scrollbar-thumb { background: var(--scroll-thumb); }
+
+    /* Mobile responsive refinements (strictly <= 767px; zero change on desktop) */
+    @media (max-width: 767px) {
+      #top-hdr { position: relative !important; }
+      #top-hdr > div { padding: 8px 10px !important; gap: 6px !important; }
+      #top-hdr > div > div:last-child { flex-wrap: wrap; row-gap: 6px; width: 100%; }
+      #app .theme-scroll { max-width: calc(100vw - 24px) !important; width: 100%; order: 4; }
+      #app main { padding-left: 10px !important; padding-right: 10px !important; }
+      #sess-hint { display: none !important; }
+      #alpha-pop { right: auto !important; left: 0 !important; max-width: calc(100vw - 24px); }
+      #modal-box { max-width: calc(100vw - 16px) !important; max-height: calc(100dvh - 24px) !important; padding: 12px !important; }
+      #quota-strip, #activity-card, #sess-card { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    }
 
     #app .leg-btn {
       display: inline-flex;
@@ -2358,6 +2374,9 @@ const ST = {
   modalGen: 0,
   serverConnected: false,
   serverMode: 'offline',
+  isCloud: false,
+  cloudSyncedAt: 0,
+  cloudHostLabel: '',
   refreshing: false,
   snap: null
 };
@@ -5165,6 +5184,9 @@ async function fetchSnapshot(opts = {}) {
     ST.serverConnected = true;
     ST.connectionError = false;
     ST.serverMode = data.meta?.mode || 'live';
+    ST.isCloud = Boolean(data.meta?.cloud?.enabled);
+    ST.cloudSyncedAt = Number(data.meta?.cloud?.syncedAt || 0);
+    ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || '');
     ST.snap = data;
     const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
     const curAgyCalls = agyH ? Number(agyH.calls || 0) : 0;
@@ -5183,13 +5205,13 @@ async function fetchSnapshot(opts = {}) {
     // Safe on-open / active10m quota check using exact syncedTs age (respects server cooldown; ZERO background polling!)
     const agyAge = getAgyQuotaAgeSec(data);
     const policyCooldownSec = ST.quotaPolicy === 'active10m' ? 600 : 900;
-    if (!_didAutoQuotaCheck && ST.serverMode === 'live' && ST.quotaPolicy !== 'manual') {
+    if (!_didAutoQuotaCheck && ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy !== 'manual') {
       _didAutoQuotaCheck = true;
       ST.lastAgyCalls = curAgyCalls;
       if (agyAge !== null && agyAge >= policyCooldownSec) {
         syncQuotas(false);
       }
-    } else if (ST.serverMode === 'live' && ST.quotaPolicy === 'active10m' && document.visibilityState === 'visible') {
+    } else if (ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy === 'active10m' && document.visibilityState === 'visible') {
       const hasNewAgy = curAgyCalls > ST.lastAgyCalls;
       if (hasNewAgy) ST.lastAgyCalls = curAgyCalls;
       if (hasNewAgy && agyAge !== null && agyAge >= 600 && (Date.now() - ST.lastActiveQuotaMs) >= 600000) {
@@ -5215,7 +5237,9 @@ async function refreshLiveLogs() {
   ST.fullTurnsOrder = [];
   renderLiveBadge();
   try {
-    await fetch('/api/refresh', { method: 'POST', headers: { 'X-Confluo-Request': '1' } });
+    if (!ST.isCloud) {
+      await fetch('/api/refresh', { method: 'POST', headers: { 'X-Confluo-Request': '1' } });
+    }
     await fetchSnapshot();
     for (const s of (ST.snap?.sessions || [])) {
       if (ST.openSids.has(s.id) && s.rawId) ensureFullTurns(s.pf, s.rawId, s.id);
@@ -5342,6 +5366,22 @@ function renderLiveBadge() {
       `<strong>Local server temporarily unreachable</strong><div>Showing the last successful snapshot (${scanAt}). Click to reconnect.</div>`
     ));
     btn.onclick = () => fetchSnapshot();
+  } else if (ST.isCloud) {
+    const syncTs = ST.cloudSyncedAt || ST.lastCheckTs || ST.snap?.meta?.lastScanTs || 0;
+    const syncDate = syncTs > 0 ? new Date(syncTs * 1000) : null;
+    const syncAt = syncDate
+      ? `${String(syncDate.getMonth() + 1).padStart(2, '0')}/${String(syncDate.getDate()).padStart(2, '0')} ${syncDate.toTimeString().slice(0, 5)}`
+      : '—';
+    const syncShort = syncDate ? syncDate.toTimeString().slice(0, 5) : '';
+    const hostLbl = escHtml(ST.cloudHostLabel || 'Mac');
+    btn.innerHTML = ST.refreshing
+      ? `<span style="color:var(--c-tx)">${L('↻ 拉取中…', '↻ Refreshing…')}</span>`
+      : `<span class="inline-flex items-center gap-1"><i class="w-1.5 h-1.5 rounded-full inline-block" style="background:var(--c)"></i><span>${L('☁ 云端快照', '☁ Cloud')}</span>${syncShort ? `<span style="color:var(--ink3);font-variant-numeric:tabular-nums">${syncShort}</span>` : ''}<span style="color:var(--ink3)">↻</span></span>`;
+    btn.dataset.tip = encodeURIComponent(L(
+      `<strong>私有云端只读快照（${hostLbl}）</strong><div>• <strong>最后同步</strong>：${syncAt}（主机开机且日志更新时自动加密推送）。<br/>• <strong>离线可读</strong>：主机合盖休眠后仍可随时在手机或其他电脑查看最新统计与主题。<br/>• <strong>隐私保护</strong>：受 Cloudflare Access 保护，不上传原始对话正文或凭证。</div><div style="color:var(--ink3);margin-top:2px">点击立即拉取最新云端快照。</div>`,
+      `<strong>Private Cloud Read-Only Snapshot (${hostLbl})</strong><div>• <strong>Last Synced</strong>: ${syncAt} (auto-pushed encrypted when host is online).<br/>• <strong>Offline Ready</strong>: View latest metrics & themes on any device even while your workstation sleeps.<br/>• <strong>Protected</strong>: Behind Cloudflare Access; raw transcripts and credentials are never uploaded.</div><div style="color:var(--ink3);margin-top:2px">Click to fetch the latest cloud snapshot now.</div>`
+    ));
+    btn.onclick = refreshLiveLogs;
   } else {
     const scanMs = ST.lastCheckScanMs ?? ST.snap?.meta?.scanMs ?? 0;
     const scanTs = Math.max(ST.lastCheckTs || 0, ST.snap?.meta?.lastScanTs || 0);
@@ -6145,6 +6185,11 @@ function openChartZoomModal(spec) {
 
 async function syncQuotas(force = true) {
   if (ST.quotaSyncing) return;
+  if (ST.isCloud) {
+    ST.quotaStatusNote = L('云端只读快照 · 主机在线时自动更新额度', 'Cloud read-only snapshot · quotas sync when host is online');
+    await fetchSnapshot();
+    return;
+  }
   ST.quotaSyncing = true;
   ST.quotaStatusNote = '';
   render();
@@ -8106,6 +8151,7 @@ window.addEventListener('scroll', hideAllFixedTips, { passive: true });
 
 let _lastAutoSyncMs = 0;
 let _lastFullRenderMs = Date.now();
+let _lastCloudPollMs = 0;
 let _versionPolling = false;
 async function autoSyncLocalLogs(minGapMs = 1500) {
   if (window.location.protocol === 'file:' || ST.refreshing) return;
@@ -8145,12 +8191,16 @@ async function pollVersionHeartbeat() {
   if (_versionPolling || window.location.protocol === 'file:' || ST.refreshing) return;
   if (ST.serverConnected && ST.serverMode !== 'live') return;
   if (document.visibilityState !== 'visible') return;
+  if (ST.isCloud && (Date.now() - _lastCloudPollMs) < 30000) return;
   _versionPolling = true;
+  if (ST.isCloud) _lastCloudPollMs = Date.now();
   try {
     const resp = await fetch('/api/version', { cache: 'no-store' });
     if (!resp.ok) return;
     const v = await resp.json();
-    if (!v || !v.ok || v.mode !== 'live') return;
+    if (!v || !v.ok || (v.mode !== 'live' && v.mode !== 'cloud')) return;
+    if (v.cloud && v.syncedAt) ST.cloudSyncedAt = Number(v.syncedAt);
+    if (v.cloud && v.hostLabel) ST.cloudHostLabel = String(v.hostLabel);
     if (v.lastScanTs) ST.lastCheckTs = v.lastScanTs;
     if (v.scanMs !== undefined) ST.lastCheckScanMs = v.scanMs;
     const changed = ST.lastRev !== null && (v.revision !== ST.lastRev || v.quotaRev !== ST.lastQuotaRev);

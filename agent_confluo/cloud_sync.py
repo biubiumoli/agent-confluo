@@ -1,0 +1,510 @@
+"""Optional, opt-in cloud snapshot publisher for Agent Confluo (strictly OFF by default).
+
+Architecture (zero-parse edge streaming + SHA-256 incremental diffing):
+  - Pre-renders each dashboard snapshot slice (`snap:<rng>|<pf>|<client>|<mod>|<mod_pf>`)
+    and recent session turns (`turn:<pf>|<sid>`) as ready-to-serve JSON with
+    `meta.cloud` embedded, then uploads ONLY keys whose SHA-256 changed since the last
+    successful push (gzip-compressed in transit, stored uncompressed in edge KV so reads
+    stream directly with near-zero Worker CPU and memory).
+  - Writes `meta` last so readers see an updated revision only after slices land.
+
+Security & privacy invariants:
+  - Makes ZERO network calls unless explicitly configured & enabled in user's local
+    `cloud.json` (mode 0600, outside any repository) or environment variables.
+  - Strictly requires `https://` endpoints (refuses plaintext HTTP).
+  - Never follows HTTP redirects (prevents leaking Access or Bearer credentials).
+  - Never uploads raw conversation text, prompts, code snippets, or local credentials.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+import urllib.error
+from urllib.parse import urlencode, urlparse
+import urllib.request
+from typing import Any
+
+from . import __version__
+from .aggregator import get_session_all_turns
+from .cache import default_cache_dir
+from .server import ConfluoContext, create_server
+
+
+_MAX_TURNS_SESSIONS = 60
+_MAX_TOP_MODELS_PER_RANGE = 6
+_RANGES = ("1h", "1d", "7d", "30d")
+
+
+def default_cloud_config_path() -> Path:
+    env_p = os.environ.get("AGENT_CONFLUO_CLOUD_CONFIG")
+    if env_p:
+        return Path(env_p).expanduser()
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "agent-confluo" / "cloud.json"
+        return Path.home() / "AppData" / "Roaming" / "agent-confluo" / "cloud.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "agent-confluo" / "cloud.json"
+    return Path.home() / ".config" / "agent-confluo" / "cloud.json"
+
+
+def default_cloud_state_path() -> Path:
+    return default_cache_dir() / "cloud_push_hashes.json"
+
+
+@dataclass(frozen=True)
+class CloudSyncConfig:
+    enabled: bool
+    endpoint: str
+    sync_token: str
+    cf_access_client_id: str = ""
+    cf_access_client_secret: str = ""
+    host_label: str = "Mac"
+    min_interval_sec: int = 180
+    include_titles: bool = True
+
+    def endpoint_host(self) -> str:
+        return (urlparse(self.endpoint).hostname or "").lower()
+
+
+def validate_cloud_endpoint(endpoint: str) -> str:
+    url = (endpoint or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Cloud sync endpoint must be a valid https:// URL without embedded credentials.")
+    return url
+
+
+def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None:
+    """Load optional cloud sync configuration. Returns None when unconfigured or disabled."""
+    path = config_path if config_path is not None else default_cloud_config_path()
+    raw: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                raw = obj
+        except Exception:
+            return None
+
+    endpoint = (os.environ.get("AGENT_CONFLUO_CLOUD_URL") or str(raw.get("endpoint") or "")).strip()
+    sync_token = (os.environ.get("AGENT_CONFLUO_CLOUD_TOKEN") or str(raw.get("sync_token") or "")).strip()
+    cf_id = (os.environ.get("AGENT_CONFLUO_CF_ACCESS_ID") or str(raw.get("cf_access_client_id") or "")).strip()
+    cf_sec = (os.environ.get("AGENT_CONFLUO_CF_ACCESS_SECRET") or str(raw.get("cf_access_client_secret") or "")).strip()
+
+    if not endpoint or not sync_token:
+        return None
+    enabled = bool(raw.get("enabled", True)) if raw else True
+    if not enabled:
+        return None
+
+    try:
+        clean_ep = validate_cloud_endpoint(endpoint)
+    except ValueError:
+        return None
+
+    default_host = socket.gethostname().split(".")[0] or "Workstation"
+    host_label = str(raw.get("host_label") or default_host).strip()[:32] or "Workstation"
+    try:
+        min_int = max(30, min(3600, int(raw.get("min_interval_sec", 180))))
+    except (TypeError, ValueError):
+        min_int = 180
+    include_titles = bool(raw.get("include_titles", True))
+
+    return CloudSyncConfig(
+        enabled=True,
+        endpoint=clean_ep,
+        sync_token=sync_token,
+        cf_access_client_id=cf_id,
+        cf_access_client_secret=cf_sec,
+        host_label=host_label,
+        min_interval_sec=min_int,
+        include_titles=include_titles,
+    )
+
+
+def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
+    for s in snap.get("sessions") or []:
+        if isinstance(s, dict):
+            s["title"] = f"{s.get('pf') or 'Agent'} Session"
+            if "cwd" in s:
+                s["cwd"] = ""
+            for ch in s.get("children") or []:
+                if isinstance(ch, dict):
+                    ch["title"] = f"{ch.get('roleLabel') or 'Subagent'} Session"
+                    if "cwd" in ch:
+                        ch["cwd"] = ""
+
+
+def make_snapshot_key(rng: str, pf: str, client: str, mod: str | None = None, mod_pf: str | None = None) -> str:
+    return f"snap:{rng}|{pf}|{client}|{mod or ''}|{mod_pf or ''}"
+
+
+def make_turn_key(pf: str, sid: str) -> str:
+    return f"turn:{pf}|{sid}"
+
+
+def _json_bytes(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+_VOLATILE_HASH_KEYS = frozenset(
+    {"generatedAt", "lastScanTs", "scanMs", "ageH", "rel", "quotaSyncTime", "quotaSyncedTs", "syncedTs"}
+)
+
+
+def _strip_volatile(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_volatile(v) for k, v in obj.items() if k not in _VOLATILE_HASH_KEYS}
+    if isinstance(obj, list):
+        return [_strip_volatile(x) for x in obj]
+    return obj
+
+
+def _semantic_hash(key: str, obj: dict[str, Any]) -> str:
+    """Stable content hash ignoring wall-clock relative fields so unchanged slices/turns skip KV writes."""
+    if key.startswith("turn:"):
+        turns = obj.get("turns") or []
+        last_t = turns[-1] if turns and isinstance(turns[-1], dict) else {}
+        sig = {
+            "pf": obj.get("pf"),
+            "sid": obj.get("sid"),
+            "n": len(turns),
+            "lastTs": last_t.get("tsFull") or last_t.get("tsStr") or "",
+            "lastOut": last_t.get("out") or 0,
+            "lastTot": last_t.get("tot") or 0,
+        }
+        return _sha256_hex(_json_bytes(sig))
+    return _sha256_hex(_json_bytes(_strip_volatile(obj)))
+
+
+def build_cloud_entries(
+    ctx: ConfluoContext,
+    *,
+    host_label: str = "Mac",
+    include_titles: bool = True,
+) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
+    """Build ready-to-serve JSON byte entries + stable semantic hashes keyed for edge KV streaming."""
+    ctx.ensure_fresh_logs()
+    ver = ctx.get_version_info()
+    synced_at = int(time.time())
+    cloud_meta_block = {
+        "enabled": True,
+        "hostLabel": host_label,
+    }
+
+    base_7d = json.loads(
+        ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, mod_pf=None).decode("utf-8")
+    )
+    installed = base_7d.get("installed") or {}
+    active_pfs = [k for k, v in installed.items() if v and k != "T3 Code"]
+    has_t3 = bool(installed.get("T3 Code"))
+    clients = ("all", "native", "t3") if has_t3 else ("all",)
+
+    entries: dict[str, tuple[bytes, str]] = {}
+    session_refs: list[tuple[str, str]] = []
+    seen_refs: set[tuple[str, str]] = set()
+    slice_count = 0
+
+    def _add_slice(rng: str, pf: str, client: str, mod: str | None = None, mod_pf: str | None = None) -> dict[str, Any]:
+        nonlocal slice_count
+        key = make_snapshot_key(rng, pf, client, mod, mod_pf)
+        raw = json.loads(
+            ctx.get_snapshot_bytes(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf).decode("utf-8")
+        )
+        if not include_titles:
+            _redact_snapshot_titles(raw)
+        if isinstance(raw.get("meta"), dict):
+            raw["meta"]["cloud"] = cloud_meta_block
+        if key not in entries:
+            entries[key] = (_json_bytes(raw), _semantic_hash(key, raw))
+            slice_count += 1
+        for s in raw.get("sessions") or []:
+            if isinstance(s, dict) and s.get("pf") and s.get("rawId"):
+                ref = (str(s["pf"]), str(s["rawId"]))
+                if ref not in seen_refs:
+                    seen_refs.add(ref)
+                    session_refs.append(ref)
+            for ch in (s.get("children") or []) if isinstance(s, dict) else ():
+                if isinstance(ch, dict) and ch.get("pf") and ch.get("rawId"):
+                    cref = (str(ch["pf"]), str(ch["rawId"]))
+                    if cref not in seen_refs:
+                        seen_refs.add(cref)
+                        session_refs.append(cref)
+        return raw
+
+    for rng in _RANGES:
+        for client in clients:
+            all_slice = _add_slice(rng, "all", client)
+            for pf in active_pfs:
+                _add_slice(rng, pf, client)
+            if client == "all" and rng in ("7d", "30d"):
+                top_models = (all_slice.get("models") or [])[:_MAX_TOP_MODELS_PER_RANGE]
+                for m in top_models:
+                    if isinstance(m, dict) and m.get("id"):
+                        _add_slice(rng, "all", "all", str(m["id"]), str(m.get("pf") or ""))
+
+    turns_count = 0
+    if not ctx.demo and ctx.store is not None:
+        for pf_id, sid in session_refs[:_MAX_TURNS_SESSIONS]:
+            try:
+                t_data = get_session_all_turns(ctx.store, pf_id, sid)
+                if isinstance(t_data, dict) and t_data.get("ok"):
+                    tkey = make_turn_key(pf_id, sid)
+                    entries[tkey] = (_json_bytes(t_data), _semantic_hash(tkey, t_data))
+                    turns_count += 1
+            except Exception:
+                continue
+
+    meta = {
+        "ok": True,
+        "mode": "cloud",
+        "cloud": True,
+        "schema": "confluo-cloud-v1",
+        "version": __version__,
+        "revision": str(ver.get("revision") or ""),
+        "quotaRev": int(ver.get("quotaRev") or 0),
+        "lastScanTs": float(ver.get("lastScanTs") or synced_at),
+        "syncedAt": synced_at,
+        "hostLabel": host_label,
+        "sliceCount": slice_count,
+        "turnsCount": turns_count,
+    }
+    return meta, entries
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow HTTP redirects so Access/Bearer credentials cannot leak cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused redirect to {newurl}", headers, fp)
+
+
+def _load_pushed_hashes(state_path: Path, endpoint_host: str) -> dict[str, str]:
+    if not state_path.is_file():
+        return {}
+    try:
+        obj = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and obj.get("host") == endpoint_host and isinstance(obj.get("hashes"), dict):
+            return {str(k): str(v) for k, v in obj["hashes"].items()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_pushed_hashes(state_path: Path, endpoint_host: str, hashes: dict[str, str]) -> None:
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"host": endpoint_host, "hashes": hashes}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, state_path)
+    except Exception:
+        pass
+
+
+def _upload_single_key(
+    opener: urllib.request.OpenerDirector,
+    cfg: CloudSyncConfig,
+    key: str,
+    raw_json: bytes,
+    *,
+    timeout: float = 20.0,
+) -> tuple[bool, int, str]:
+    endpoint = validate_cloud_endpoint(cfg.endpoint)
+    sep = "&" if "?" in endpoint else "?"
+    url = f"{endpoint}{sep}{urlencode({'key': key})}"
+    gz_body = gzip.compress(raw_json, compresslevel=6)
+    headers = {
+        "Authorization": f"Bearer {cfg.sync_token}",
+        "Content-Type": "application/octet-stream",
+        "X-Confluo-Encoding": "gzip",
+        "User-Agent": f"AgentConfluo/{__version__}",
+    }
+    if cfg.cf_access_client_id and cfg.cf_access_client_secret:
+        headers["CF-Access-Client-Id"] = cfg.cf_access_client_id
+        headers["CF-Access-Client-Secret"] = cfg.cf_access_client_secret
+
+    last_err = ""
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=gz_body, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if 200 <= status < 300:
+                    return True, len(gz_body), ""
+                last_err = f"HTTP {status}"
+                if status < 500 and status != 429:
+                    return False, 0, last_err
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(300).decode("utf-8", "replace")
+            except Exception:
+                pass
+            last_err = f"HTTP {exc.code}: {err_body or exc.reason}"
+            if exc.code < 500 and exc.code != 429:
+                return False, 0, last_err
+        except Exception as exc:
+            last_err = str(exc)[:160]
+        if attempt < 2:
+            time.sleep(0.6 * (attempt + 1))
+    return False, 0, last_err
+
+
+def push_cloud_snapshot(
+    cfg: CloudSyncConfig,
+    ctx: ConfluoContext,
+    *,
+    force_all: bool = False,
+    state_path: Path | None = None,
+    timeout: float = 20.0,
+) -> tuple[bool, str]:
+    """Build entries and incrementally upload only SHA-256 changed keys (writing `meta` last)."""
+    validate_cloud_endpoint(cfg.endpoint)
+    meta, entries = build_cloud_entries(
+        ctx,
+        host_label=cfg.host_label,
+        include_titles=cfg.include_titles,
+    )
+    sp = state_path if state_path is not None else default_cloud_state_path()
+    host = cfg.endpoint_host()
+    prev_hashes = {} if force_all else _load_pushed_hashes(sp, host)
+    next_hashes = dict(prev_hashes)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    uploaded = 0
+    skipped = 0
+    total_gz = 0
+    for key, (payload, h) in entries.items():
+        if not force_all and prev_hashes.get(key) == h:
+            skipped += 1
+            continue
+        ok, gz_len, err = _upload_single_key(opener, cfg, key, payload, timeout=timeout)
+        if not ok:
+            _save_pushed_hashes(sp, host, next_hashes)
+            return False, f"key={key} failed ({err})"
+        next_hashes[key] = h
+        uploaded += 1
+        total_gz += gz_len
+
+    # Only publish `meta` if anything changed or force_all was requested
+    if uploaded > 0 or force_all or prev_hashes.get("meta") != meta.get("revision"):
+        meta_bytes = _json_bytes(meta)
+        ok, gz_len, err = _upload_single_key(opener, cfg, "meta", meta_bytes, timeout=timeout)
+        if not ok:
+            _save_pushed_hashes(sp, host, next_hashes)
+            return False, f"key=meta failed ({err})"
+        next_hashes["meta"] = str(meta.get("revision") or "")
+        total_gz += gz_len
+        uploaded += 1
+    _save_pushed_hashes(sp, host, next_hashes)
+    return True, (
+        f"uploaded {uploaded} keys ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged "
+        f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}]"
+    )
+
+
+class CloudSyncWorker(threading.Thread):
+    """Low-overhead background daemon thread that pushes cloud snapshots only on local changes."""
+
+    def __init__(self, ctx: ConfluoContext, cfg: CloudSyncConfig) -> None:
+        super().__init__(name="confluo-cloud-sync", daemon=True)
+        self._ctx = ctx
+        self._cfg = cfg
+        self._stop = threading.Event()
+        self._last_sig: tuple[str, int] | None = None
+        self._last_push_ts: float = 0.0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:
+        if self._stop.wait(4.0):
+            return
+        while not self._stop.is_set():
+            try:
+                ver = self._ctx.get_version_info()
+                sig = (str(ver.get("revision") or ""), int(ver.get("quotaRev") or 0))
+                now = time.time()
+                need_push = self._last_sig is None or sig != self._last_sig
+                if need_push and (self._last_push_ts == 0.0 or (now - self._last_push_ts) >= self._cfg.min_interval_sec):
+                    ok, msg = push_cloud_snapshot(self._cfg, self._ctx)
+                    self._last_push_ts = time.time()
+                    if ok:
+                        self._last_sig = sig
+                        print(f"[Agent Confluo] Cloud sync -> {self._cfg.endpoint_host()}: {msg}", flush=True)
+                    else:
+                        print(f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}): {msg}", flush=True)
+            except Exception as exc:
+                print(f"[Agent Confluo] Cloud sync error: {str(exc)[:160]}", flush=True)
+            if self._stop.wait(30.0):
+                break
+
+
+def build_cloud_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agent-confluo cloud",
+        description="Optional cloud snapshot sync commands (strictly off by default unless cloud.json is configured).",
+    )
+    sub = p.add_subparsers(dest="action", required=True)
+    p_push = sub.add_parser("push", help="Build and push snapshot entries to your configured cloud endpoint now")
+    p_push.add_argument("--force", action="store_true", help="Upload all slices and turns even if hashes match")
+    sub.add_parser("status", help="Show local cloud sync configuration status (never prints secrets)")
+    return p
+
+
+def run_cloud_cli(argv: list[str]) -> int:
+    args = build_cloud_parser().parse_args(argv)
+    cfg_path = default_cloud_config_path()
+    cfg = load_cloud_config(cfg_path)
+
+    if args.action == "status":
+        print(f"[Agent Confluo] Cloud config: {cfg_path} ({'exists' if cfg_path.is_file() else 'absent'})")
+        if cfg is None:
+            print("[Agent Confluo] Cloud sync:   disabled (local-only mode)")
+            return 0
+        print(f"[Agent Confluo] Cloud sync:   enabled -> {cfg.endpoint_host()}")
+        print(f"[Agent Confluo] Host label:   {cfg.host_label}")
+        print(f"[Agent Confluo] Min interval: {cfg.min_interval_sec}s (change-gated)")
+        print(f"[Agent Confluo] Titles:       {'included' if cfg.include_titles else 'redacted'}")
+        print(f"[Agent Confluo] Access token: {'configured' if cfg.cf_access_client_id else 'none'}")
+        return 0
+
+    if args.action == "push":
+        if cfg is None:
+            print(
+                f"[Agent Confluo] Cloud sync is not configured. Create {cfg_path} first.",
+                file=sys.stderr,
+            )
+            return 2
+        server, ctx = create_server(host="127.0.0.1", port=0, demo=False)
+        try:
+            ok, msg = push_cloud_snapshot(cfg, ctx, force_all=bool(args.force))
+        finally:
+            server.server_close()
+        if ok:
+            print(f"[Agent Confluo] Cloud push OK ({cfg.endpoint_host()}): {msg}")
+            return 0
+        print(f"[Agent Confluo] Cloud push failed ({cfg.endpoint_host()}): {msg}", file=sys.stderr)
+        return 1
+
+    return 2

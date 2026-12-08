@@ -8,6 +8,7 @@ import sys
 import webbrowser
 
 from . import __version__
+from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
 from .parsers import sync_agy_quota
 from .server import create_server
 from .service import run_service_cli
@@ -51,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "service":
         return run_service_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "cloud":
+        return run_cloud_cli(raw_argv[1:])
 
     _set_process_title("agent-confluo")
     args = build_parser().parse_args(raw_argv)
@@ -85,6 +88,18 @@ def main(argv: list[str] | None = None) -> int:
     if ext_themes:
         print(f"[Agent Confluo] Loaded {len(ext_themes)} external theme(s) from {ctx.themes_dir}", flush=True)
 
+    cloud_worker: CloudSyncWorker | None = None
+    if not args.demo:
+        cloud_cfg = load_cloud_config()
+        if cloud_cfg is not None:
+            cloud_worker = CloudSyncWorker(ctx, cloud_cfg)
+            cloud_worker.start()
+            print(
+                f"[Agent Confluo] Cloud snapshot sync enabled -> {cloud_cfg.endpoint_host()} "
+                f"(change-gated, min {cloud_cfg.min_interval_sec}s)",
+                flush=True,
+            )
+
     if not args.no_open:
         try:
             webbrowser.open(url)
@@ -96,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n[Agent Confluo] Stopped.")
     finally:
+        if cloud_worker is not None:
+            cloud_worker.stop()
         server.server_close()
     return 0
 

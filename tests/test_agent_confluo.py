@@ -1489,6 +1489,55 @@ class TestParsersAndReconciliation(unittest.TestCase):
         self.assertIn(", 0, False", vbs)
         self.assertIn("pythonw.exe", vbs)
 
+    def test_optional_cloud_sync_guards_and_entries_builder(self) -> None:
+        from agent_confluo.cloud_sync import (
+            build_cloud_entries,
+            load_cloud_config,
+            make_snapshot_key,
+            validate_cloud_endpoint,
+        )
+        from agent_confluo.server import create_server
+
+        # Strictly HTTPS-only (reject plaintext http or embedded credentials)
+        self.assertEqual(
+            validate_cloud_endpoint("https://confluo.example.com/api/cloud/push"),
+            "https://confluo.example.com/api/cloud/push",
+        )
+        with self.assertRaises(ValueError):
+            validate_cloud_endpoint("http://confluo.example.com/api/cloud/push")
+        with self.assertRaises(ValueError):
+            validate_cloud_endpoint("https://user:pass@confluo.example.com/api/cloud/push")
+
+        # Missing or disabled config returns None (off by default)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "cloud.json"
+            self.assertIsNone(load_cloud_config(cfg_p))
+            cfg_p.write_text(
+                json.dumps({"enabled": False, "endpoint": "https://confluo.example.com/api/cloud/push", "sync_token": "tok"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(load_cloud_config(cfg_p))
+
+        # Entries builder produces deterministic slices and supports title redaction
+        srv, ctx = create_server(host="127.0.0.1", port=0, demo=True)
+        try:
+            meta, entries = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
+            self.assertEqual(meta["mode"], "cloud")
+            self.assertEqual(meta["hostLabel"], "TestMac")
+            k7 = make_snapshot_key("7d", "all", "all")
+            self.assertIn(k7, entries)
+            payload7, h7 = entries[k7]
+            snap7 = json.loads(payload7.decode("utf-8"))
+            self.assertTrue(snap7["meta"]["cloud"]["enabled"])
+            self.assertEqual(len(h7), 64)
+            for s in snap7.get("sessions", []):
+                self.assertTrue(str(s.get("title", "")).endswith("Session"))
+            # Semantic hash must stay stable across consecutive builds when data is unchanged
+            _, entries2 = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
+            self.assertEqual(entries2[k7][1], h7)
+        finally:
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
