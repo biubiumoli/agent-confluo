@@ -109,6 +109,8 @@
       #mod-card > div:first-child > div:last-child { flex-shrink: 1 !important; min-width: 0; max-width: 100%; }
       #mod-subtitle { white-space: normal; line-height: 1.35; }
       #mod-card .overflow-x-auto { -webkit-overflow-scrolling: touch; }
+      #sess-card > div:first-child { flex-wrap: wrap; row-gap: 4px; }
+      #sess-card > div:first-child > div:first-child { flex-wrap: wrap; min-width: 0; }
       #sess-hint { display: none !important; }
       #alpha-pop { right: auto !important; left: 0 !important; max-width: calc(100vw - 24px); }
       #modal-mask { padding: 10px !important; }
@@ -118,21 +120,60 @@
       #modal-box.modal-chart > div > svg { height: auto !important; min-height: 165px; max-height: 240px; }
       #zm-rd { height: auto !important; min-height: 30px; white-space: normal !important; overflow: visible !important; line-height: 1.4; padding: 6px 8px; }
     }
-    @media (max-width: 639px) {
+    /* Single-session horizontal swipe on narrow viewports (< 1024px) so all 7 columns stay viewable without clipping #sess-card rim stickers */
+    #sess-scroll-wrap { width: 100%; }
+    #sess-scroll-wrap::-webkit-scrollbar { height: 3px; }
+    #sess-scroll-wrap::-webkit-scrollbar-track { background: transparent; }
+    #sess-scroll-wrap::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--scroll-thumb) 62%, transparent);
+      border-radius: 99px;
+    }
+    #sess-swipe-hint { display: none; }
+    @media (max-width: 1023px) {
+      #sess-hint { display: none !important; }
+      #sess-swipe-hint { display: block; }
+      #sess-scroll-wrap {
+        overflow-x: auto;
+        overflow-y: visible;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 4px;
+      }
+      #sess-table-inner { min-width: 840px; }
       #sess-thead,
-      #sess-box .row-h {
-        grid-template-columns: minmax(0, 1fr) 50px 108px !important;
-        gap: 6px !important;
-        padding-left: 8px !important;
-        padding-right: 8px !important;
+      #sess-box button[data-sid].row-h {
+        grid-template-columns: minmax(192px, 2.2fr) minmax(132px, 1.4fr) 108px 52px 72px 94px 122px !important;
+        gap: 8px !important;
+        padding-left: 10px !important;
+        padding-right: 10px !important;
       }
       #sess-thead > div,
-      #sess-box .row-h > div {
+      #sess-box button[data-sid].row-h > div {
+        display: block !important;
         grid-column: auto !important;
       }
-      #sess-thead > div:nth-child(6),
-      #sess-box .row-h > div:nth-child(6) {
-        display: none !important;
+      #sess-box .sess-exp-panel {
+        position: sticky;
+        left: 0;
+        width: min(100%, calc(100vw - 66px));
+        box-sizing: border-box;
+      }
+      #sess-box .sess-sub-scroll {
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+      #sess-box .sess-sub-inner { min-width: 620px; }
+      #sess-box button[data-cid].row-h {
+        grid-template-columns: minmax(190px, 2.4fr) minmax(118px, 1.3fr) 106px 52px 116px !important;
+        gap: 8px !important;
+      }
+      #sess-box button[data-cid].row-h > div {
+        display: block !important;
+        grid-column: auto !important;
+      }
+    }
+    @media (max-width: 767px) {
+      #sess-box .sess-exp-panel {
+        width: min(100%, calc(100vw - 46px));
       }
     }
 
@@ -1613,16 +1654,21 @@
         <div id="sess-mid-slot" class="art-mid-slot mid-xl"></div>
         <span id="sess-hint" class="l5 shrink-0">点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）</span>
       </div>
-      <div id="sess-thead" class="grid grid-cols-12 items-center gap-2 px-3 pb-1 l5" style="border-bottom:1px solid var(--edge);">
-        <div class="col-span-5 sm:col-span-4 lg:col-span-3">会话</div>
-        <div class="hidden lg:block lg:col-span-2">模型 · 轮数</div>
-        <div class="hidden sm:block sm:col-span-2 lg:col-span-2 text-right whitespace-nowrap">总消耗 / 输出</div>
-        <div class="col-span-2 sm:col-span-1 lg:col-span-1 text-right whitespace-nowrap">缓存</div>
-        <div class="hidden sm:block sm:col-span-1 lg:col-span-1 text-right whitespace-nowrap pr-2">首字 TTFT</div>
-        <div class="col-span-2 sm:col-span-2 lg:col-span-1 text-right whitespace-nowrap">OTPS / E2E</div>
-        <div class="col-span-3 sm:col-span-2 lg:col-span-2 text-right whitespace-nowrap">执行时长 · 费用</div>
+      <div id="sess-swipe-hint" class="l5">← 左右滑动查看全部指标 · 点击行展开逐轮明细</div>
+      <div id="sess-scroll-wrap">
+        <div id="sess-table-inner" class="space-y-1.5">
+          <div id="sess-thead" class="grid grid-cols-12 items-center gap-2 px-3 pb-1 l5" style="border-bottom:1px solid var(--edge);">
+            <div class="col-span-5 sm:col-span-4 lg:col-span-3">会话</div>
+            <div class="hidden lg:block lg:col-span-2">模型 · 轮数</div>
+            <div class="hidden sm:block sm:col-span-2 lg:col-span-2 text-right whitespace-nowrap">总消耗 / 输出</div>
+            <div class="col-span-2 sm:col-span-1 lg:col-span-1 text-right whitespace-nowrap">缓存</div>
+            <div class="hidden sm:block sm:col-span-1 lg:col-span-1 text-right whitespace-nowrap pr-2">首字 TTFT</div>
+            <div class="col-span-2 sm:col-span-2 lg:col-span-1 text-right whitespace-nowrap">OTPS / E2E</div>
+            <div class="col-span-3 sm:col-span-2 lg:col-span-2 text-right whitespace-nowrap">执行时长 · 费用</div>
+          </div>
+          <div id="sess-box" class="space-y-1"></div>
+        </div>
       </div>
-      <div id="sess-box" class="space-y-1"></div>
       <div id="sess-pager" class="flex flex-wrap items-center justify-between gap-2 pt-1.5"></div>
       <div id="sess-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
       <div id="sess-ornament" class="absolute inset-0 pointer-events-none select-none z-10 !mt-0"></div>
@@ -2583,6 +2629,7 @@ function syncStaticI18n() {
   setTxt('heat-heading', '24h 吞吐热力', '24h Heatmap');
   setTxt('sess-heading', '单会话明细', 'Sessions');
   setTxt('sess-hint', '点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）', 'Click any session to inspect turn curves and stage latency (hover bars for breakdown)');
+  setTxt('sess-swipe-hint', '← 左右滑动查看全部指标 · 点击行展开逐轮明细', '← Swipe horizontally for all metrics · Tap row to expand');
   const sessCols = isEn()
     ? ['Session', 'Model · Turns', 'Total / Output', 'Cache', 'TTFT', 'OTPS / E2E', 'Duration · Cost']
     : ['会话', '模型 · 轮数', '总消耗 / 输出', '缓存', '首字 TTFT', 'OTPS / E2E', '执行时长 · 费用'];
@@ -3414,7 +3461,7 @@ function renderCardImmersiveArt(t) {
   const motif = resolveThemeMotif(t);
   const c1 = t.c || '#60a5fa', c2 = t.a || '#f59e0b', c3 = t.w || '#eab308', c4 = t.g || '#34d399';
   const dark = t.mode === 'night';
-  const wmOp = dark ? '0.11' : '0.095';
+  const wmOp = dark ? '0.095' : '0.08';
   const imgOp = dark ? '0.09' : '0.085';
 
   // Pick a tasteful soft ghosted illustration stamp from current theme's existing assets (zero extra image bytes!)
@@ -3473,88 +3520,48 @@ function renderCardImmersiveArt(t) {
   if (decoL) decoL.innerHTML = dSvg;
   if (decoR) decoR.innerHTML = `<span style="display:inline-flex;transform:scaleX(-1)">${dSvg}</span>`;
 
-  // 2. Bespoke storybook interior card watermarks (pure static lightweight vector art at 8-12% opacity!)
+  // 2. Curated interior card watermarks:
+  //    Keep ONLY theme-authentic iconic vector motifs (cat paws, antique star compass, corner vinyl, 6-fold snowflakes, four-leaf clovers);
+  //    for all painterly Art & Chinese themes, use soft corner-tucked real watercolor stamps (ghostImg) with zero crude geometric wireframes!
   const wmVector = (kind, pos) => {
     const strokeA = c1, strokeB = c2, strokeC = c3;
-    if (kind === 'star') {
-      return `<svg class="absolute ${pos}" width="210" height="160" viewBox="0 0 210 160" fill="none" style="opacity:${wmOp}">
-        <circle cx="168" cy="132" r="98" stroke="${strokeB}" stroke-width="1" stroke-dasharray="3 4"/>
-        <circle cx="168" cy="132" r="72" stroke="${strokeA}" stroke-width="0.9"/>
-        <circle cx="168" cy="132" r="44" stroke="${strokeB}" stroke-width="0.8" stroke-dasharray="2 5"/>
-        <path d="M168 20 V156 M56 132 H206 M96 60 L198 156" stroke="${strokeB}" stroke-width="0.65" opacity="0.7"/>
-        <path d="M44 48 L78 30 L114 54 L148 26" stroke="${strokeA}" stroke-width="0.9" stroke-dasharray="2 3"/>
-        <circle cx="44" cy="48" r="2.5" fill="${strokeB}"/><circle cx="78" cy="30" r="2" fill="${strokeA}"/><circle cx="114" cy="54" r="2.8" fill="${strokeB}"/><circle cx="148" cy="26" r="2" fill="${strokeA}"/>
-      </svg>`;
-    }
-    if (kind === 'lofi') {
-      return `<svg class="absolute ${pos}" width="210" height="160" viewBox="0 0 210 160" fill="none" style="opacity:${wmOp}">
-        <circle cx="176" cy="134" r="94" stroke="${strokeB}" stroke-width="1.2"/>
-        <circle cx="176" cy="134" r="78" stroke="${strokeB}" stroke-width="0.85"/>
-        <circle cx="176" cy="134" r="62" stroke="${strokeA}" stroke-width="0.8"/>
-        <circle cx="176" cy="134" r="46" stroke="${strokeB}" stroke-width="0.85"/>
-        <circle cx="176" cy="134" r="24" stroke="${strokeB}" stroke-width="1.4" stroke-dasharray="4 3"/>
-        <path d="M18 118 Q62 96 108 114 T182 96" stroke="${strokeA}" stroke-width="0.9" opacity="0.8"/>
-        <path d="M22 126 Q66 104 112 122 T186 104" stroke="${strokeA}" stroke-width="0.75" opacity="0.65"/>
-        <circle cx="52" cy="96" r="3.4" fill="${strokeB}"/><path d="M55 96 V76 L67 73 V91" stroke="${strokeB}" stroke-width="1.5"/><circle cx="64" cy="92" r="3.2" fill="${strokeB}"/>
-      </svg>`;
-    }
-    if (kind === 'whale') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M14 118 Q48 94 82 114 T150 110 T216 102" stroke="${strokeA}" stroke-width="1.35" stroke-linecap="round"/>
-        <path d="M28 134 Q68 112 108 130 T196 122" stroke="${strokeA}" stroke-width="1" stroke-linecap="round" opacity="0.75"/>
-        <circle cx="152" cy="56" r="14" stroke="${strokeA}" stroke-width="1.1"/><circle cx="178" cy="36" r="9" stroke="${strokeB}" stroke-width="1"/><circle cx="128" cy="82" r="6.5" stroke="${strokeA}" stroke-width="0.95"/>
-        <circle cx="168" cy="78" r="4.5" fill="${strokeA}" opacity="0.5"/>
-        <path d="M192 148 C188 122 198 104 190 86 M192 124 C202 118 208 110 206 100" stroke="${strokeB}" stroke-width="1.3" stroke-linecap="round" opacity="0.75"/>
-      </svg>`;
-    }
-    if (kind === 'forest') {
-      return `<svg class="absolute ${pos}" width="210" height="155" viewBox="0 0 210 155" fill="none" style="opacity:${wmOp}">
-        <path d="M204 148 C176 112 144 82 96 58" stroke="${c4}" stroke-width="1.5" stroke-linecap="round"/>
-        <path d="M174 118 C162 96 176 82 192 94 C188 108 182 115 174 118 Z" fill="${c4}"/>
-        <path d="M150 96 C132 82 140 64 160 72 C158 84 155 91 150 96 Z" fill="${c4}" opacity="0.85"/>
-        <path d="M126 76 C110 66 116 50 134 56 C133 66 130 72 126 76 Z" fill="${strokeC}" opacity="0.8"/>
-        <path d="M158 106 C174 112 184 128 168 136 C158 130 156 118 158 106 Z" fill="${c4}" opacity="0.75"/>
-        <path d="M132 84 C146 92 152 108 136 114 C128 106 128 94 132 84 Z" fill="${c4}" opacity="0.65"/>
-        <circle cx="84" cy="48" r="3" fill="${strokeC}"/><circle cx="68" cy="64" r="2" fill="${strokeB}"/>
-      </svg>`;
-    }
-    if (kind === 'winter') {
-      return `<svg class="absolute ${pos}" width="210" height="155" viewBox="0 0 210 155" fill="none" style="opacity:${wmOp}">
-        <g transform="translate(154,96)" stroke="${strokeA}" stroke-width="1.2" stroke-linecap="round">
-          <line x1="0" y1="-44" x2="0" y2="44"/><line x1="-38" y1="-22" x2="38" y2="22"/><line x1="38" y1="-22" x2="-38" y2="22"/>
-          <path d="M-8 -30 L0 -22 L8 -30 M-8 30 L0 22 L8 30 M-30 -9 L-20 -12 L-22 -22 M30 9 L20 12 L22 22 M22 -22 L20 -12 L30 -9 M-22 22 L-20 12 L-30 9"/>
-          <circle cx="0" cy="0" r="10" stroke-dasharray="2 3"/>
-        </g>
-        <g transform="translate(88,124) scale(0.46)" stroke="${strokeC}" stroke-width="1.6" stroke-linecap="round">
-          <line x1="0" y1="-34" x2="0" y2="34"/><line x1="-30" y1="-17" x2="30" y2="17"/><line x1="30" y1="-17" x2="-30" y2="17"/>
-        </g>
-      </svg>`;
-    }
     if (kind === 'cat') {
       const paw = (x, y, rot, sc) => `<g transform="translate(${x},${y}) rotate(${rot}) scale(${sc})" fill="${strokeB}">
         <ellipse cx="0" cy="5" rx="6.5" ry="5.2"/><circle cx="-7" cy="-3.5" r="2.7"/><circle cx="-2.4" cy="-6.8" r="2.8"/><circle cx="2.6" cy="-6.8" r="2.8"/><circle cx="7" cy="-3.5" r="2.7"/>
       </g>`;
-      return `<svg class="absolute ${pos}" width="210" height="145" viewBox="0 0 210 145" fill="none" style="opacity:${wmOp}">
-        ${paw(64, 118, -28, 0.72)}${paw(104, 96, -18, 0.85)}${paw(146, 84, -8, 0.96)}${paw(182, 56, 12, 0.78)}
-        <path d="M18 134 C58 128 84 106 128 112 C164 116 184 96 202 82" stroke="${strokeA}" stroke-width="1.15" stroke-dasharray="3 4" stroke-linecap="round"/>
+      return `<svg class="absolute ${pos}" width="210" height="130" viewBox="0 0 210 130" fill="none" style="opacity:${wmOp}">
+        ${paw(64, 104, -28, 0.72)}${paw(104, 82, -18, 0.85)}${paw(146, 70, -8, 0.96)}${paw(182, 44, 12, 0.78)}
       </svg>`;
     }
-    if (kind === 'pastel') {
-      return `<svg class="absolute ${pos}" width="210" height="150" viewBox="0 0 210 150" fill="none" style="opacity:${wmOp}">
-        <path d="M204 142 C168 132 138 112 108 78 M168 128 C178 106 190 92 198 70" stroke="${c4}" stroke-width="1.35" stroke-linecap="round"/>
-        <circle cx="106" cy="74" r="9" stroke="${strokeB}" stroke-width="1.2"/><circle cx="106" cy="74" r="3" fill="${strokeC}"/>
-        <circle cx="144" cy="108" r="11" stroke="${strokeA}" stroke-width="1.15"/><circle cx="144" cy="108" r="3.5" fill="${strokeB}"/>
-        <circle cx="196" cy="66" r="8" stroke="${strokeC}" stroke-width="1.15"/>
-        <path d="M126 118 C114 114 108 124 118 132 C126 130 128 124 126 118 Z" fill="${c4}" opacity="0.8"/>
+    if (kind === 'star') {
+      const sp4 = (x, y, r, col) => `<path d="M${x} ${y-r} L${x+r*0.26} ${y-r*0.26} L${x+r} ${y} L${x+r*0.26} ${y+r*0.26} L${x} ${y+r} L${x-r*0.26} ${y+r*0.26} L${x-r} ${y} L${x-r*0.26} ${y-r*0.26} Z" fill="${col}"/>`;
+      return `<svg class="absolute ${pos}" width="190" height="145" viewBox="0 0 190 145" fill="none" style="opacity:${wmOp}">
+        <circle cx="158" cy="122" r="88" stroke="${strokeB}" stroke-width="0.85" stroke-dasharray="2.5 4"/>
+        <circle cx="158" cy="122" r="62" stroke="${strokeA}" stroke-width="0.75"/>
+        <circle cx="158" cy="122" r="36" stroke="${strokeB}" stroke-width="0.7" stroke-dasharray="2 4"/>
+        ${sp4(64, 52, 6.5, strokeB)}${sp4(104, 34, 4.8, strokeA)}${sp4(134, 62, 5.5, strokeB)}${sp4(42, 92, 4, strokeA)}
       </svg>`;
     }
-    if (kind === 'prince') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M24 134 Q112 68 206 38" stroke="${strokeC}" stroke-width="1.1" stroke-dasharray="3 4" stroke-linecap="round"/>
-        <circle cx="164" cy="104" r="24" stroke="${strokeA}" stroke-width="1.2"/>
-        <ellipse cx="164" cy="104" rx="46" ry="12" transform="rotate(-16 164 104)" stroke="${strokeB}" stroke-width="1.1"/>
-        <path d="M74 88 L76 95 L83 97 L76 99 L74 106 L72 99 L65 97 L72 95 Z" fill="${strokeC}"/>
-        <path d="M124 44 L125.4 49 L130 50.4 L125.4 51.8 L124 56.8 L122.6 51.8 L118 50.4 L122.6 49 Z" fill="${strokeB}"/>
+    if (kind === 'lofi') {
+      return `<svg class="absolute ${pos}" width="170" height="135" viewBox="0 0 170 135" fill="none" style="opacity:${wmOp}">
+        <circle cx="146" cy="118" r="78" stroke="${strokeB}" stroke-width="1.15"/>
+        <circle cx="146" cy="118" r="64" stroke="${strokeB}" stroke-width="0.8"/>
+        <circle cx="146" cy="118" r="50" stroke="${strokeA}" stroke-width="0.75"/>
+        <circle cx="146" cy="118" r="36" stroke="${strokeB}" stroke-width="0.8"/>
+        <circle cx="146" cy="118" r="18" stroke="${strokeB}" stroke-width="1.2"/>
+        <circle cx="146" cy="118" r="4" fill="${strokeB}"/>
+        <circle cx="48" cy="108" r="3.4" fill="${strokeB}"/><path d="M51 108 V88 L63 85 V103" stroke="${strokeB}" stroke-width="1.5"/><circle cx="60" cy="104" r="3.2" fill="${strokeB}"/>
+      </svg>`;
+    }
+    if (kind === 'winter') {
+      return `<svg class="absolute ${pos}" width="180" height="135" viewBox="0 0 180 135" fill="none" style="opacity:${wmOp}">
+        <g transform="translate(132,84)" stroke="${strokeA}" stroke-width="1.15" stroke-linecap="round">
+          <line x1="0" y1="-38" x2="0" y2="38"/><line x1="-33" y1="-19" x2="33" y2="19"/><line x1="33" y1="-19" x2="-33" y2="19"/>
+          <path d="M-7 -26 L0 -19 L7 -26 M-7 26 L0 19 L7 26 M-26 -8 L-17 -10.5 L-19 -19 M26 8 L17 10.5 L19 19 M19 -19 L17 -10.5 L26 -8 M-19 19 L-17 10.5 L-26 8"/>
+        </g>
+        <g transform="translate(74,108) scale(0.44)" stroke="${strokeC}" stroke-width="1.6" stroke-linecap="round">
+          <line x1="0" y1="-32" x2="0" y2="32"/><line x1="-28" y1="-16" x2="28" y2="16"/><line x1="28" y1="-16" x2="-28" y2="16"/>
+        </g>
       </svg>`;
     }
     if (kind === 'totoro') {
@@ -3562,98 +3569,19 @@ function renderCardImmersiveArt(t) {
         <circle cx="-5" cy="-5" r="5.5"/><circle cx="5" cy="-5" r="5.5"/><circle cx="-5" cy="5" r="5.5"/><circle cx="5" cy="5" r="5.5"/>
         <path d="M0 6 Q2 18 6 24" stroke="${c4}" stroke-width="1.6" fill="none" stroke-linecap="round"/>
       </g>`;
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M18 122 C66 86 118 118 164 78 C184 62 198 46 210 34" stroke="${strokeA}" stroke-width="1.15" stroke-dasharray="3 4" stroke-linecap="round"/>
-        ${clover(162, 110, 0.9, -12)}${clover(114, 124, 0.65, 16)}
-        <g transform="translate(88,78)" stroke="${strokeA}" stroke-width="1.1" stroke-linecap="round">
-          <line x1="0" y1="0" x2="0" y2="-11"/><line x1="0" y1="0" x2="-8" y2="-8"/><line x1="0" y1="0" x2="8" y2="-8"/><line x1="0" y1="0" x2="2" y2="13"/>
-        </g>
+      return `<svg class="absolute ${pos}" width="170" height="125" viewBox="0 0 170 125" fill="none" style="opacity:${wmOp}">
+        ${clover(132, 84, 0.88, -12)}${clover(86, 98, 0.64, 16)}
       </svg>`;
     }
-    if (kind === 'cn1' || kind === 'cn') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M22 132 Q74 68 124 106 Q162 56 212 96" stroke="${strokeA}" stroke-width="1.2" stroke-linecap="round"/>
-        <path d="M52 140 Q112 92 162 124 T214 114" stroke="${strokeB}" stroke-width="0.9" stroke-linecap="round" opacity="0.78"/>
-        <path d="M40 138 H118 M62 144 H144" stroke="${strokeA}" stroke-width="0.75" stroke-dasharray="6 5" opacity="0.55"/>
-        <rect x="158" y="62" width="6" height="6" transform="rotate(45 161 65)" fill="${strokeB}" opacity="0.8"/>
-      </svg>`;
-    }
-    if (kind === 'cn2') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <ellipse cx="164" cy="118" rx="64" ry="30" stroke="${strokeA}" stroke-width="1.05"/>
-        <path d="M164 118 L112 104 M164 118 L136 92 M164 118 L168 88 M164 118 L206 100 M164 118 L216 122" stroke="${strokeA}" stroke-width="0.8" opacity="0.65"/>
-        <ellipse cx="78" cy="128" rx="40" ry="12" stroke="${strokeB}" stroke-width="0.85" stroke-dasharray="4 4" opacity="0.7"/>
-        <ellipse cx="78" cy="128" rx="22" ry="6" stroke="${strokeB}" stroke-width="0.7" opacity="0.55"/>
-      </svg>`;
-    }
-    if (kind === 'cn3') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M116 74 Q162 62 208 74 M126 60 Q162 46 198 60 M138 74 V116 M186 74 V116" stroke="${strokeA}" stroke-width="1.05" stroke-linecap="round"/>
-        <path d="M24 134 C68 104 98 92 148 54" stroke="${strokeB}" stroke-width="1.05" stroke-linecap="round" opacity="0.78"/>
-        <circle cx="94" cy="88" r="6" stroke="${strokeB}" stroke-width="0.9" opacity="0.7"/><circle cx="128" cy="66" r="5" stroke="${strokeB}" stroke-width="0.9" opacity="0.7"/>
-      </svg>`;
-    }
-    if (kind === 'cn4') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M28 138 Q86 64 146 112 M104 128 Q154 74 210 108" stroke="${strokeA}" stroke-width="1.35" stroke-linecap="round"/>
-        <path d="M132 48 Q140 38 148 46 Q156 38 164 48" stroke="${strokeA}" stroke-width="1" stroke-linecap="round" opacity="0.75"/>
-        <rect x="186" y="114" width="14" height="14" rx="1.5" stroke="${strokeB}" stroke-width="1.2"/>
-        <path d="M190 118 H196 V124 H190" stroke="${strokeB}" stroke-width="0.9"/>
-      </svg>`;
-    }
-    if (kind === 'cn5') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <circle cx="158" cy="76" r="46" stroke="${strokeA}" stroke-width="1"/>
-        <circle cx="158" cy="76" r="56" stroke="${strokeB}" stroke-width="0.75" stroke-dasharray="4 5" opacity="0.72"/>
-        <path d="M18 122 C74 88 128 134 212 94" stroke="${strokeA}" stroke-width="1.15" stroke-linecap="round"/>
-        <path d="M32 132 C88 100 142 142 214 108" stroke="${strokeB}" stroke-width="0.8" stroke-linecap="round" opacity="0.72"/>
-      </svg>`;
-    }
-    if (kind === 'cn6') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <polygon points="148,34 180,34 202,56 202,88 180,110 148,110 126,88 126,56" stroke="${strokeA}" stroke-width="1.05"/>
-        <path d="M126 72 H202 M164 34 V110 M138 46 L190 98 M190 46 L138 98" stroke="${strokeA}" stroke-width="0.7" opacity="0.58"/>
-        <path d="M26 134 Q78 96 130 134 M34 134 H122" stroke="${strokeB}" stroke-width="1" stroke-linecap="round" opacity="0.78"/>
-      </svg>`;
-    }
-    if (kind === 'cn7') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M18 138 Q92 48 166 138 M42 138 Q92 76 142 138 M66 138 Q92 104 118 138" stroke="${strokeA}" stroke-width="1.05" stroke-linecap="round"/>
-        <path d="M116 138 Q166 74 216 138 M136 138 Q166 96 196 138" stroke="${strokeA}" stroke-width="0.95" stroke-linecap="round" opacity="0.78"/>
-        <rect x="163" y="68" width="6" height="6" transform="rotate(45 166 71)" fill="${strokeB}" opacity="0.82"/>
-      </svg>`;
-    }
-    if (kind === 'cn8') {
-      return `<svg class="absolute ${pos}" width="220" height="150" viewBox="0 0 220 150" fill="none" style="opacity:${wmOp}">
-        <path d="M112 142 A36 36 0 0 1 184 142 M122 142 A26 26 0 0 1 174 142 M132 142 A16 16 0 0 1 164 142" stroke="${strokeA}" stroke-width="1"/>
-        <path d="M56 142 A36 36 0 0 1 128 142 M66 142 A26 26 0 0 1 118 142 M76 142 A16 16 0 0 1 108 142" stroke="${strokeA}" stroke-width="0.95" opacity="0.75"/>
-        <circle cx="174" cy="54" r="24" stroke="${strokeB}" stroke-width="1" stroke-dasharray="3 4"/>
-        <circle cx="144" cy="64" r="2.2" fill="${strokeB}"/><circle cx="194" cy="76" r="2" fill="${strokeB}"/>
-      </svg>`;
-    }
-    // dream
-    return `<svg class="absolute ${pos}" width="215" height="150" viewBox="0 0 215 150" fill="none" style="opacity:${wmOp}">
-      <path d="M158 34 A36 36 0 1 0 182 100 A27 27 0 1 1 158 34 Z" stroke="${strokeB}" stroke-width="1.25"/>
-      <path d="M22 126 Q98 92 184 52" stroke="${strokeA}" stroke-width="1" stroke-dasharray="3 4"/>
-      <path d="M58 134 C58 124 70 118 80 124 C86 114 104 114 108 126 C118 126 122 136 114 142 H62 C54 142 52 134 58 134 Z" stroke="${strokeA}" stroke-width="1.1"/>
-      <path d="M114 58 L116 65 L123 67 L116 69 L114 76 L112 69 L105 67 L112 65 Z" fill="${strokeB}"/>
-    </svg>`;
+    return '';
   };
 
-  // Populate big cards with varied balanced watermark positions (never repetitive!)
-  if (actWm) actWm.innerHTML = wmVector(motif, 'right-0 bottom-0');
-  if (ovWm) ovWm.innerHTML = `${wmVector(motif, 'right-0 bottom-0')}${ghostImg(stA, 'left:14px;bottom:8px;', 74)}`;
-  if (platWm) platWm.innerHTML = `${wmVector(motif, 'right-0 top-0')}${ghostImg(stB, 'right:16px;bottom:6px;', 62)}`;
-  if (modWm) modWm.innerHTML = wmVector(motif, 'right-0 bottom-0');
-  if (sessWm) sessWm.innerHTML = `${wmVector(motif, 'right-0 bottom-0')}${ghostImg(stA, 'right:20px;bottom:28px;', 82)}${ghostImg(stB, 'left:16px;bottom:34px;transform:scaleX(-1)', 64)}`;
-
-  // Subtle storybook corner accent in the 4 diagnostic cards (ultra-lightweight!)
-  const cornerSvg = `<svg class="absolute right-0 bottom-0" width="54" height="54" viewBox="0 0 54 54" fill="none" style="opacity:${dark ? '0.10' : '0.085'}">
-    <path d="M52 14 C48 34 34 48 14 52" stroke="${c1}" stroke-width="1" stroke-dasharray="2 3"/>
-    <circle cx="42" cy="42" r="2.2" fill="${c2}"/>
-    <circle cx="32" cy="46" r="1.4" fill="${c3}"/>
-  </svg>`;
-  diagWms.forEach(w => { w.innerHTML = cornerSvg; });
+  const vecBR = wmVector(motif, 'right-0 bottom-0');
+  if (actWm) actWm.innerHTML = vecBR || ghostImg(stB, 'right:12px;bottom:4px;', 52);
+  if (ovWm) ovWm.innerHTML = `${vecBR}${ghostImg(stA, 'left:14px;bottom:8px;', 72)}`;
+  if (platWm) platWm.innerHTML = ghostImg(stB, 'right:16px;bottom:6px;', 60);
+  if (modWm) modWm.innerHTML = vecBR || ghostImg(stA, 'right:14px;bottom:4px;', 56);
+  if (sessWm) sessWm.innerHTML = `${vecBR}${ghostImg(stA, 'right:18px;bottom:8px;', 74)}${ghostImg(stB, 'left:16px;bottom:8px;transform:scaleX(-1)', 58)}`;
 }
 
 /* 10 bespoke long sculptural card-edge trims (340-480px wide, pure vector SVG, zero text overlap!) */
@@ -7574,7 +7502,8 @@ function render(opts = {}) {
                 <button data-cpage-sid="${sidEsc}" data-page="${curCPage+1}" class="cp-b pill-b" ${curCPage>=cTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('下一页','Next')}</button>
               </div>` : ''}
             </div>
-            <div class="space-y-1">
+            <div class="sess-sub-scroll">
+              <div class="sess-sub-inner space-y-1">
               ${cSlice.map(ch => {
                 const cidEsc = escHtml(ch.id);
                 const cOpen = ST.openChildIds.has(ch.id);
@@ -7642,6 +7571,7 @@ function render(opts = {}) {
                   ${cTurnsHtml}
                 </div>`;
               }).join('')}
+              </div>
             </div>
           </div>`;
       }
@@ -7673,7 +7603,7 @@ function render(opts = {}) {
           </div>`;
 
       exp = `
-        <div class="px-3 pb-3 pt-1.5">
+        <div class="sess-exp-panel px-3 pb-3 pt-1.5">
           ${expMetaStrip}
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">
             <div class="lg:col-span-4 rounded-xl p-3 flex flex-col justify-between gap-1.5" style="background:var(--sf);border:1px solid var(--edge);">
