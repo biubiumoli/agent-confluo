@@ -16,7 +16,7 @@ from .service import run_service_cli
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agent-confluo",
-        description="Agent Confluo — local-first, zero-ban-risk telemetry dashboard for Antigravity, Claude Code, Codex, Pi & T3 Code.",
+        description="Agent Confluo — local-first, read-only usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi & T3 Code).",
         epilog=(
             "Optional background auto-start service (off by default):\n"
             "  confluo service install [--port 7890] [--host 127.0.0.1] [--themes-dir DIR]\n"

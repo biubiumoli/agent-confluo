@@ -95,7 +95,7 @@ External themes support two zero-build formats:
 ### Recommended Wallpaper Specs
 
 - **Aspect ratio and format**: 16:9 or 16:10 landscape (`1920×1080` to `2880×1800`), encoded as WebP at quality 82 to 88 (roughly 300 KB to 1.5 MB).
-- **Center breathing room**: Dashboard cards occupy roughly 68% to 85% of the central viewport width. Place primary artwork subjects along the outer 15% to 20% left/right edges or corners while keeping the center calm and low-contrast so telemetry text stays effortless to read.
+- **Center breathing room**: Dashboard cards occupy roughly 68% to 85% of the central viewport width. Place primary artwork subjects along the outer 15% to 20% left/right edges or corners while keeping the center calm and low-contrast so dashboard text stays effortless to read.
 
 ### Sticker Example
 

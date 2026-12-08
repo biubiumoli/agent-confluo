@@ -267,7 +267,7 @@ def render_linux_systemd_unit(
     env_line = f"Environment={_systemd_quote(f'PATH={env_path}')}\n"
     return (
         "[Unit]\n"
-        "Description=Agent Confluo Local Telemetry Dashboard (loopback only)\n"
+        "Description=Agent Confluo Local Agent Platform Analytics Dashboard (loopback only)\n"
         "After=network.target\n\n"
         "[Service]\n"
         "Type=simple\n"

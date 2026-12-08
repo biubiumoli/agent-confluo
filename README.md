@@ -2,11 +2,11 @@
 
 # Agent Confluo
 
-**多平台 AI 编程智能体本地遥测看板**
+**多平台 Agent 本地用量与日志分析看板**
 
 简体中文 | [English](README.en.md)
 
-*Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
+*Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 等 Agent 平台的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![零第三方依赖](https://img.shields.io/badge/运行时依赖-仅标准库-16a34a?style=flat-square)](#快速开始)
@@ -37,12 +37,12 @@
 
 ### 多平台自动探测与统一汇聚
 
-启动后自动扫描本机已安装的编程智能体日志目录，未安装的平台会在界面中自动隐藏，不展示空白占位卡片。
+启动后自动扫描本机已安装的各 Agent 平台日志目录，未安装的平台会在界面中自动隐藏，不展示空白占位卡片。
 
 - **Antigravity**：解析会话日志与元数据摘要，原生提取首字延迟（TTFT）、输出速率、思考内容与工具调用轨迹。
 - **Codex**：支持大体积会话滚动日志的高效扫描，自动读取本地磁盘记录的订阅额度快照（无需联网请求）。
-- **Claude Code**：按消息标识对流式分片精确去重，自动区分主会话与子智能体支线，并兼容被动状态栏额度记录。
-- **Pi Coding Agent**：解析本地会话日志，直接沿用原生的自带密钥费用字段。
+- **Claude Code**：按消息标识对流式分片精确去重，自动区分主会话与子 Agent 支线，并兼容被动状态栏额度记录。
+- **Pi**：解析本地会话日志，直接沿用原生的自带密钥费用字段。
 - **T3 Code**：通过只读会话映射表精准识别通过 T3 入口发起的会话，按原生与 T3 分流标注，绝不重复计数。
 
 ### 严密指标口径与交互诊断
@@ -50,7 +50,7 @@
 - **统一 Token 统计口径**：严格区分累加型日志（Antigravity、Claude Code、Pi）与包含型日志（Codex），统一计算总消耗（含缓存输入与思考输出），避免跨平台数据失真。
 - **真实时间分桶趋势**：支持近 1 小时（按分钟）、近 1 天（按 10 分钟）、近 7 天与近 30 天（按天）的真实分桶，折线对空窗断点诚实呈现，不伪造插值。
 - **速度与缓存深度拆解**：将输出速率明确拆分为纯生成速率（OTPS）与端到端速率（E2E）；统计 9 档轮间间隔（30 秒以内至 1 小时以上）与提示词缓存命中率的衰减曲线，并自动排除首轮与上下文压缩轮次。
-- **年度活跃与会话下钻**：提供 52 周全年活动热力图（支持按天、按周与累计总量切换）、24 小时吞吐热力图、子智能体嵌套展开以及全图表独立放大弹窗。
+- **年度活跃与会话下钻**：提供 52 周全年活动热力图（支持按天、按周与累计总量切换）、24 小时吞吐热力图、子 Agent 嵌套展开以及全图表独立放大弹窗。
 
 ### 轻量常驻与准实时同步
 
@@ -66,19 +66,21 @@
 
 ## 隐私与只读安全设计
 
-Agent Confluo 严格遵循「只读观察、绝不干扰运行中智能体」的工程原则，完整安全模型可查阅 [SECURITY.md](SECURITY.md)。
+Agent Confluo 严格遵循「只读观察、绝不干扰运行中 Agent 平台」的工程原则，完整安全模型可查阅 [SECURITY.md](SECURITY.md)。
 
 1. **第三方目录零副作用**：拒绝跟踪授权目录之外的符号链接；读取第三方 SQLite 数据库时，会先将只读副本拷贝至权限为 `0700` 的隔离临时目录再启用 `PRAGMA query_only=ON` 查询，不会在第三方应用目录中留下锁文件或写事务日志。
 2. **零凭证接触**：绝不读取任何身份认证文件、OAuth 令牌、浏览器 Cookie、系统钥匙串或环境变量中的 API 密钥。
-3. **无后台额度轮询**：看板不会在后台定时请求任何厂商的额度接口。Codex 订阅额度直接从本地日志读取，全程零网络调用；Antigravity 订阅额度同步**需本机预先安装官方 `agy` 命令行工具**，默认仅在打开页面且距上次同步超过 15 分钟时，或手动点击「同步额度」时触发（也可切换为「活跃 10 分钟」或「仅手动」）。若未安装 `agy`，本地日志遥测与图表分析仍可完整运行。
+3. **无后台额度轮询**：看板不会在后台定时请求任何厂商的额度接口。Codex 订阅额度直接从本地日志读取，全程零网络调用；Antigravity 订阅额度同步**需本机预先安装官方 `agy` 命令行工具**，默认仅在打开页面且距上次同步超过 15 分钟时，或手动点击「同步额度」时触发（也可切换为「活跃 10 分钟」或「仅手动」）。若未安装 `agy`，本地日志统计与图表分析仍可完整运行。
 4. **仅限本机回环访问**：服务端拒绝绑定任何非回环网卡地址，并在接口层校验绑定端口一致的 `Host`、同源 `Origin`、`Sec-Fetch-Site` 与自定义请求头，防范跨站与 DNS 重绑定攻击。
 
 ## 快速开始
 
 ### 环境要求
 
+- 操作系统：macOS、Linux 或 Windows
 - Python 3.10 或更高版本（零外部第三方包依赖）
 - 现代桌面浏览器（Chrome、Safari、Edge 或 Firefox）
+- （可选）官方 `agy` 命令行工具：仅在需要同步 Antigravity 订阅剩余额度时使用（需位于 `PATH` 中；未安装不影响本地日志与全部图表分析）
 
 ### 一行安装为全局命令（推荐）
 
@@ -121,7 +123,7 @@ python3 -m agent_confluo
 
 ### 纯演示模式
 
-如果本机尚未产生智能体日志，或希望先用合成数据体验全部图表与主题，可附加 `--demo` 参数（不读取任何本机磁盘日志）：
+如果本机尚未产生 Agent 平台运行日志，或希望先用合成数据体验全部图表与主题，可附加 `--demo` 参数（不读取任何本机磁盘日志）：
 
 ```bash
 agent-confluo --demo
@@ -170,8 +172,8 @@ confluo service uninstall
 | :--- | :--- |
 | Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 |
 | Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` |
-| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子代理文件（支持 `CLAUDE_CONFIG_DIR`） |
-| Pi Coding Agent 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件（支持 `PI_CODING_AGENT_DIR` 与 `PI_CODING_AGENT_SESSION_DIR`） |
+| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子 Agent 文件（支持 `CLAUDE_CONFIG_DIR`） |
+| Pi 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件（支持 `PI_CODING_AGENT_DIR` 与 `PI_CODING_AGENT_SESSION_DIR`） |
 | T3 Code 归因库 | `~/.t3/userdata/statev2.sqlite` 或桌面端应用数据目录（兼容旧版 `state.sqlite`，支持 `T3CODE_HOME` 与 `T3_HOME`） |
 | 本地增量索引缓存 | macOS 与 Linux：`~/.cache/agent-confluo/index.sqlite`；Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
 | 外置主题默认目录 | macOS 与 Linux：`~/.config/agent-confluo/themes/`；Windows：`%APPDATA%\agent-confluo\themes\` |

@@ -11,7 +11,7 @@ All pull requests must preserve these non-negotiable guarantees:
 3. **Strict read-only isolation** — never write to, lock, or create sidecar files in third-party agent directories (`~/.codex`, `~/.claude`, `~/.gemini/antigravity`, `~/.pi`, `<T3_HOME>`). Always use `open_third_party_sqlite_ro()` and `is_safe_regular_file()`.
 4. **Zero credential access** — never read `auth.json`, API keys, OAuth tokens, cookies, or keychains.
 5. **Loopback-only HTTP server** — maintain strict `Host`, `Origin`, CSRF header, and SHA-256 CSP enforcement.
-6. **Honest metrics** — never fabricate synthetic durations, speeds, or quota percentages when source telemetry is absent.
+6. **Honest metrics** — never fabricate synthetic durations, speeds, or quota percentages when source log metrics are absent.
 
 ## Local Development & Testing
 

@@ -2,11 +2,11 @@
 
 # Agent Confluo
 
-**Local-First Multi-Agent Telemetry Dashboard**
+**Local-First Usage & Log Analytics Dashboard for AI Agent Platforms**
 
 [简体中文](README.md) | English
 
-*Confluo* (Latin: "flowing together") unifies local execution logs from **Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code** into a single strictly read-only, zero-dependency, zero-external-network observability dashboard.
+*Confluo* (Latin: "flowing together") unifies local execution logs from Agent platforms—**Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code**—into a single strictly read-only, zero-dependency, zero-external-network analytics dashboard.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Stdlib%20Only-16a34a?style=flat-square)](#quick-start)
@@ -23,7 +23,7 @@
 
 Agent Confluo ships with **28 built-in themes** (8 original illustrated **Art** themes, **8 original Chinese Aesthetics themes** spanning ink-wash, gold-foil mineral landscape, Song lotus, gongbi pavilion, contemporary jade-silk, misty pagoda, spring contour scroll, and porcelain-indigo night, plus 12 day/night minimalist palettes), 0% to 100% card transparency controls, `Cover` / `Contain` backdrop fitting, and built-in English / Chinese (`中 / EN`) UI switching that automatically follows your browser language.
 
-Each art and Chinese theme features layered, non-intrusive visual craftsmanship: **bespoke long card-edge trims** (washi tape, gilded astrolabe rulers, jazz staves, ocean waves, forest vines, and Chinese cloud-scroll fretwork), **low-opacity storybook & landscape watermarks** layered strictly beneath telemetry data, **adaptive open-header linear motifs** that fill unused header breathing room, and **hand-painted clickable watercolor stickers** with zero idle overhead, subtle click particles, and bilingual live-data quote bubbles. All 32 Chinese theme WebP backdrops and transparent watercolor stickers lazy-load on demand to keep initial startup instantaneous, with GPU-composited `60 fps / 0 Layout` ambient motion.
+Each art and Chinese theme features layered, non-intrusive visual craftsmanship: **bespoke long card-edge trims** (washi tape, gilded astrolabe rulers, jazz staves, ocean waves, forest vines, and Chinese cloud-scroll fretwork), **low-opacity storybook & landscape watermarks** layered strictly beneath dashboard metrics, **adaptive open-header linear motifs** that fill unused header breathing room, and **hand-painted clickable watercolor stickers** with zero idle overhead, subtle click particles, and bilingual live-data quote bubbles. All 32 Chinese theme WebP backdrops and transparent watercolor stickers lazy-load on demand to keep initial startup instantaneous, with GPU-composited `60 fps / 0 Layout` ambient motion.
 
 | Emerald Gold-Foil (Chinese Day · Gold-Leaf Landscape & Watercolor Stickers) | Porcelain Indigo Night (Chinese Night · Auspicious Clouds & Osmanthus) |
 | :---: | :---: |
@@ -35,14 +35,14 @@ Each art and Chinese theme features layered, non-intrusive visual craftsmanship:
 
 ## Core Features
 
-### Multi-Platform Discovery and Unified Telemetry
+### Multi-Platform Discovery and Unified Analytics
 
-Automatically detects installed coding agents on startup and cleanly hides uninstalled platforms so the dashboard never displays empty placeholder cards.
+Automatically detects installed Agent platforms on startup and cleanly hides uninstalled platforms so the dashboard never displays empty placeholder cards.
 
 - **Antigravity**: Parses session transcripts and summary metadata to surface native Time to First Token (TTFT), generation speed, reasoning output, and tool execution traces.
 - **Codex**: Streams large rollout logs efficiently and reads subscription quota snapshots directly from local disk logs without making network calls.
 - **Claude Code**: Deduplicates streaming chunks by message identifier, isolates sidechain subagents from main sessions, and supports passive status-line quota snapshots.
-- **Pi Coding Agent**: Parses local session logs and preserves native bring-your-own-key cost figures.
+- **Pi**: Parses local session logs and preserves native bring-your-own-key cost figures.
 - **T3 Code**: Maps sessions initiated through T3 via a read-only attribution table, tagging Native versus T3 usage cleanly without ever double-counting.
 
 ### Reconciled Metrics and Interactive Diagnostics
@@ -66,19 +66,21 @@ Automatically detects installed coding agents on startup and cleanly hides unins
 
 ## Privacy and Read-Only Architecture
 
-Agent Confluo observes local coding-agent logs strictly read-only without interfering with running agents. See [SECURITY.md](SECURITY.md) for the complete threat model.
+Agent Confluo observes local Agent platform logs strictly read-only without interfering with running sessions. See [SECURITY.md](SECURITY.md) for the complete threat model.
 
 1. **Zero Side Effects on Third-Party Directories**: Rejects symlinks outside authorized roots and copies third-party SQLite databases into an isolated `0700` temporary directory with `PRAGMA query_only=ON`, preventing lock contention or stray `-wal` / `-shm` files in third-party app directories.
 2. **Zero Credential Access**: Never reads authentication files, OAuth tokens, browser cookies, OS keychains, or environment API keys.
-3. **No Background Quota Polling**: Never runs background timers against provider quota APIs. Codex limits are read purely from local disk logs with zero network traffic. Antigravity quota sync **requires installing the official `agy` CLI** and runs only on dashboard open past a 15-minute cooldown or when clicking manual sync (configurable to 10-minute active cooldown or manual-only). Without `agy`, all local log telemetry still works completely.
+3. **No Background Quota Polling**: Never runs background timers against provider quota APIs. Codex limits are read purely from local disk logs with zero network traffic. Antigravity quota sync **requires installing the official `agy` CLI** and runs only on dashboard open past a 15-minute cooldown or when clicking manual sync (configurable to 10-minute active cooldown or manual-only). Without `agy`, all local log analytics and charts still work completely.
 4. **Loopback-Only Hardened HTTP Server**: Refuses non-loopback bind addresses and enforces exact-port `Host` checks, same-origin `Origin` and `Sec-Fetch-Site` validation, and custom CSRF headers.
 
 ## Quick Start
 
 ### Requirements
 
+- OS: macOS, Linux, or Windows
 - Python 3.10 or higher (zero third-party package dependencies)
 - A modern desktop browser (Chrome, Safari, Edge, or Firefox)
+- (Optional) Official `agy` CLI on `PATH`: only needed if you want to sync live Antigravity subscription quotas (all local log analytics and charts work without it)
 
 ### Install as a Global CLI Command (Recommended)
 
@@ -121,7 +123,7 @@ python3 -m agent_confluo
 
 ### Pure Demo Mode
 
-Preview the full dashboard using 100% synthetic data without reading any local agent logs:
+Preview the full dashboard using 100% synthetic data without reading any local Agent platform logs:
 
 ```bash
 agent-confluo --demo
@@ -171,7 +173,7 @@ confluo service uninstall
 | Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database |
 | Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` |
 | Claude Code logs | JSONL session and subagent files under `~/.claude/projects/` (respects `CLAUDE_CONFIG_DIR`) |
-| Pi Coding Agent logs | JSONL session files under `~/.pi/agent/sessions/` (respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) |
+| Pi logs | JSONL session files under `~/.pi/agent/sessions/` (respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) |
 | T3 Code attribution | `~/.t3/userdata/statev2.sqlite` or desktop userdata dir (falls back to legacy `state.sqlite`; respects `T3CODE_HOME` and `T3_HOME`) |
 | Incremental SQLite cache | macOS and Linux: `~/.cache/agent-confluo/index.sqlite`; Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
 | External themes directory | macOS and Linux: `~/.config/agent-confluo/themes/`; Windows: `%APPDATA%\agent-confluo\themes\` |

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agent Confluo · 本地 AI 编码代理效能与用量看板</title>
+  <title>Agent Confluo · 多平台 Agent 本地用量与日志分析看板</title>
   <style>
     #m-tip.hidden, #quota-strip.hidden, #live-refresh-btn.hidden { display: none !important; }
     body {
@@ -2473,7 +2473,7 @@ function thName(th) { return (isEn() && th.nameEn) ? th.nameEn : th.name; }
 function thTip(th) { return (isEn() && th.tipEn) ? th.tipEn : trDyn(th.tip); }
 function syncStaticI18n() {
   document.documentElement.lang = isEn() ? 'en' : 'zh-CN';
-  document.title = L('Agent Confluo · 本地 AI 编码代理效能与用量看板', 'Agent Confluo · Local Multi-Agent Telemetry Dashboard');
+  document.title = L('Agent Confluo · 多平台 Agent 本地用量与日志分析看板', 'Agent Confluo · Local Multi-Platform Agent Analytics Dashboard');
   document.querySelectorAll('.lang-b').forEach(b => b.classList.toggle('active', b.dataset.lang === ST.lang));
   const rngMap = { '1h': L('近 1 小时', '1 Hour'), '1d': L('近 1 天', '24 Hours'), '7d': L('近 7 天', '7 Days'), '30d': L('近 30 天', '30 Days') };
   document.querySelectorAll('.rng-b').forEach(b => { if (rngMap[b.dataset.rng]) b.textContent = rngMap[b.dataset.rng]; });
