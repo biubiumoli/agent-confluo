@@ -112,13 +112,40 @@
       #sess-card > div:first-child { flex-wrap: wrap; row-gap: 4px; }
       #sess-card > div:first-child > div:first-child { flex-wrap: wrap; min-width: 0; }
       #sess-hint { display: none !important; }
-      #alpha-pop { right: auto !important; left: 0 !important; max-width: calc(100vw - 24px); }
+      #alpha-wrap { position: static !important; }
+      #alpha-pop { left: 10px !important; right: 10px !important; width: auto !important; max-width: 348px; margin: 0 auto; }
+      #alpha-pop > div:nth-of-type(2) { flex-wrap: wrap; row-gap: 4px; }
       #modal-mask { padding: 10px !important; }
       #modal-box { max-width: calc(100vw - 20px) !important; max-height: calc(100dvh - 20px) !important; padding: 12px !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
       #modal-box.modal-chart .truncate { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
       #modal-box.modal-chart .pill-grp { flex-wrap: wrap; max-width: 100%; }
       #modal-box.modal-chart > div > svg { height: auto !important; min-height: 165px; max-height: 240px; }
       #zm-rd { height: auto !important; min-height: 30px; white-space: normal !important; overflow: visible !important; line-height: 1.4; padding: 6px 8px; }
+    }
+    #modal-box.modal-chart .zm-act-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+    @media (min-width: 640px) {
+      #modal-box.modal-chart .zm-act-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    #modal-box.modal-chart .zm-act-scroll { -webkit-overflow-scrolling: touch; }
+    #modal-box.modal-chart .zm-act-scroll::-webkit-scrollbar { height: 3px; }
+    #modal-box.modal-chart .zm-act-scroll::-webkit-scrollbar-track { background: transparent; }
+    #modal-box.modal-chart .zm-act-scroll::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--scroll-thumb) 62%, transparent);
+      border-radius: 99px;
+    }
+    #modal-box.modal-chart svg.zm-act-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    #modal-box.modal-chart .zm-act-cell.is-sel { stroke: var(--ink); stroke-width: 2; }
+    @media (max-width: 1023px) {
+      #modal-box.modal-chart svg.zm-act-svg {
+        min-width: 920px;
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+      }
     }
     /* Single-session horizontal swipe on narrow viewports (< 1024px) so all 7 columns stay viewable without clipping #sess-card rim stickers */
     #sess-scroll-wrap { width: 100%; }
@@ -1408,7 +1435,7 @@
           <button data-tgrp="cn" class="tg-b pill-b">🏮 国风</button>
         </div>
         <div id="theme-bar" class="pill-grp theme-scroll"></div>
-        <div class="relative shrink-0">
+        <div id="alpha-wrap" class="relative shrink-0">
           <button id="alpha-btn" class="pill-b q-tip-host flex items-center gap-1" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E5%8D%A1%E7%89%87%E9%80%8F%E6%98%8E%E5%BA%A6%E4%B8%8E%E8%83%8C%E6%99%AF%E9%80%82%E9%85%8D%3C%2Fstrong%3E%3Cdiv%3E%E6%94%AF%E6%8C%81%200%25%20%E5%AE%9E%E5%BA%95%E8%87%B3%20100%25%20%E5%85%A8%E9%80%8F%E6%98%8E%EF%BC%88%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E6%96%87%E5%AD%97%E6%B8%85%E6%99%B0%E6%8A%A4%E7%9C%BC%E6%8F%8F%E6%99%95%EF%BC%89%E5%8F%8A%E8%83%8C%E6%99%AF%E6%AF%94%E4%BE%8B%E5%88%87%E6%8D%A2%E3%80%82%3C%2Fdiv%3E">
             <span style="font-size:11px;line-height:1">◐</span><span id="alpha-lbl" class="num">透14%</span>
           </button>
@@ -1471,6 +1498,7 @@
             <button data-am="daily" class="am-b act-tab active">每天</button>
             <button data-am="weekly" class="am-b act-tab">每周</button>
             <button data-am="cum" class="am-b act-tab">累计总量</button>
+            <button data-zoom="act" class="zoom-btn ml-1" title="放大查看全年 Token 活动图" aria-label="放大查看全年 Token 活动图"><svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
           </div>
         </div>
       </div>
@@ -2636,6 +2664,7 @@ function syncStaticI18n() {
   const sessRow = document.getElementById('sess-thead');
   if (sessRow) Array.from(sessRow.children).forEach((el, i) => { if (sessCols[i]) el.textContent = sessCols[i]; });
   const zoomTips = {
+    act: L('放大查看全年 Token 活动图', 'Expand 52-week Token Activity'),
     main: L('放大查看趋势图', 'Expand trend chart'),
     tps: L('放大查看速度拆解图', 'Expand speed breakdown'),
     gap: L('放大查看轮间间隔衰减图', 'Expand cache decay chart'),
@@ -5787,10 +5816,10 @@ function openChartZoomModal(spec) {
   ST.activeModal = { kind: 'chart', spec, gen };
 
   const ctx = LAST_CTX;
-  const { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById } = ctx;
+  const { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout } = ctx;
   const grid = t.grid, ink3 = t.ink3, sf = t.sf, cCol = t.c, rCol = t.r, aCol = t.a, gCol = t.g, wCol = t.w, wTx = t.wTx;
   const W = 1240, H = 440, pL = 62, pR = 58, pT = 22, pB = 34;
-  let title = '', subtitle = '', topControls = '', filterBar = '', legendHtml = '', svgInner = '', defaultRd = '';
+  let title = '', subtitle = '', topControls = '', filterBar = '', legendHtml = '', svgInner = '', defaultRd = '', customChartHtml = '';
   let onWireModal = () => {};
 
   const ep = estPfx();
@@ -5799,7 +5828,158 @@ function openChartZoomModal(spec) {
     ? `<div class="pill-grp"><button data-zm-pf="all" class="pill-b ${ST.pf==='all'?'active':''}">${L('全部平台', 'All Platforms')}</button>${activeHarnesses.map(h=>`<button data-zm-pf="${escHtml(h.id)}" class="pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.short)}</button>`).join('')}</div>`
     : '';
 
-  if (spec === 'main') {
+  if (spec === 'act') {
+    title = L('Token 活动 · 全年 52 周', 'Token Activity · 52 Weeks');
+    subtitle = actDefaultReadout || L('全年 52 周每日活跃分布（手机端可左右滑动并点击任意点查看明细）', '52-week token activity (swipe horizontally & tap any point on mobile)');
+    topControls = pfPillsHtml;
+    const amDefs = isEn()
+      ? [['daily', 'Daily'], ['weekly', 'Weekly'], ['cum', 'Cumulative']]
+      : [['daily', '每天'], ['weekly', '每周'], ['cum', '累计总量']];
+    filterBar = `<div class="pill-grp">${amDefs.map(([k, l]) => `<button data-zm-am="${k}" class="pill-b ${ST.actMode===k?'active':''}">${l}</button>`).join('')}</div>`;
+    legendHtml = ST.actMode === 'daily'
+      ? `<span class="inline-flex items-center gap-1 l5"><span>${L('少','Less')}</span>${(actRamp || []).map(col => `<i class="w-2.5 h-2.5 rounded-[3px] inline-block" style="background:${col}"></i>`).join('')}<span>${L('多','More')}</span></span>`
+      : '';
+    const statsCardsHtml = `
+      <div class="zm-act-stats">
+        ${[
+          [L('全年累计','52w Total'), fmtTokM(actTotal || 0)],
+          [L('活跃天数','Active Days'), L(`${actActiveDays || 0} 天`, `${actActiveDays || 0}d`)],
+          [L('最长连续','Best Streak'), L(`${maxStrk || 0} 天`, `${maxStrk || 0}d`)],
+          [L('单日峰值','Daily Peak'), fmtTokM(actPeak || 0)],
+        ].map(([lb, vl]) => `<div class="well px-2.5 py-1.5 flex items-baseline justify-between gap-2"><span class="p-lbl">${lb}</span><span class="l4 font-semibold">${vl}</span></div>`).join('')}
+      </div>`;
+
+    const aDays = actDays || [];
+    const aMonths = actMonthCols || [];
+    const aVals = actVals || [];
+    const aWeeks = weeklySums || [];
+    const aCol = actCol || cCol;
+    const aRamp = actRamp || ['#e5e7eb', aCol, aCol, aCol, aCol];
+    const aMaxD = actMaxDay || 0.1;
+    let actSvgMarkup = '';
+    let lastActiveCol = 51;
+
+    if (ST.actMode === 'daily') {
+      const AWZ = 1120, AHZ = 204, x0 = 36, y0 = 12, colStep = 20.6, rowStep = 23.0, sz = 17.4;
+      const lvl = v => v <= 0 ? 0 : v < aMaxD*0.20 ? 1 : v < aMaxD*0.44 ? 2 : v < aMaxD*0.72 ? 3 : 4;
+      const dowLabels = isEn() ? [[1,'Mon'],[3,'Wed'],[5,'Fri']] : [[1,'一'],[3,'三'],[5,'五']];
+      for (let i = aDays.length - 1; i >= 0; i--) { if (aVals[i] > 0) { lastActiveCol = aDays[i].w; break; } }
+      actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
+        ${dowLabels.map(([row, lb]) => `<text x="${x0 - 8}" y="${y0 + row*rowStep + 13}" text-anchor="end" fill="${ink3}" font-size="12">${lb}</text>`).join('')}
+        ${aDays.map((d, i) => {
+          const v = aVals[i], lv = lvl(v);
+          return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="4" fill="${aRamp[lv]}"/>`;
+        }).join('')}
+        ${aMonths.map(mc => `<text x="${(x0 + mc.col*colStep + 1).toFixed(1)}" y="${AHZ - 8}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+      </svg>`;
+    } else if (ST.actMode === 'weekly') {
+      const AWZ = 1120, AHZ = 270, apL = 52, apR = 14, apT = 14, apB = 28, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
+      const wMax = Math.max(arrMax(aWeeks.map(x => x.tot), 1), 1) * 1.12;
+      const wStep = plotW / 52, barW = wStep * 0.68;
+      const wy = v => apT + plotH - (v / wMax) * plotH;
+      for (let i = aWeeks.length - 1; i >= 0; i--) { if (aWeeks[i].tot > 0) { lastActiveCol = i; break; } }
+      actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
+        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = wMax * f; return `<line x1="${apL}" y1="${wy(v)}" x2="${AWZ-apR}" y2="${wy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${wy(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
+        ${aWeeks.map((wk, i) => {
+          const h = (wk.tot / wMax) * plotH, x = apL + i*wStep + (wStep - barW)/2;
+          return `<g class="act-wk zm-act-wk cursor-pointer" data-zwi="${i}">
+            <rect x="${x.toFixed(1)}" y="${(AHZ-apB-Math.max(2,h)).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2,h).toFixed(1)}" rx="3" fill="${wk.tot>0?aCol:aRamp[0]}" opacity="${wk.tot>0?0.9:1}"/>
+            <rect x="${(apL+i*wStep).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>
+          </g>`;
+        }).join('')}
+        ${aMonths.map(mc => `<text x="${(apL + mc.col*wStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+      </svg>`;
+    } else {
+      const AWZ = 1120, AHZ = 270, apL = 56, apR = 16, apT = 14, apB = 28, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
+      let run = 0;
+      const cumZ = aWeeks.map(wk => { run += wk.tot; return { ...wk, cum: +run.toFixed(3) }; });
+      const cMax = Math.max(run, 1) * 1.08;
+      const cx = i => apL + (i / 51) * plotW, cy = v => apT + plotH - (v / cMax) * plotH;
+      const cPts = cumZ.map((wk, i) => [cx(i), cy(wk.cum)]);
+      const areaPts = `${apL},${AHZ-apB} ${pStr(cPts)} ${AWZ-apR},${AHZ-apB}`;
+      const wStep = plotW / 51;
+      actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
+        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = cMax * f; return `<line x1="${apL}" y1="${cy(v)}" x2="${AWZ-apR}" y2="${cy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${cy(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
+        <polygon points="${areaPts}" fill="${aCol}" opacity="0.16"/>
+        <polyline points="${pStr(cPts)}" fill="none" stroke="${aCol}" stroke-width="2.6"/>
+        <line id="zm-act-xh" x1="-10" y1="${apT}" x2="-10" y2="${AHZ-apB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
+        <circle id="zm-act-dot" cx="-10" cy="-10" r="5" fill="${aCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
+        ${cumZ.map((wk, i) => `<rect class="zm-act-cum cursor-crosshair" data-zci="${i}" x="${(cx(i)-wStep/2).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>`).join('')}
+        ${aMonths.map(mc => `<text x="${cx(mc.col).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+      </svg>`;
+    }
+
+    customChartHtml = `
+      ${statsCardsHtml}
+      <div id="zm-act-scroll" class="zm-act-scroll mt-2.5 rounded-xl p-2.5 overflow-x-auto" style="background:var(--well);border:1px solid var(--edge);">
+        ${actSvgMarkup}
+      </div>`;
+    defaultRd = L('左右滑动查看全年 · 点击或悬停任意点位查看当日/当周明细', 'Swipe horizontally across the year · Tap or hover any point for details');
+    onWireModal = () => {
+      box.querySelectorAll('[data-zm-am]').forEach(b => b.onclick = () => { ST.actMode = b.dataset.zmAm; render(); openChartZoomModal('act'); });
+      const rd = document.getElementById('zm-rd');
+      const sc = document.getElementById('zm-act-scroll');
+      if (sc && sc.scrollWidth > sc.clientWidth) {
+        const ratio = Math.min(1, Math.max(0, (lastActiveCol + 4) / 52));
+        sc.scrollLeft = Math.max(0, Math.round(sc.scrollWidth * ratio - sc.clientWidth * 0.85));
+      }
+      if (ST.actMode === 'daily') {
+        const showDay = el => {
+          const i = Number(el.dataset.zai), d = aDays[i], v = aVals[i];
+          if (!d) return;
+          box.querySelectorAll('.zm-act-cell.is-sel').forEach(c => c.classList.remove('is-sel'));
+          el.classList.add('is-sel');
+          const lblEsc = escHtml(trDyn(d.lbl));
+          let pfPart = '';
+          if (v > 0 && ST.pf === 'all' && activeHarnesses.length > 1 && d.byPf) {
+            const pChunks = activeHarnesses
+              .map(h => {
+                const pv = +(d.byPf[h.id] || 0) * (ST.serverConnected ? 1.0 : pfCliFactor(h.id));
+                return pv > 0 ? `<span style="color:var(--${h.txKey})">${escHtml(h.short)} ${fmtTokM(pv)}</span>` : '';
+              })
+              .filter(Boolean);
+            if (pChunks.length > 1) pfPart = ` <span style="color:var(--ink3)">(${pChunks.join(' · ')})</span>`;
+          }
+          if (rd) rd.innerHTML = v > 0
+            ? `<span><strong style="color:var(--ink)">${lblEsc}</strong> · <strong style="color:var(--ink)">${fmtTokM(v)}</strong> tokens${pfPart}</span>`
+            : `<span><strong style="color:var(--ink)">${lblEsc}</strong> · ${L('当日无活动','No activity')}</span>`;
+        };
+        box.querySelectorAll('.zm-act-cell').forEach(el => {
+          el.onmouseenter = () => showDay(el);
+          el.onclick = () => showDay(el);
+        });
+      } else if (ST.actMode === 'weekly') {
+        const showWk = el => {
+          const wk = aWeeks[Number(el.dataset.zwi)];
+          if (!wk) return;
+          const sLbl = trDyn(wk.start), eLbl = trDyn(wk.end);
+          const rangeStr = sLbl === eLbl ? sLbl : `${sLbl}–${eLbl}`;
+          if (rd) rd.innerHTML = `<span><strong style="color:var(--ink)">${L(`第 ${wk.w+1} 周`, `Week ${wk.w+1}`)} (${escHtml(rangeStr)})</strong> · <strong style="color:var(--ink)">${fmtTokM(wk.tot)}</strong> tokens</span>`;
+        };
+        box.querySelectorAll('.zm-act-wk').forEach(el => {
+          el.onmouseenter = () => showWk(el);
+          el.onclick = () => showWk(el);
+        });
+      } else {
+        let runZ = 0;
+        const cumZ = aWeeks.map(wk => { runZ += wk.tot; return { ...wk, cum: +runZ.toFixed(3) }; });
+        const cMax = Math.max(runZ, 1) * 1.08;
+        const xh = document.getElementById('zm-act-xh'), dot = document.getElementById('zm-act-dot');
+        const showCum = el => {
+          const i = Number(el.dataset.zci), wk = cumZ[i];
+          if (!wk) return;
+          const x = 56 + (i / 51) * (1120 - 56 - 16), y = 14 + (270 - 14 - 28) - (wk.cum / cMax) * (270 - 14 - 28);
+          if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
+          if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('opacity', '1'); }
+          if (rd) rd.innerHTML = `<span><strong style="color:var(--ink)">${L('截至','Through')} ${escHtml(trDyn(wk.end))}</strong> · ${L('累计','Total')} <strong style="color:var(--ink)">${fmtTokM(wk.cum)}</strong> <span style="color:var(--ink3)">(+${fmtTokM(wk.tot)})</span></span>`;
+        };
+        box.querySelectorAll('.zm-act-cum').forEach(el => {
+          el.onmouseenter = () => showCum(el);
+          el.onclick = () => showCum(el);
+        });
+      }
+    };
+  } else if (spec === 'main') {
     const titleEl = document.getElementById('main-title');
     title = titleEl ? titleEl.textContent : L('整体趋势放大视图', 'Trend Expanded View');
     subtitle = L('弹窗内可直接切换时间窗、指标口径与点击图例筛选平台；悬停十字准星查看精确值与异常重试', 'Switch time ranges, metrics, and platform legends directly here; hover to inspect exact values and retries');
@@ -6242,9 +6422,9 @@ function openChartZoomModal(spec) {
       <div class="flex flex-wrap items-center gap-1.5">${filterBar}</div>
       <div class="flex flex-wrap items-center gap-1.5">${legendHtml}</div>
     </div>
-    <div class="mt-2.5 rounded-xl p-2.5" style="background:var(--well);border:1px solid var(--edge);">
+    ${customChartHtml || `<div class="mt-2.5 rounded-xl p-2.5" style="background:var(--well);border:1px solid var(--edge);">
       <svg viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
-    </div>
+    </div>`}
     <div id="zm-rd" class="readout-lock mt-2.5" style="min-height:30px;"><span>${escHtml(defaultRd)}</span></div>`;
   mask.classList.add('open');
   document.getElementById('close-modal').onclick = closeActiveModal;
@@ -7787,7 +7967,7 @@ function render(opts = {}) {
   }
 
   syncDynamicArtSlots();
-  LAST_CTX = { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById };
+  LAST_CTX = { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
   wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, actDays, actVals, weeklySums, actDefaultReadout);
 }
 
@@ -7965,6 +8145,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
 
   const actSvg = document.getElementById('act-svg'), actRd = document.getElementById('act-readout');
   if (actSvg && actRd) {
+    actSvg.style.cursor = 'pointer';
+    actSvg.onclick = () => openChartZoomModal('act');
     actSvg.querySelectorAll('.act-cell').forEach(el => el.onmouseenter = () => {
       const i = Number(el.dataset.ai), d = actDays[i], v = actVals[i];
       const lblEsc = escHtml(trDyn(d.lbl));
@@ -8210,9 +8392,29 @@ function setBgFit(mode) {
   try { localStorage.setItem('confluo_bg_fit', ST.bgFit); } catch(_) {}
   applyThemeTokens(THEMES[ST.theme]);
 }
+function placeAlphaPop() {
+  if (!alphaBtnEl || !alphaPopEl) return;
+  if (window.innerWidth <= 767) {
+    const hdrInner = document.querySelector('#top-hdr > div');
+    if (hdrInner) {
+      const br = alphaBtnEl.getBoundingClientRect();
+      const hr = hdrInner.getBoundingClientRect();
+      alphaPopEl.style.top = `${Math.round(br.bottom - hr.top + 6)}px`;
+    }
+  } else {
+    alphaPopEl.style.top = '';
+  }
+}
 if (alphaBtnEl && alphaPopEl) {
-  alphaBtnEl.onclick = e => { e.stopPropagation(); hideAllFixedTips(); alphaPopEl.classList.toggle('open'); };
+  alphaBtnEl.onclick = e => {
+    e.stopPropagation();
+    hideAllFixedTips();
+    const opening = !alphaPopEl.classList.contains('open');
+    alphaPopEl.classList.toggle('open', opening);
+    if (opening) placeAlphaPop();
+  };
   alphaPopEl.onclick = e => e.stopPropagation();
+  window.addEventListener('resize', () => { if (alphaPopEl.classList.contains('open')) placeAlphaPop(); }, { passive: true });
   document.addEventListener('click', () => alphaPopEl.classList.remove('open'));
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
