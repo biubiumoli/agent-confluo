@@ -43,6 +43,7 @@ from . import __version__
 from .aggregator import get_session_all_turns
 from .cache import default_cache_dir
 from .server import ConfluoContext, create_server
+from .updater import load_cached_update_status
 
 
 _MAX_TURNS_SESSIONS = 60
@@ -290,6 +291,9 @@ def build_cloud_entries(
             except Exception:
                 continue
 
+    upd = load_cached_update_status(
+        (ctx.store.cache_dir / "update_cache.json") if (not ctx.demo and ctx.store is not None) else None
+    )
     meta = {
         "ok": True,
         "mode": "cloud",
@@ -303,6 +307,21 @@ def build_cloud_entries(
         "hostLabel": host_label,
         "sliceCount": slice_count,
         "turnsCount": turns_count,
+        "update": {
+            "currentVersion": str(upd.get("currentVersion") or __version__),
+            "currentCommit": str(upd.get("currentCommit") or ""),
+            "checked": bool(upd.get("checked")),
+            "checkedAt": float(upd.get("checkedAt") or 0.0),
+            "hasUpdate": bool(upd.get("hasUpdate")),
+            "source": str(upd.get("source") or ""),
+            "latestVersion": str(upd.get("latestVersion") or ""),
+            "latestCommit": str(upd.get("latestCommit") or ""),
+            "summary": str(upd.get("summary") or ""),
+            "publishedAt": str(upd.get("publishedAt") or ""),
+            "releaseUrl": str(upd.get("releaseUrl") or "https://github.com/biubiumoli/agent-confluo"),
+            "installMethod": str(upd.get("installMethod") or ""),
+            "upgradeCommand": str(upd.get("upgradeCommand") or "confluo update"),
+        },
     }
     return meta, entries
 

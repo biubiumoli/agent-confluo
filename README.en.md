@@ -157,7 +157,7 @@ confluo service uninstall
 
 Agent Confluo makes **zero automatic external network requests** by default. When you want to track upstream updates safely:
 
-- **Dashboard UI (local mode only)**: Click the version pill next to the title to open **Version & Updates**, check manually on demand, or opt in to **Check Daily (24h local cache)**. When an update is available, the dashboard shows a lightweight badge and a copyable CLI upgrade command—never auto-downloading or executing remote code silently.
+- **Dashboard UI (both local & self-hosted cloud)**: Click the version pill next to the title to open **Version & Updates**, check manually on demand, or opt in to **Check Daily (24h local cache)**. When an update is available, the dashboard shows a lightweight badge and a copyable CLI upgrade command—never auto-downloading or executing remote code silently.
 - **Safe CLI upgrader**:
 
 ```bash

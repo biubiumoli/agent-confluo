@@ -5339,10 +5339,14 @@ async function fetchSnapshot(opts = {}) {
         syncQuotas(false);
       }
     }
-    if (!_didInitUpdateCheck && ST.serverMode === 'live' && !ST.isCloud) {
+    if (!_didInitUpdateCheck && (ST.serverMode === 'live' || ST.isCloud)) {
       _didInitUpdateCheck = true;
       loadCachedUpdateInfo().then(() => {
-        if (ST.updatePolicy === 'daily') triggerUpdateCheck(false);
+        if (ST.updatePolicy !== 'daily') return;
+        const lastChk = Number(ST.updateInfo?.checkedAt || 0);
+        if (!ST.isCloud || !lastChk || (Date.now() / 1000 - lastChk) >= 86400) {
+          triggerUpdateCheck(false);
+        }
       });
     }
     return { ok: true, applied: true };
@@ -5535,7 +5539,7 @@ function _safeGhUrl(u) {
 function renderUpdateBadge() {
   const btn = document.getElementById('open-update');
   if (!btn) return;
-  if (!ST.serverConnected || ST.serverMode !== 'live' || ST.isCloud || window.location.protocol === 'file:') {
+  if (!ST.serverConnected || (ST.serverMode !== 'live' && !ST.isCloud) || window.location.protocol === 'file:') {
     btn.classList.add('hidden');
     return;
   }
@@ -5552,8 +5556,12 @@ function renderUpdateBadge() {
     btn.style.color = 'var(--a-tx)';
     btn.style.border = '1px solid var(--a)';
     btn.dataset.tip = encodeURIComponent(L(
-      `<strong>GitHub 发现新版本</strong><div>点击查看更新摘要并复制终端升级命令（<code>confluo update</code>）。</div>`,
-      `<strong>New GitHub Update Available</strong><div>Click to inspect release details and copy the safe CLI upgrade command (<code>confluo update</code>).</div>`
+      ST.isCloud
+        ? `<strong>GitHub 发现新版本（云端只读提醒）</strong><div>点击查看更新摘要，回到电脑终端运行 <code>confluo update</code> 升级。</div>`
+        : `<strong>GitHub 发现新版本</strong><div>点击查看更新摘要并复制终端升级命令（<code>confluo update</code>）。</div>`,
+      ST.isCloud
+        ? `<strong>New GitHub Update Available (Cloud View)</strong><div>Click to view release notes and upgrade on your workstation via <code>confluo update</code>.</div>`
+        : `<strong>New GitHub Update Available</strong><div>Click to inspect release details and copy the safe CLI upgrade command (<code>confluo update</code>).</div>`
     ));
   } else {
     btn.textContent = `v${curVer}`;
@@ -5568,21 +5576,37 @@ function renderUpdateBadge() {
   }
 }
 
+function _mergeCloudUpdateLocalCache(serverInfo) {
+  if (!ST.isCloud || !serverInfo) return serverInfo;
+  try {
+    const raw = localStorage.getItem('confluo_cloud_update_cache_v1');
+    if (!raw) return serverInfo;
+    const cached = JSON.parse(raw);
+    if (!cached || typeof cached !== 'object') return serverInfo;
+    const sameHostState = (cached.currentVersion || '') === (serverInfo.currentVersion || '')
+      && (cached.currentCommit || '') === (serverInfo.currentCommit || '');
+    if (sameHostState && Number(cached.checkedAt || 0) > Number(serverInfo.checkedAt || 0)) {
+      return { ...serverInfo, ...cached };
+    }
+  } catch (_) {}
+  return serverInfo;
+}
+
 async function loadCachedUpdateInfo() {
-  if (window.location.protocol === 'file:' || ST.isCloud || ST.serverMode !== 'live') return;
+  if (window.location.protocol === 'file:' || (ST.serverMode !== 'live' && !ST.isCloud)) return;
   try {
     const resp = await fetch('/api/update', { cache: 'no-store' });
     if (!resp.ok) return;
     const data = await resp.json();
     if (data && typeof data === 'object') {
-      ST.updateInfo = data;
+      ST.updateInfo = _mergeCloudUpdateLocalCache(data);
       renderUpdateBadge();
     }
   } catch (_) {}
 }
 
 async function triggerUpdateCheck(force = true) {
-  if (window.location.protocol === 'file:' || ST.isCloud || ST.serverMode !== 'live' || ST.updateChecking) return;
+  if (window.location.protocol === 'file:' || (ST.serverMode !== 'live' && !ST.isCloud) || ST.updateChecking) return;
   if (!force && ST.updatePolicy !== 'daily') return;
   ST.updateChecking = true;
   if (ST.activeModal && ST.activeModal.kind === 'update') openUpdateModal();
@@ -5594,7 +5618,12 @@ async function triggerUpdateCheck(force = true) {
     });
     if (resp.ok) {
       const data = await resp.json();
-      if (data && typeof data === 'object') ST.updateInfo = data;
+      if (data && typeof data === 'object') {
+        ST.updateInfo = data;
+        if (ST.isCloud && data.ok && data.checked) {
+          try { localStorage.setItem('confluo_cloud_update_cache_v1', JSON.stringify(data)); } catch (_) {}
+        }
+      }
     }
   } catch (_) {
     // offline or transient failure — keep local dashboard unaffected
@@ -5625,6 +5654,7 @@ function openUpdateModal() {
     uv: 'uv tool',
     pipx: 'pipx',
     pip: 'pip',
+    cloud: L('云端只读快照', 'Cloud Snapshot'),
     demo: L('演示模式', 'Demo')
   };
   const checkedTxt = info.checkedAt > 0
@@ -5633,6 +5663,10 @@ function openUpdateModal() {
   const curLabel = `v${escHtml(info.currentVersion || '0.1.0')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
   const safeUrl = _safeGhUrl(info.releaseUrl);
   const upgCmd = String(info.upgradeCommand || 'confluo update');
+  const hostSuffix = (ST.isCloud && (info.hostLabel || ST.cloudHostLabel)) ? ` · ${escHtml(info.hostLabel || ST.cloudHostLabel)}` : '';
+  const upgradeHint = ST.isCloud
+    ? L('云端视图为只读：请回到电脑终端运行以下命令升级本机；如需刷新云端网页，再执行本地云端部署脚本即可：', 'Cloud view is read-only: run this command on your host workstation to upgrade locally, then run your local cloud deploy script to update the cloud UI:')
+    : L('稳妥升级方式：在终端运行以下命令（自动识别安装方式，并在装有常驻服务时自动重启）：', 'Safe CLI upgrade (auto-detects install method and restarts the background service if installed):');
 
   let statusHtml = '';
   if (ST.updateChecking) {
@@ -5649,12 +5683,12 @@ function openUpdateModal() {
         </div>
         ${info.summary ? `<div class="p-lbl mt-1.5" style="color:var(--ink2);line-height:1.45">${escHtml(info.summary)}</div>` : ''}
         <div class="mt-2 pt-2" style="border-top:1px dashed var(--edge);">
-          <div class="p-lbl">${L('稳妥升级方式：在终端运行以下命令（自动识别安装方式，并在装有常驻服务时自动重启）：', 'Safe CLI upgrade (auto-detects install method and restarts the background service if installed):')}</div>
+          <div class="p-lbl">${upgradeHint}</div>
           <div class="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded" style="background:var(--pill-bg);border:1px solid var(--edge);">
             <code class="l4 num truncate" style="color:var(--ink);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">${escHtml(upgCmd)}</code>
             <button id="upd-copy-btn" type="button" class="pill-b shrink-0" style="background:var(--pill-act);color:var(--ink);border:1px solid var(--edge);">${L('复制命令', 'Copy')}</button>
           </div>
-          ${info.rawCommand && info.rawCommand !== upgCmd ? `<div class="p-lbl mt-1" style="color:var(--ink3)">${L('底层执行：', 'Runs: ')}<code>${escHtml(info.rawCommand)}</code></div>` : ''}
+          ${(!ST.isCloud && info.rawCommand && info.rawCommand !== upgCmd) ? `<div class="p-lbl mt-1" style="color:var(--ink3)">${L('底层执行：', 'Runs: ')}<code>${escHtml(info.rawCommand)}</code></div>` : ''}
         </div>
       </div>`;
   } else if (info.ok === false) {
@@ -5697,7 +5731,7 @@ function openUpdateModal() {
       <div class="well px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
           <div class="flex items-center gap-1.5">
-            <span class="l4 font-semibold">${L('当前版本', 'Installed')}: ${curLabel}</span>
+            <span class="l4 font-semibold">${ST.isCloud ? L('宿主机版本', 'Host Version') : L('当前版本', 'Installed')}: ${curLabel}${hostSuffix}</span>
             <span class="p-lbl px-2 py-0.5 rounded" style="background:var(--pill-bg);color:var(--ink2);">${escHtml(methodLabels[info.installMethod] || info.installMethod || 'pip')}</span>
           </div>
           <div class="p-lbl mt-0.5">${L('自动检测策略（结果本地缓存 24 小时）', 'Check policy (cached locally for 24h)')}</div>

@@ -18,6 +18,10 @@ const KEY_RE = /^(?:pack:(?:snaps|turns)|meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|t
 const CN_ASSET_RE = /^[a-z0-9_-]{1,48}\.webp$/;
 const ART_ASSET_RE = /^[a-f0-9]{16}\.(?:webp|png|jpg)$/;
 const THEME_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const GITHUB_REPO = "biubiumoli/agent-confluo";
+const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
+const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+const GITHUB_MAIN_COMMIT_API = `https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=1`;
 
 const BASE_SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -317,6 +321,179 @@ async function serveAssetWithHeaders(env, assetPath, request, extraHeaders = {})
   return new Response(resp.status === 304 ? null : resp.body, { status: resp.status, headers });
 }
 
+function parseSemver(raw) {
+  const m = String(raw || "").trim().match(/^v?(\d+(?:\.\d+)*)/i);
+  if (!m) return null;
+  return m[1].split(".").map(n => parseInt(n, 10));
+}
+
+function isNewerVersion(latest, current) {
+  const lt = parseSemver(latest);
+  const ct = parseSemver(current);
+  if (!lt || !ct) return false;
+  const maxLen = Math.max(lt.length, ct.length);
+  for (let i = 0; i < maxLen; i++) {
+    const a = lt[i] || 0;
+    const b = ct[i] || 0;
+    if (a !== b) return a > b;
+  }
+  return false;
+}
+
+function safeGithubUrl(u) {
+  const s = String(u || "").trim();
+  return s === GITHUB_REPO_URL || s.startsWith(`${GITHUB_REPO_URL}/`) ? s : GITHUB_REPO_URL;
+}
+
+function cleanUpdateSummary(text, maxLen = 200) {
+  const lines = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const s = raw.trim().replace(/^[#*\-•\s]+/, "").trim();
+    if (!s) continue;
+    lines.push(s);
+    if (lines.join(" · ").length >= maxLen) break;
+  }
+  const joined = lines.join(" · ").replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  return joined.length > maxLen ? `${joined.slice(0, maxLen - 1).trimEnd()}…` : joined;
+}
+
+async function readCloudMeta(env) {
+  try {
+    const packed = await readFromPack(env, "pack:snaps", ["meta"]);
+    if (packed) return JSON.parse(new TextDecoder().decode(packed));
+    const legacy = await env.CONFLUO_KV.get("meta", "json");
+    return legacy && typeof legacy === "object" ? legacy : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildCloudUpdateBase(meta) {
+  const u = meta && typeof meta.update === "object" && meta.update ? meta.update : {};
+  return {
+    ok: true,
+    cloud: true,
+    hostLabel: String(meta?.hostLabel || ""),
+    checked: Boolean(u.checked),
+    checkedAt: Number(u.checkedAt || 0),
+    status: u.checked ? "cached" : "never_checked",
+    currentVersion: String(u.currentVersion || meta?.version || "0.1.0"),
+    currentCommit: String(u.currentCommit || ""),
+    latestVersion: String(u.latestVersion || ""),
+    latestCommit: String(u.latestCommit || ""),
+    hasUpdate: Boolean(u.hasUpdate),
+    source: String(u.source || ""),
+    summary: String(u.summary || ""),
+    publishedAt: String(u.publishedAt || ""),
+    releaseUrl: safeGithubUrl(u.releaseUrl),
+    repoUrl: GITHUB_REPO_URL,
+    installMethod: String(u.installMethod || "cloud"),
+    upgradeCommand: String(u.upgradeCommand || "confluo update"),
+    rawCommand: String(u.upgradeCommand || "confluo update"),
+  };
+}
+
+async function handleCloudUpdateCheck(request, env, url) {
+  if (request.headers.get("X-Confluo-Request") !== "1") {
+    return jsonResp({ ok: false, error: "missing_csrf_header" }, 403);
+  }
+  const origin = (request.headers.get("Origin") || "").trim();
+  if (origin && origin !== url.origin) {
+    return jsonResp({ ok: false, error: "forbidden_origin" }, 403);
+  }
+  let body = {};
+  try {
+    const raw = await request.text();
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") body = parsed;
+    }
+  } catch {
+    return jsonResp({ ok: false, error: "invalid_json" }, 400);
+  }
+  const force = Boolean(body.force);
+  const policy = String(body.policy || "manual");
+  const base = buildCloudUpdateBase(await readCloudMeta(env));
+  if (policy === "manual" && !force) {
+    return jsonResp(base);
+  }
+
+  const ghHeaders = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": `AgentConfluo-Cloud/${base.currentVersion}`,
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const cacheTtl = force ? 60 : 1800;
+  try {
+    const relResp = await fetch(GITHUB_RELEASES_API, {
+      method: "GET",
+      headers: ghHeaders,
+      redirect: "error",
+      cf: { cacheTtl, cacheEverything: true },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (relResp.ok) {
+      const rel = await relResp.json();
+      if (rel && !rel.draft && rel.tag_name) {
+        const latestVersion = String(rel.tag_name).trim().replace(/^v/i, "");
+        return jsonResp({
+          ...base,
+          ok: true,
+          checked: true,
+          checkedAt: nowSec,
+          status: "checked",
+          source: "release",
+          latestVersion,
+          latestCommit: "",
+          hasUpdate: isNewerVersion(latestVersion, base.currentVersion),
+          summary: cleanUpdateSummary(rel.body || rel.name || `Release ${rel.tag_name}`),
+          publishedAt: String(rel.published_at || ""),
+          releaseUrl: safeGithubUrl(rel.html_url),
+        });
+      }
+    }
+    if (relResp.status === 404) {
+      const cmtResp = await fetch(GITHUB_MAIN_COMMIT_API, {
+        method: "GET",
+        headers: ghHeaders,
+        redirect: "error",
+        cf: { cacheTtl, cacheEverything: true },
+      });
+      if (cmtResp.ok) {
+        const arr = await cmtResp.json();
+        const item = Array.isArray(arr) && arr.length > 0 ? arr[0] : arr;
+        const sha = String(item?.sha || "").trim().toLowerCase();
+        if (/^[0-9a-f]{7,40}$/.test(sha)) {
+          const shortSha = sha.slice(0, 7);
+          const curSha = base.currentCommit.toLowerCase();
+          const hasUpdate = Boolean(curSha && !sha.startsWith(curSha) && !curSha.startsWith(sha));
+          const msgHead = String(item?.commit?.message || "").split(/\r?\n/)[0] || "";
+          return jsonResp({
+            ...base,
+            ok: true,
+            checked: true,
+            checkedAt: nowSec,
+            status: curSha ? "checked" : "checked_no_local_commit",
+            source: "commit",
+            latestVersion: base.currentVersion,
+            latestCommit: shortSha,
+            hasUpdate,
+            summary: cleanUpdateSummary(msgHead, 160),
+            publishedAt: String(item?.commit?.committer?.date || ""),
+            releaseUrl: safeGithubUrl(item?.html_url),
+          });
+        }
+      }
+      const failStatus = cmtResp.status === 403 || cmtResp.status === 429 ? "rate_limited" : "offline";
+      return jsonResp({ ...base, ok: false, status: failStatus });
+    }
+    const failStatus = relResp.status === 403 || relResp.status === 429 ? "rate_limited" : "offline";
+    return jsonResp({ ...base, ok: false, status: failStatus });
+  } catch {
+    return jsonResp({ ...base, ok: false, status: "offline" });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -364,6 +541,9 @@ export default {
       if (path === "/api/quota/sync") {
         return jsonResp({ ok: true, synced: false, cloud: true, status: "cloud_readonly" });
       }
+      if (path === "/api/update/check") {
+        return handleCloudUpdateCheck(request, env, url);
+      }
       return jsonResp({ ok: false, error: "not_found" }, 404);
     }
 
@@ -390,6 +570,10 @@ export default {
 
     if (path === "/api/health") {
       return jsonResp({ ok: true, mode: "cloud", host: expectedHost || url.hostname });
+    }
+
+    if (path === "/api/update") {
+      return jsonResp(buildCloudUpdateBase(await readCloudMeta(env)));
     }
 
     if (path === "/api/version") {
