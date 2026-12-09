@@ -153,6 +153,21 @@ confluo service uninstall
 
 > Running from a source clone without global install? Use `python3 -m agent_confluo service install` / `uninstall`.
 
+### Optional: Check & Upgrade to Latest GitHub Updates (Off by Default)
+
+Agent Confluo makes **zero automatic external network requests** by default. When you want to track upstream updates safely:
+
+- **Dashboard UI (local mode only)**: Click the version pill next to the title to open **Version & Updates**, check manually on demand, or opt in to **Check Daily (24h local cache)**. When an update is available, the dashboard shows a lightweight badge and a copyable CLI upgrade command—never auto-downloading or executing remote code silently.
+- **Safe CLI upgrader**:
+
+```bash
+# Check GitHub for newer releases or main commits without modifying local files
+confluo update --check
+
+# Auto-detect your install method (git / uv tool / pipx / pip), upgrade, and restart the background service if installed
+confluo update
+```
+
 ### Optional: Remote & Mobile Access (Off by Default)
 
 By default, Agent Confluo strictly binds to loopback with **zero external exposure**. If you want to view your workstation's dashboard from your phone or another computer, we recommend choosing between two self-hosted architectures depending on whether you need offline viewing or a custom domain:

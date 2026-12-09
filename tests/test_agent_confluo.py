@@ -1519,28 +1519,28 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertIsNone(load_cloud_config(cfg_p))
 
         # Entries builder produces deterministic slices and supports title redaction
+        from unittest.mock import patch
+        from agent_confluo.cloud_sync import build_cloud_packs, unpack_binary_entries
+
         srv, ctx = create_server(host="127.0.0.1", port=0, demo=True)
         try:
-            meta, entries = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
-            self.assertEqual(meta["mode"], "cloud")
-            self.assertEqual(meta["hostLabel"], "TestMac")
-            k7 = make_snapshot_key("7d", "all", "all")
-            self.assertIn(k7, entries)
-            payload7, h7 = entries[k7]
-            snap7 = json.loads(payload7.decode("utf-8"))
-            self.assertTrue(snap7["meta"]["cloud"]["enabled"])
-            self.assertEqual(len(h7), 64)
-            for s in snap7.get("sessions", []):
-                self.assertTrue(str(s.get("title", "")).endswith("Session"))
-            # Semantic hash must stay stable across consecutive builds when data is unchanged
-            _, entries2 = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
-            self.assertEqual(entries2[k7][1], h7)
-
-            # Binary packs consolidate all slices into at most 2 KV keys (`pack:snaps`, `pack:turns`)
-            from unittest.mock import patch
-            from agent_confluo.cloud_sync import build_cloud_packs, unpack_binary_entries
-
             with patch("time.time", return_value=1796756000.0):
+                meta, entries = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
+                self.assertEqual(meta["mode"], "cloud")
+                self.assertEqual(meta["hostLabel"], "TestMac")
+                k7 = make_snapshot_key("7d", "all", "all")
+                self.assertIn(k7, entries)
+                payload7, h7 = entries[k7]
+                snap7 = json.loads(payload7.decode("utf-8"))
+                self.assertTrue(snap7["meta"]["cloud"]["enabled"])
+                self.assertEqual(len(h7), 64)
+                for s in snap7.get("sessions", []):
+                    self.assertTrue(str(s.get("title", "")).endswith("Session"))
+                # Semantic hash must stay stable across consecutive builds when data is unchanged
+                _, entries2 = build_cloud_entries(ctx, host_label="TestMac", include_titles=False)
+                self.assertEqual(entries2[k7][1], h7)
+
+                # Binary packs consolidate all slices into at most 2 KV keys (`pack:snaps`, `pack:turns`)
                 _, packs1 = build_cloud_packs(ctx, host_label="TestMac", include_titles=False)
                 _, packs2 = build_cloud_packs(ctx, host_label="TestMac", include_titles=False)
             self.assertIn("pack:snaps", packs1)
@@ -1700,6 +1700,170 @@ class TestParsersAndReconciliation(unittest.TestCase):
             _, sources = store.get_source_summary()
             codex_src = next(s for s in sources if s["id"] == "Codex")
             self.assertTrue(codex_src["path"].endswith("custom-codex/sessions/"))
+
+    def test_opt_in_update_checker_cache_security_and_http_endpoints(self) -> None:
+        import http.client
+        import threading
+        from agent_confluo.server import create_server
+        from agent_confluo.updater import (
+            GITHUB_MAIN_COMMIT_API,
+            GITHUB_RELEASES_API,
+            GITHUB_REPO_URL,
+            check_for_updates,
+            detect_install_info,
+            is_newer_version,
+            load_cached_update_status,
+            parse_semver,
+        )
+
+        # 1. Semver comparison & install-method classification
+        self.assertEqual(parse_semver("v0.2.1"), (0, 2, 1))
+        self.assertTrue(is_newer_version("v0.2.0", "0.1.0"))
+        self.assertFalse(is_newer_version("v0.1.0", "0.1.0"))
+        self.assertFalse(is_newer_version("v0.0.9", "0.1.0"))
+
+        uv_info = detect_install_info(
+            pkg_file=Path("/Users/demo/.local/share/uv/tools/agent-confluo/lib/python3.12/site-packages/agent_confluo/updater.py"),
+            python_exe="/Users/demo/.local/share/uv/tools/agent-confluo/bin/python3",
+        )
+        self.assertEqual(uv_info["method"], "uv")
+        self.assertIn("uv tool upgrade", uv_info["rawCommand"])
+
+        pipx_info = detect_install_info(
+            pkg_file=Path("/Users/demo/.local/pipx/venvs/agent-confluo/lib/python3.12/site-packages/agent_confluo/updater.py"),
+            python_exe="/Users/demo/.local/pipx/venvs/agent-confluo/bin/python3",
+        )
+        self.assertEqual(pipx_info["method"], "pipx")
+        self.assertIn("pipx install --force", pipx_info["rawCommand"])
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "update_cache.json"
+            fake_install = {
+                "method": "uv",
+                "repoRoot": "",
+                "commit": "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "commitShort": "1111111",
+                "branch": "",
+                "dirty": False,
+                "upgradeCommand": "confluo update",
+                "rawCommand": "uv tool upgrade agent-confluo --reinstall",
+            }
+
+            # 2. Cached read with absent cache makes zero network calls
+            init_st = load_cached_update_status(cache_file, install_info=fake_install)
+            self.assertFalse(init_st["checked"])
+            self.assertFalse(init_st["hasUpdate"])
+
+            # 3. Release check detects newer release and sanitizes untrusted URLs
+            calls: list[str] = []
+
+            def _fetch_release(url: str, _timeout: float):
+                calls.append(url)
+                return (
+                    200,
+                    {
+                        "tag_name": "v0.9.0",
+                        "name": "v0.9.0",
+                        "body": "## Highlights\n- Added opt-in update check\n- Faster refresh",
+                        "html_url": "https://evil.example.com/phish",
+                        "published_at": "2026-12-09T00:00:00Z",
+                    },
+                    "",
+                )
+
+            st_rel = check_for_updates(cache_file, force=True, fetcher=_fetch_release, install_info=fake_install)
+            self.assertTrue(st_rel["ok"])
+            self.assertTrue(st_rel["hasUpdate"])
+            self.assertEqual(st_rel["latestVersion"], "0.9.0")
+            self.assertEqual(st_rel["releaseUrl"], GITHUB_REPO_URL)
+            self.assertEqual(calls, [GITHUB_RELEASES_API])
+
+            # Cooldown prevents duplicate GitHub calls right after a check
+            st_cached = check_for_updates(cache_file, force=False, fetcher=_fetch_release, install_info=fake_install)
+            self.assertEqual(st_cached["status"], "cached")
+            self.assertEqual(len(calls), 1)
+
+            # 4. Fallback to main commit when releases/latest returns 404
+            cache_file2 = Path(td) / "update_cache_commit.json"
+            calls2: list[str] = []
+
+            def _fetch_commit(url: str, _timeout: float):
+                calls2.append(url)
+                if url == GITHUB_RELEASES_API:
+                    return 404, None, "Not Found"
+                return (
+                    200,
+                    [
+                        {
+                            "sha": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "html_url": f"{GITHUB_REPO_URL}/commit/2222222",
+                            "commit": {
+                                "message": "feat: opt-in update check\n\nmore details",
+                                "committer": {"date": "2026-12-09T06:00:00Z"},
+                            },
+                        }
+                    ],
+                    "",
+                )
+
+            st_cmt = check_for_updates(cache_file2, force=True, fetcher=_fetch_commit, install_info=fake_install)
+            self.assertTrue(st_cmt["ok"])
+            self.assertTrue(st_cmt["hasUpdate"])
+            self.assertEqual(st_cmt["source"], "commit")
+            self.assertEqual(st_cmt["latestCommit"], "2222222")
+            self.assertEqual(calls2, [GITHUB_RELEASES_API, GITHUB_MAIN_COMMIT_API])
+
+            # Once local install matches the commit, cached read auto-clears hasUpdate without hitting network
+            upgraded_install = {**fake_install, "commit": "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "commitShort": "2222222"}
+            reconciled = load_cached_update_status(cache_file2, install_info=upgraded_install)
+            self.assertFalse(reconciled["hasUpdate"])
+
+            # 5. Offline failure degrades cleanly without crashing
+            cache_file3 = Path(td) / "update_cache_offline.json"
+            st_off = check_for_updates(
+                cache_file3,
+                force=True,
+                fetcher=lambda _u, _t: (0, None, "timed out"),
+                install_info=fake_install,
+            )
+            self.assertFalse(st_off["ok"])
+            self.assertEqual(st_off["status"], "offline")
+
+            # 6. HTTP endpoints enforce CSRF and perform zero network calls on GET / manual POST
+            srv, ctx = create_server(host="127.0.0.1", port=0, demo=True)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = ctx.bound_port
+                con = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                con.request("GET", "/api/update")
+                resp = con.getresponse()
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertFalse(body["hasUpdate"])
+
+                # POST without X-Confluo-Request -> 403
+                con.request("POST", "/api/update/check", body=b'{"force":false,"policy":"manual"}', headers={"Content-Type": "application/json"})
+                resp_forb = con.getresponse()
+                resp_forb.read()
+                self.assertEqual(resp_forb.status, 403)
+
+                # POST with CSRF header -> 200
+                con.request(
+                    "POST",
+                    "/api/update/check",
+                    body=b'{"force":false,"policy":"manual"}',
+                    headers={"Content-Type": "application/json", "X-Confluo-Request": "1"},
+                )
+                resp_ok = con.getresponse()
+                body_ok = json.loads(resp_ok.read().decode("utf-8"))
+                self.assertEqual(resp_ok.status, 200)
+                self.assertTrue(body_ok["ok"])
+                con.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

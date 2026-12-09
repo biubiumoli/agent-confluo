@@ -32,7 +32,6 @@ dependencies = []
 
 [project.scripts]
 agent-confluo = "agent_confluo.cli:main"
-agent_confluo = "agent_confluo.cli:main"
 confluo = "agent_confluo.cli:main"
 
 [tool.setuptools.packages.find]

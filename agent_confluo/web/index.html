@@ -1409,6 +1409,7 @@
             <path d="M9.6 14.0L12.5 16.9" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
           </svg>
           <span class="l1 tracking-tight">Agent Confluo</span>
+          <button id="open-update" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;background:var(--pill-bg);color:var(--ink3);"></button>
         </div>
 
         <div class="pill-grp">
@@ -2454,6 +2455,13 @@ const savedQuotaPolicyRaw = (() => {
   } catch(_) {}
   return 'open15m';
 })();
+const savedUpdatePolicyRaw = (() => {
+  try {
+    const v = localStorage.getItem('confluo_update_policy');
+    if (v === 'daily' || v === 'manual') return v;
+  } catch(_) {}
+  return 'manual';
+})();
 const initLangRaw = (() => {
   const qp = (urlParams.get('lang') || '').trim().toLowerCase();
   if (qp.startsWith('en')) return 'en';
@@ -2471,6 +2479,7 @@ const ST = {
   rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', hm:'otps', actMode:'daily', dm:'tok', tm:'time', bm:'calls',
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:0,
+  updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
   connectionError:false, lastRev:null, lastQuotaRev:null, lastCheckTs:0, lastCheckScanMs:null, extThemesDir:'', extThemeCount:0,
   openSids:new Set(), sessSub:{}, sessScope:{},
   sessPage:1, sessPageSize:8, childPage:{}, openChildIds:new Set(),
@@ -2684,6 +2693,7 @@ function setLang(lang) {
   if (ST.activeModal && document.getElementById('modal-mask')?.classList.contains('open')) {
     if (ST.activeModal.kind === 'sources') openSourcesModal();
     else if (ST.activeModal.kind === 'metrics') openMetricsModal();
+    else if (ST.activeModal.kind === 'update') openUpdateModal();
     else if (ST.activeModal.kind === 'chart') openChartZoomModal(ST.activeModal.spec);
   }
 }
@@ -5329,6 +5339,12 @@ async function fetchSnapshot(opts = {}) {
         syncQuotas(false);
       }
     }
+    if (!_didInitUpdateCheck && ST.serverMode === 'live' && !ST.isCloud) {
+      _didInitUpdateCheck = true;
+      loadCachedUpdateInfo().then(() => {
+        if (ST.updatePolicy === 'daily') triggerUpdateCheck(false);
+      });
+    }
     return { ok: true, applied: true };
   } catch (err) {
     ST.connectionError = true;
@@ -5506,6 +5522,225 @@ function renderLiveBadge() {
       `<strong>Live Local Read-Only Mode (3s Lightweight Watch)</strong><div>• <strong>Local Logs</strong>: Polls a ~100B version check every <strong>3s</strong> while visible and refreshes only when new calls arrive (last check ${scanAt}, <strong>${scanMs}ms</strong>, zero network).<br/>• <strong>Quotas</strong>: Independent cooldown policy with zero background API polling.</div><div style="color:var(--ink3);margin-top:2px">Click to rescan local logs now.</div>`
     ));
     btn.onclick = refreshLiveLogs;
+  }
+}
+
+let _didInitUpdateCheck = false;
+
+function _safeGhUrl(u) {
+  const s = String(u || '').trim();
+  return /^https:\/\/github\.com\/biubiumoli\/agent-confluo(\/|$)/.test(s) ? s : 'https://github.com/biubiumoli/agent-confluo';
+}
+
+function renderUpdateBadge() {
+  const btn = document.getElementById('open-update');
+  if (!btn) return;
+  if (!ST.serverConnected || ST.serverMode !== 'live' || ST.isCloud || window.location.protocol === 'file:') {
+    btn.classList.add('hidden');
+    return;
+  }
+  const info = ST.updateInfo;
+  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.1.0';
+  const hasUpd = Boolean(info && info.hasUpdate);
+  btn.classList.remove('hidden');
+  if (hasUpd) {
+    const lbl = (info.source === 'release' && info.latestVersion)
+      ? `↑ v${info.latestVersion}`
+      : L('↑ 有新版本', '↑ Update');
+    btn.innerHTML = `<span class="inline-flex items-center gap-1"><i class="w-1.5 h-1.5 rounded-full inline-block" style="background:var(--a)"></i><span>${escHtml(lbl)}</span></span>`;
+    btn.style.background = 'var(--pill-act)';
+    btn.style.color = 'var(--a-tx)';
+    btn.style.border = '1px solid var(--a)';
+    btn.dataset.tip = encodeURIComponent(L(
+      `<strong>GitHub 发现新版本</strong><div>点击查看更新摘要并复制终端升级命令（<code>confluo update</code>）。</div>`,
+      `<strong>New GitHub Update Available</strong><div>Click to inspect release details and copy the safe CLI upgrade command (<code>confluo update</code>).</div>`
+    ));
+  } else {
+    btn.textContent = `v${curVer}`;
+    btn.style.background = 'var(--pill-bg)';
+    btn.style.color = 'var(--ink3)';
+    btn.style.border = '1px solid transparent';
+    const polLbl = ST.updatePolicy === 'daily' ? L('每天打开时检查 (24h)', 'Daily on open (24h)') : L('仅手动（默认 · 零自动联网）', 'Manual only (default · zero auto-network)');
+    btn.dataset.tip = encodeURIComponent(L(
+      `<strong>版本与更新检查 · v${escHtml(curVer)}</strong><div>当前策略：${escHtml(polLbl)}<br/>点击手动检查 GitHub 更新或切换检测策略。</div>`,
+      `<strong>Version & Update Check · v${escHtml(curVer)}</strong><div>Policy: ${escHtml(polLbl)}<br/>Click to check GitHub manually or toggle opt-in daily checks.</div>`
+    ));
+  }
+}
+
+async function loadCachedUpdateInfo() {
+  if (window.location.protocol === 'file:' || ST.isCloud || ST.serverMode !== 'live') return;
+  try {
+    const resp = await fetch('/api/update', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && typeof data === 'object') {
+      ST.updateInfo = data;
+      renderUpdateBadge();
+    }
+  } catch (_) {}
+}
+
+async function triggerUpdateCheck(force = true) {
+  if (window.location.protocol === 'file:' || ST.isCloud || ST.serverMode !== 'live' || ST.updateChecking) return;
+  if (!force && ST.updatePolicy !== 'daily') return;
+  ST.updateChecking = true;
+  if (ST.activeModal && ST.activeModal.kind === 'update') openUpdateModal();
+  try {
+    const resp = await fetch('/api/update/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Confluo-Request': '1' },
+      body: JSON.stringify({ force: Boolean(force), policy: ST.updatePolicy })
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data && typeof data === 'object') ST.updateInfo = data;
+    }
+  } catch (_) {
+    // offline or transient failure — keep local dashboard unaffected
+  } finally {
+    ST.updateChecking = false;
+    renderUpdateBadge();
+    if (ST.activeModal && ST.activeModal.kind === 'update' && document.getElementById('modal-mask')?.classList.contains('open')) {
+      openUpdateModal();
+    }
+  }
+}
+
+function openUpdateModal() {
+  hideAllFixedTips();
+  const mask = document.getElementById('modal-mask');
+  const box = document.getElementById('modal-box');
+  box.classList.remove('modal-wide', 'modal-chart');
+  const gen = ++ST.modalGen;
+  ST.activeModal = { kind: 'update', gen };
+  const info = ST.updateInfo || {
+    ok: true, checked: false, checkedAt: 0, status: 'never_checked',
+    currentVersion: '0.1.0', currentCommit: '', latestVersion: '', latestCommit: '',
+    hasUpdate: false, source: '', summary: '', releaseUrl: 'https://github.com/biubiumoli/agent-confluo',
+    installMethod: 'pip', upgradeCommand: 'confluo update', rawCommand: 'confluo update'
+  };
+  const methodLabels = {
+    git: L('Git 源码仓库', 'Git Checkout'),
+    uv: 'uv tool',
+    pipx: 'pipx',
+    pip: 'pip',
+    demo: L('演示模式', 'Demo')
+  };
+  const checkedTxt = info.checkedAt > 0
+    ? new Date(info.checkedAt * 1000).toLocaleString(isEn() ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    : L('尚未检查', 'Never checked');
+  const curLabel = `v${escHtml(info.currentVersion || '0.1.0')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
+  const safeUrl = _safeGhUrl(info.releaseUrl);
+  const upgCmd = String(info.upgradeCommand || 'confluo update');
+
+  let statusHtml = '';
+  if (ST.updateChecking) {
+    statusHtml = `<div class="well px-2.5 py-2"><div class="l4" style="color:var(--c-tx)">${L('↻ 正在向 GitHub 查询最新版本…', '↻ Checking GitHub for latest updates…')}</div></div>`;
+  } else if (info.hasUpdate) {
+    const targetLbl = info.source === 'release' && info.latestVersion
+      ? `v${escHtml(info.latestVersion)}`
+      : `main@${escHtml(info.latestCommit || 'latest')}`;
+    statusHtml = `
+      <div class="well px-2.5 py-2" style="border:1px solid var(--a);">
+        <div class="flex items-center justify-between gap-2">
+          <div class="l4 font-semibold" style="color:var(--a-tx)">${L('↑ 发现新版本', '↑ Update Available')} · ${targetLbl}</div>
+          <a href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="l5" style="color:var(--c-tx);text-decoration:underline;">${L('查看 GitHub 详情 ↗', 'View on GitHub ↗')}</a>
+        </div>
+        ${info.summary ? `<div class="p-lbl mt-1.5" style="color:var(--ink2);line-height:1.45">${escHtml(info.summary)}</div>` : ''}
+        <div class="mt-2 pt-2" style="border-top:1px dashed var(--edge);">
+          <div class="p-lbl">${L('稳妥升级方式：在终端运行以下命令（自动识别安装方式，并在装有常驻服务时自动重启）：', 'Safe CLI upgrade (auto-detects install method and restarts the background service if installed):')}</div>
+          <div class="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded" style="background:var(--pill-bg);border:1px solid var(--edge);">
+            <code class="l4 num truncate" style="color:var(--ink);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;">${escHtml(upgCmd)}</code>
+            <button id="upd-copy-btn" type="button" class="pill-b shrink-0" style="background:var(--pill-act);color:var(--ink);border:1px solid var(--edge);">${L('复制命令', 'Copy')}</button>
+          </div>
+          ${info.rawCommand && info.rawCommand !== upgCmd ? `<div class="p-lbl mt-1" style="color:var(--ink3)">${L('底层执行：', 'Runs: ')}<code>${escHtml(info.rawCommand)}</code></div>` : ''}
+        </div>
+      </div>`;
+  } else if (info.ok === false) {
+    const errMsg = info.status === 'rate_limited'
+      ? L('GitHub API 暂时触发频率限制，请稍后再试（不影响本地看板使用）。', 'GitHub API rate limit reached; try again later (local dashboard is unaffected).')
+      : L('暂时无法连接 GitHub（离线或网络受限，不影响本地看板正常使用）。', 'Could not reach GitHub right now (offline or restricted network; local dashboard is unaffected).');
+    statusHtml = `<div class="well px-2.5 py-2"><div class="l4" style="color:var(--w-tx)">${errMsg}</div></div>`;
+  } else if (info.checked) {
+    const latLbl = info.source === 'release' && info.latestVersion
+      ? `v${escHtml(info.latestVersion)}`
+      : (info.latestCommit ? `main@${escHtml(info.latestCommit)}` : curLabel);
+    statusHtml = `
+      <div class="well px-2.5 py-2">
+        <div class="flex items-center justify-between gap-2">
+          <div class="l4 font-semibold" style="color:var(--g-tx)">${L('✓ 当前已是最新版本', '✓ You are up to date')} · ${latLbl}</div>
+          <a href="${escHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="l5" style="color:var(--c-tx);text-decoration:underline;">GitHub ↗</a>
+        </div>
+        ${info.summary ? `<div class="p-lbl mt-1 truncate" style="color:var(--ink3)">${L('最新记录：', 'Latest: ')}${escHtml(info.summary)}</div>` : ''}
+        <div class="p-lbl mt-1">${L('上次检查：', 'Last checked: ')}${escHtml(checkedTxt)}</div>
+      </div>`;
+  } else {
+    statusHtml = `
+      <div class="well px-2.5 py-2">
+        <div class="p-lbl" style="line-height:1.5">${L('当前处于默认「仅手动」模式，本机未向 GitHub 发起任何外网请求。点击右上角「立即检查」即可手动比对版本，或在上方开启「每天打开检查」。', 'Default "Manual Only" mode makes zero requests to GitHub. Click "Check Now" above to check manually, or opt in to daily checks.')}</div>
+      </div>`;
+  }
+
+  box.innerHTML = `
+    <div class="flex items-center justify-between pb-2.5 gap-2" style="border-bottom:1px solid var(--edge);">
+      <div>
+        <div class="l3">${L('版本与更新检查', 'Version & Updates')}</div>
+        <div class="p-lbl mt-0.5">${L('默认零自动外网请求 · 仅只读比对 GitHub 版本，绝不自动下载或静默执行代码', 'Zero auto-network by default · Read-only GitHub version check; never auto-downloads or runs remote code')}</div>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="upd-check-btn" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${ST.updateChecking ? L('检查中…', 'Checking…') : L('↻ 立即检查', '↻ Check Now')}</button>
+        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+      </div>
+    </div>
+    <div class="mt-2.5 space-y-1.5">
+      <div class="well px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <span class="l4 font-semibold">${L('当前版本', 'Installed')}: ${curLabel}</span>
+            <span class="p-lbl px-2 py-0.5 rounded" style="background:var(--pill-bg);color:var(--ink2);">${escHtml(methodLabels[info.installMethod] || info.installMethod || 'pip')}</span>
+          </div>
+          <div class="p-lbl mt-0.5">${L('自动检测策略（结果本地缓存 24 小时）', 'Check policy (cached locally for 24h)')}</div>
+        </div>
+        <div class="pill-grp shrink-0">
+          <button type="button" data-upol="manual" class="upol-b pill-b ${ST.updatePolicy==='manual'?'active':''}">${L('仅手动（默认）', 'Manual (Default)')}</button>
+          <button type="button" data-upol="daily" class="upol-b pill-b ${ST.updatePolicy==='daily'?'active':''}">${L('每天打开检查', 'Check Daily')}</button>
+        </div>
+      </div>
+      ${statusHtml}
+    </div>`;
+
+  mask.classList.add('open');
+  document.getElementById('close-modal').onclick = closeActiveModal;
+  const chkBtn = document.getElementById('upd-check-btn');
+  if (chkBtn) chkBtn.onclick = () => triggerUpdateCheck(true);
+  box.querySelectorAll('.upol-b').forEach(b => b.onclick = () => {
+    ST.updatePolicy = b.dataset.upol === 'daily' ? 'daily' : 'manual';
+    try { localStorage.setItem('confluo_update_policy', ST.updatePolicy); } catch (_) {}
+    renderUpdateBadge();
+    openUpdateModal();
+    if (ST.updatePolicy === 'daily') triggerUpdateCheck(false);
+  });
+  const copyBtn = document.getElementById('upd-copy-btn');
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(upgCmd);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = upgCmd;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        }
+        copyBtn.textContent = L('✓ 已复制', '✓ Copied');
+        setTimeout(() => { if (copyBtn) copyBtn.textContent = L('复制命令', 'Copy'); }, 1800);
+      } catch (_) {}
+    };
   }
 }
 
@@ -6678,6 +6913,7 @@ function render(opts = {}) {
   }
   const totalEngineCnt = (snap.sources && snap.sources.length) || HARNESSES.length;
   document.getElementById('open-sources').textContent = `⚙ ${L('数据源','Sources')} ${activeHarnesses.length}/${totalEngineCnt}`;
+  renderUpdateBadge();
 
   const models = (snap.models || []).filter(m => ST.installed[m.pf] && (ST.pf === 'all' || m.pf === ST.pf));
   const selMod = ST.mod ? (models.find(m => m.id === ST.mod && (!ST.modPf || m.pf === ST.modPf)) || models.find(m => m.id === ST.mod)) : null;
@@ -8059,6 +8295,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   document.querySelectorAll('.pf-b').forEach(el => el.onclick = () => { const p = snapScopeState(); ST.pf = el.dataset.pf; ST.mod = null; ST.modPf = null; ST.sessPage = 1; updateScopeAndRender(p); });
   document.querySelectorAll('.cl-b').forEach(el => el.onclick = () => { const p = snapScopeState(); ST.client = el.dataset.cl; ST.sessPage = 1; updateScopeAndRender(p); });
   document.getElementById('open-sources').onclick = openSourcesModal;
+  const openUpdBtn = document.getElementById('open-update');
+  if (openUpdBtn) openUpdBtn.onclick = openUpdateModal;
   const openMetBtn = document.getElementById('open-metrics');
   if (openMetBtn) openMetBtn.onclick = () => openMetricsModal();
   const syncBtn = document.getElementById('sync-quota-btn');

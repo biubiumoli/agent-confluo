@@ -24,6 +24,7 @@ from .demo_data import build_demo_snapshot
 from .parsers import sync_agy_quota
 from .parsers.common import is_safe_regular_file
 from .themes import default_themes_dir, load_external_themes, read_theme_asset
+from .updater import check_for_updates, default_update_cache_path, load_cached_update_status
 
 
 WEB_INDEX_PATH = Path(__file__).resolve().parent / "web" / "index.html"
@@ -123,6 +124,7 @@ class ConfluoContext:
         self.themes_dir = themes_dir if themes_dir is not None else default_themes_dir()
         self._sync_lock = threading.Lock()
         self._quota_lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
@@ -329,6 +331,45 @@ class ConfluoContext:
                 if ev is not None:
                     ev.set()
 
+    def _get_update_cache_path(self) -> Path:
+        if self.store is not None:
+            return self.store.cache_dir / "update_cache.json"
+        return default_update_cache_path()
+
+    def get_update_status(self) -> dict[str, Any]:
+        """Return locally cached update status (strictly zero network calls)."""
+        if self.demo:
+            return {
+                "ok": True,
+                "mode": "demo",
+                "checked": False,
+                "checkedAt": 0.0,
+                "status": "demo",
+                "currentVersion": __version__,
+                "currentCommit": "",
+                "latestVersion": "",
+                "latestCommit": "",
+                "hasUpdate": False,
+                "source": "",
+                "summary": "",
+                "publishedAt": "",
+                "releaseUrl": "https://github.com/biubiumoli/agent-confluo",
+                "repoUrl": "https://github.com/biubiumoli/agent-confluo",
+                "installMethod": "demo",
+                "upgradeCommand": "confluo update",
+                "rawCommand": "confluo update",
+            }
+        return load_cached_update_status(self._get_update_cache_path())
+
+    def check_updates(self, *, force: bool = False, policy: str = "manual") -> dict[str, Any]:
+        """Opt-in GitHub update check (respects 24h cooldown; zero calls when manual & not forced)."""
+        if self.demo:
+            return self.get_update_status()
+        if policy == "manual" and not force:
+            return self.get_update_status()
+        with self._update_lock:
+            return check_for_updates(self._get_update_cache_path(), force=force)
+
     def sync_quotas(self, force: bool = True, policy: str = "open15m") -> dict[str, Any]:
         if self.demo or self.store is None:
             return {"status": "demo_synced", "synced": True, "syncedTs": time.time()}
@@ -477,6 +518,10 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     self._send_json(ctx.get_external_themes())
                     return
 
+                if path == "/api/update":
+                    self._send_json(ctx.get_update_status())
+                    return
+
                 if path.startswith("/assets/art/"):
                     fname = unquote(path[len("/assets/art/") :])
                     asset = ctx.get_builtin_art_asset(fname)
@@ -619,6 +664,13 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     policy = str(body_obj.get("policy") or "open15m")
                     res = ctx.sync_quotas(force=force, policy=policy)
                     self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/update/check":
+                    force = bool(body_obj.get("force", False))
+                    policy = str(body_obj.get("policy") or "manual")
+                    res = ctx.check_updates(force=force, policy=policy)
+                    self._send_json(res)
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)

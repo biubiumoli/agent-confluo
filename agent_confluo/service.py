@@ -775,6 +775,24 @@ def uninstall_service() -> int:
     return 1
 
 
+def is_service_installed(
+    *,
+    platform_name: str | None = None,
+    home_dir: Path | None = None,
+    xdg_config_home: str | None = None,
+    appdata: str | None = None,
+) -> bool:
+    """Return True if the optional Agent Confluo background service file exists on this OS."""
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        return macos_plist_path(home_dir).is_file()
+    if plat.startswith("linux"):
+        return linux_unit_path(home_dir, xdg_config_home=xdg_config_home).is_file()
+    if plat == "win32":
+        return windows_startup_path(appdata=appdata, home_dir=home_dir).is_file()
+    return False
+
+
 def restart_service() -> int:
     if sys.platform == "darwin":
         plist = macos_plist_path()

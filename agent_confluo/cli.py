@@ -14,6 +14,7 @@ from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
 from .parsers import sync_agy_quota
 from .server import create_server
 from .service import run_service_cli
+from .updater import run_update_cli
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,7 +24,9 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Optional background auto-start service (off by default):\n"
             "  confluo service install [--port 7890] [--host 127.0.0.1] [--cache-dir DIR] [--themes-dir DIR]\n"
-            "  confluo service status | restart | uninstall"
+            "  confluo service status | restart | uninstall\n\n"
+            "Opt-in update checker & CLI upgrader (zero background checks by default):\n"
+            "  confluo update [--check] [--force] [--no-restart]"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -62,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_service_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "cloud":
         return run_cloud_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "update":
+        return run_update_cli(raw_argv[1:])
 
     _set_process_title("agent-confluo")
     args = build_parser().parse_args(raw_argv)
