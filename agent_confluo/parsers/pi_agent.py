@@ -1,8 +1,13 @@
-"""Strictly read-only parser for Pi Coding Agent local session logs.
+"""Strictly read-only parser for Pi Coding Agent & Oh My Pi (omp) local session logs.
 
 Reads ONLY:
   - ~/.pi/agent/sessions/**/*.jsonl (respects $PI_CODING_AGENT_SESSION_DIR and $PI_CODING_AGENT_DIR)
-Respects native BYOK `usage.cost.total` recorded directly in Pi session JSONL.
+  - ~/.omp/agent/sessions/**/*.jsonl (Oh My Pi fork; respects $OMP_HOME)
+Respects:
+  - Native BYOK `usage.cost.total`
+  - Official pi-mono `message.durationMs`, `responseModel`, and non-assistant billable
+    entries (`usage`, `compaction.usage`, `branch_summary.usage`, `toolResult.usage`)
+  - Oh My Pi native `message.ttft` (ms), `message.duration` (ms), `completedAt`, and `model_usage`
 """
 
 from __future__ import annotations
@@ -31,8 +36,10 @@ _PI_TS_RE = re.compile(rb'"timestamp"\s*:\s*"?([0-9T:\-\.\+Z]+)"?')
 _PI_ROLE_RE = re.compile(rb'"role"\s*:\s*"([^"]+)"')
 _PI_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
 _PI_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
-_PI_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"]+)"')
+_PI_MODEL_RE = re.compile(rb'"(?:responseModel|model)"\s*:\s*"([^"]+)"')
 _PI_STOP_RE = re.compile(rb'"stopReason"\s*:\s*"([^"]+)"')
+_PI_DUR_MS_RE = re.compile(rb'"(?:durationMs|duration)"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+_PI_TTFT_MS_RE = re.compile(rb'"ttft"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _PI_TOOL_RE = re.compile(rb'"type"\s*:\s*"(?:toolCall|tool_use)"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _GENERIC_STEMS = frozenset({"session", "transcript", "log", "events"})
@@ -55,14 +62,50 @@ def default_pi_sessions_dir(root: Path | None = None) -> Path:
     return default_pi_root() / "sessions"
 
 
+def default_omp_sessions_dir() -> Path:
+    """Resolve Oh My Pi (`omp`) session directory (`$OMP_HOME/agent/sessions` or `~/.omp/agent/sessions`)."""
+    env_omp = os.environ.get("OMP_HOME")
+    if env_omp:
+        base = Path(env_omp).expanduser()
+        return base / "agent" / "sessions" if (base / "agent").exists() else base / "sessions"
+    return Path.home() / ".omp" / "agent" / "sessions"
+
+
+def pi_session_dirs(root: Path | None = None) -> list[Path]:
+    """Return all candidate Pi / Oh My Pi session roots (isolated when `root` is passed explicitly)."""
+    if root is not None:
+        return [root / "sessions"]
+    cands = [default_pi_sessions_dir(None), default_omp_sessions_dir()]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in cands:
+        key = str(p.expanduser())
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def discover_pi_files(root: Path | None = None) -> list[Path]:
-    base = default_pi_sessions_dir(root)
-    if not base.is_dir() or base.is_symlink():
-        return []
-    try:
-        return sorted(p for p in base.rglob("*.jsonl") if is_safe_regular_file(p, root=base))
-    except OSError:
-        return []
+    files: list[Path] = []
+    seen_resolved: set[str] = set()
+    for base in pi_session_dirs(root):
+        if not base.is_dir() or base.is_symlink():
+            continue
+        try:
+            for p in base.rglob("*.jsonl"):
+                if not is_safe_regular_file(p, root=base):
+                    continue
+                try:
+                    rk = str(p.resolve())
+                except OSError:
+                    rk = str(p)
+                if rk not in seen_resolved:
+                    seen_resolved.add(rk)
+                    files.append(p)
+        except OSError:
+            continue
+    return sorted(files)
 
 
 def _parse_native_cost(usage: dict[str, Any]) -> float | None:
@@ -77,11 +120,31 @@ def _parse_native_cost(usage: dict[str, Any]) -> float | None:
     return None
 
 
+def _parse_ms_to_sec(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        ms = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ms) or ms <= 0.0:
+        return None
+    return ms / 1000.0
+
+
+def _combine_provider_model(provider: Any, model: Any) -> str:
+    m_s = str(model or "").strip()
+    p_s = str(provider or "").strip()
+    if m_s and p_s and "/" not in m_s:
+        return f"{p_s}/{m_s}"
+    return m_s
+
+
 def parse_pi_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
 ) -> ParsedFileResult:
-    """Parse one Pi Agent session JSONL file (zero synthetic durations, scoped call_id)."""
+    """Parse one Pi / Oh My Pi session JSONL file (zero synthetic durations, scoped call_id)."""
     try:
         st = file_path.stat()
     except OSError:
@@ -93,6 +156,7 @@ def parse_pi_file(
     else:
         session_id = file_path.stem
 
+    is_omp = ".omp" in file_path.parts
     t3_map = t3_sessions or {}
     cwd = ""
     session_name = ""
@@ -105,16 +169,21 @@ def parse_pi_file(
     checkpoint_count = 0
     pending_compaction = False
 
-    def _append_assistant_call(
+    def _append_call(
         *,
         line_idx: int,
         raw_cid: str,
         ev_ts: float,
+        req_start_ts: float,
         model_raw: str,
         usage: dict[str, Any],
         thinking_chars: int,
         cmd: str,
         is_err: bool,
+        native_dur_sec: float | None = None,
+        native_ttft_sec: float | None = None,
+        force_compaction: bool = False,
+        consume_trigger: bool = True,
     ) -> None:
         nonlocal prev_ts, last_trigger_ts, pending_compaction
         uncached = max(0, safe_int(usage.get("input")))
@@ -133,13 +202,31 @@ def parse_pi_file(
         if prev_ts > 0 and ts > prev_ts:
             gap_sec = min(604800.0, ts - prev_ts)
 
-        # Strictly measured duration from preceding user/toolResult -> assistant; ZERO synthetic durations!
+        # Prefer native monotonic durationMs / duration (pi-mono / omp); else measured span; ZERO synthetic!
         dur_sec: float | None = None
-        if last_trigger_ts > 0 and ts > last_trigger_ts:
+        if native_dur_sec is not None and 0.05 <= native_dur_sec <= 600.0:
+            dur_sec = round(native_dur_sec, 3)
+        elif req_start_ts > 0 and ts > req_start_ts:
+            d_cand = ts - req_start_ts
+            if 0.35 <= d_cand <= 180.0:
+                dur_sec = round(d_cand, 2)
+        elif consume_trigger and last_trigger_ts > 0 and ts > last_trigger_ts:
             d_cand = ts - last_trigger_ts
             if 0.35 <= d_cand <= 180.0:
                 dur_sec = round(d_cand, 2)
-        last_trigger_ts = 0.0
+        if consume_trigger:
+            last_trigger_ts = 0.0
+
+        ttft_sec: float | None = None
+        has_native_timing = False
+        if (
+            dur_sec is not None
+            and native_ttft_sec is not None
+            and 0.01 <= native_ttft_sec < dur_sec - 0.15
+            and (out_tok <= 0 or (out_tok / (dur_sec - native_ttft_sec)) <= 1500.0)
+        ):
+            ttft_sec = round(native_ttft_sec, 3)
+            has_native_timing = True
 
         explicit_reas = max(0, safe_int(usage.get("reasoning")))
         if explicit_reas > 0:
@@ -148,6 +235,10 @@ def parse_pi_file(
             reas_tok = min(int(thinking_chars / 3.6), int(out_tok * 0.78))
         else:
             reas_tok = 0
+
+        is_comp = force_compaction or pending_compaction
+        if not force_compaction:
+            pending_compaction = False
 
         cid = raw_cid or f"m:{line_idx}"
         calls.append(
@@ -166,17 +257,17 @@ def parse_pi_file(
                 output_tokens=out_tok,
                 reasoning_tokens=reas_tok,
                 duration_sec=dur_sec,
+                ttft_sec=ttft_sec,
                 gap_sec=round(gap_sec, 1),
                 cmd=cmd,
                 is_error=is_err,
                 is_retry=is_err,
-                is_compaction=pending_compaction,
+                is_compaction=is_comp,
                 native_cost_usd=native_cost,
-                has_native_timing=False,
+                has_native_timing=has_native_timing,
                 turn_index=len(calls) + 1,
             )
         )
-        pending_compaction = False
         prev_ts = ts
 
     try:
@@ -199,6 +290,27 @@ def parse_pi_file(
                 if et_b == b"compaction":
                     pending_compaction = True
                     checkpoint_count += 1
+                    usage_ov = extract_json_object_after_key(
+                        tail_bytes, b"usage", from_end=True
+                    ) or extract_json_object_after_key(head, b"usage", from_end=False)
+                    if isinstance(usage_ov, dict):
+                        tsm = _PI_TS_RE.search(head) or _PI_TS_RE.search(tail_bytes)
+                        ev_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
+                        idm = _PI_ID_RE.search(head)
+                        ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
+                        _append_call(
+                            line_idx=line_idx,
+                            raw_cid=ov_cid,
+                            ev_ts=ev_ts,
+                            req_start_ts=0.0,
+                            model_raw="",
+                            usage=usage_ov,
+                            thinking_chars=0,
+                            cmd="compaction",
+                            is_err=False,
+                            force_compaction=True,
+                            consume_trigger=False,
+                        )
                 elif et_b == b"message":
                     rm = _PI_ROLE_RE.search(head) or _PI_ROLE_RE.search(tail_bytes)
                     role_b = rm.group(1) if rm else b""
@@ -208,6 +320,26 @@ def parse_pi_file(
                             ts_v = parse_ts(tsm.group(1).decode("utf-8", "ignore"))
                             if ts_v > 0:
                                 last_trigger_ts = ts_v
+                        if role_b == b"toolResult":
+                            usage_ov = extract_json_object_after_key(tail_bytes, b"usage", from_end=True)
+                            if isinstance(usage_ov, dict):
+                                dm = _PI_DUR_MS_RE.search(tail_bytes) or _PI_DUR_MS_RE.search(head)
+                                ov_dur = _parse_ms_to_sec(dm.group(1).decode("utf-8", "ignore")) if dm else None
+                                idm = _PI_ID_RE.search(head)
+                                ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
+                                _append_call(
+                                    line_idx=line_idx,
+                                    raw_cid=ov_cid,
+                                    ev_ts=last_trigger_ts,
+                                    req_start_ts=0.0,
+                                    model_raw="",
+                                    usage=usage_ov,
+                                    thinking_chars=0,
+                                    cmd="tool",
+                                    is_err=False,
+                                    native_dur_sec=ov_dur,
+                                    consume_trigger=False,
+                                )
                     elif role_b == b"assistant":
                         sm = _PI_STOP_RE.search(tail_bytes) or _PI_STOP_RE.search(head)
                         is_err = bool(sm and sm.group(1).lower() == b"error")
@@ -225,15 +357,22 @@ def parse_pi_file(
                             ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
                             tlm = _PI_TOOL_RE.search(head)
                             ov_cmd = tlm.group(1).decode("utf-8", "ignore")[:64] if tlm else "final"
-                            _append_assistant_call(
+                            dm = _PI_DUR_MS_RE.search(tail_bytes) or _PI_DUR_MS_RE.search(head)
+                            ov_dur = _parse_ms_to_sec(dm.group(1).decode("utf-8", "ignore")) if dm else None
+                            ttm = _PI_TTFT_MS_RE.search(tail_bytes) or _PI_TTFT_MS_RE.search(head)
+                            ov_ttft = _parse_ms_to_sec(ttm.group(1).decode("utf-8", "ignore")) if ttm else None
+                            _append_call(
                                 line_idx=line_idx,
                                 raw_cid=ov_cid,
                                 ev_ts=ev_ts,
+                                req_start_ts=0.0,
                                 model_raw=ov_model,
                                 usage=usage_ov,
                                 thinking_chars=0,
                                 cmd=ov_cmd,
                                 is_err=is_err,
+                                native_dur_sec=ov_dur,
+                                native_ttft_sec=ov_ttft,
                             )
                 continue
             try:
@@ -260,17 +399,76 @@ def parse_pi_file(
             if etype == "model_change":
                 mid = obj.get("modelId") or obj.get("model")
                 prov = obj.get("provider")
-                if isinstance(mid, str) and mid.strip():
-                    m_s = mid.strip()
-                    if isinstance(prov, str) and prov.strip() and "/" not in m_s:
-                        current_model = f"{prov.strip()}/{m_s}"
-                    else:
-                        current_model = m_s
+                comb = _combine_provider_model(prov, mid)
+                if comb:
+                    current_model = comb
                 continue
 
             if etype == "compaction":
                 pending_compaction = True
                 checkpoint_count += 1
+                comp_usage = obj.get("usage")
+                if isinstance(comp_usage, dict):
+                    comp_model = _combine_provider_model(obj.get("provider"), obj.get("model"))
+                    _append_call(
+                        line_idx=line_idx,
+                        raw_cid=str(obj.get("id") or ""),
+                        ev_ts=parse_ts(obj.get("timestamp")),
+                        req_start_ts=0.0,
+                        model_raw=comp_model,
+                        usage=comp_usage,
+                        thinking_chars=0,
+                        cmd="compaction",
+                        is_err=False,
+                        native_dur_sec=_parse_ms_to_sec(obj.get("durationMs") or obj.get("duration")),
+                        native_ttft_sec=_parse_ms_to_sec(obj.get("ttft")),
+                        force_compaction=True,
+                        consume_trigger=False,
+                    )
+                continue
+
+            if etype == "branch_summary":
+                bs_usage = obj.get("usage")
+                if isinstance(bs_usage, dict):
+                    bs_model = _combine_provider_model(obj.get("provider"), obj.get("model"))
+                    _append_call(
+                        line_idx=line_idx,
+                        raw_cid=str(obj.get("id") or ""),
+                        ev_ts=parse_ts(obj.get("timestamp")),
+                        req_start_ts=0.0,
+                        model_raw=bs_model,
+                        usage=bs_usage,
+                        thinking_chars=0,
+                        cmd="branch_summary",
+                        is_err=False,
+                        native_dur_sec=_parse_ms_to_sec(obj.get("durationMs") or obj.get("duration")),
+                        native_ttft_sec=_parse_ms_to_sec(obj.get("ttft")),
+                        consume_trigger=False,
+                    )
+                continue
+
+            if etype in ("usage", "model_usage"):
+                u_obj = obj.get("usage")
+                if isinstance(u_obj, dict):
+                    u_model = _combine_provider_model(obj.get("provider"), obj.get("model"))
+                    u_cmd = str(obj.get("kind") or obj.get("purpose") or etype)[:64]
+                    u_err = str(obj.get("stopReason") or "").lower() == "error" or bool(obj.get("errorMessage"))
+                    if u_err:
+                        error_count += 1
+                    _append_call(
+                        line_idx=line_idx,
+                        raw_cid=str(obj.get("id") or ""),
+                        ev_ts=parse_ts(obj.get("timestamp")),
+                        req_start_ts=0.0,
+                        model_raw=u_model,
+                        usage=u_obj,
+                        thinking_chars=0,
+                        cmd=u_cmd,
+                        is_err=u_err,
+                        native_dur_sec=_parse_ms_to_sec(obj.get("durationMs") or obj.get("duration")),
+                        native_ttft_sec=_parse_ms_to_sec(obj.get("ttft")),
+                        consume_trigger=False,
+                    )
                 continue
 
             if etype != "message":
@@ -279,11 +477,32 @@ def parse_pi_file(
             if not isinstance(msg, dict):
                 continue
             role = msg.get("role")
-            ev_ts = parse_ts(obj.get("timestamp") or msg.get("timestamp"))
+            entry_ts = parse_ts(obj.get("timestamp"))
+            msg_ts = parse_ts(msg.get("timestamp"))
+            comp_ts = parse_ts(msg.get("completedAt"))
+            ev_ts = comp_ts or entry_ts or msg_ts
             if role in ("user", "toolResult"):
                 if ev_ts > 0:
                     last_trigger_ts = ev_ts
-                if role == "user" and not first_user_prompt:
+                if role == "toolResult":
+                    tr_usage = msg.get("usage")
+                    if isinstance(tr_usage, dict):
+                        tr_model = _combine_provider_model(msg.get("provider"), msg.get("model"))
+                        tr_cmd = str(msg.get("toolName") or "tool")[:64]
+                        _append_call(
+                            line_idx=line_idx,
+                            raw_cid=str(obj.get("id") or ""),
+                            ev_ts=ev_ts,
+                            req_start_ts=0.0,
+                            model_raw=tr_model,
+                            usage=tr_usage,
+                            thinking_chars=0,
+                            cmd=tr_cmd,
+                            is_err=bool(msg.get("isError")),
+                            native_dur_sec=_parse_ms_to_sec(msg.get("durationMs") or msg.get("duration")),
+                            consume_trigger=False,
+                        )
+                elif not first_user_prompt:
                     c = msg.get("content")
                     if isinstance(c, str):
                         first_user_prompt = c.strip()
@@ -319,16 +538,27 @@ def parse_pi_file(
                     elif btype == "thinking" and isinstance(blk.get("thinking"), str):
                         thinking_chars += len(blk["thinking"])
 
-            model_raw = str(msg.get("model") or obj.get("model") or current_model or "unknown")
-            _append_assistant_call(
+            native_dur_sec = _parse_ms_to_sec(msg.get("durationMs") if msg.get("durationMs") is not None else msg.get("duration"))
+            native_ttft_sec = _parse_ms_to_sec(msg.get("ttft"))
+            # In pi-mono, msg.timestamp is request start while entry.timestamp (or omp completedAt) is response end
+            req_start_ts = msg_ts if (msg_ts > 0 and ev_ts > msg_ts) else 0.0
+
+            model_raw = (
+                _combine_provider_model(msg.get("provider"), msg.get("responseModel") or msg.get("model"))
+                or str(obj.get("model") or current_model or "unknown")
+            )
+            _append_call(
                 line_idx=line_idx,
                 raw_cid=str(obj.get("id") or ""),
                 ev_ts=ev_ts,
+                req_start_ts=req_start_ts,
                 model_raw=model_raw,
                 usage=usage,
                 thinking_chars=thinking_chars,
                 cmd=cmd,
                 is_err=is_err,
+                native_dur_sec=native_dur_sec,
+                native_ttft_sec=native_ttft_sec,
             )
     except OSError:
         return ParsedFileResult(
@@ -354,7 +584,7 @@ def parse_pi_file(
         or session_name
         or first_user_prompt
         or (Path(cwd).name if cwd else ""),
-        fallback=f"Pi 会话 {session_id[:8]}",
+        fallback=f"{'OMP' if is_omp else 'Pi'} 会话 {session_id[:8]}",
     )
     session = SessionMeta(
         platform="Pi",
@@ -363,8 +593,9 @@ def parse_pi_file(
         client=client,
         source_path=str(file_path),
         cwd=cwd,
-        originator="Pi",
+        originator="Oh My Pi" if is_omp else "Pi",
         updated_ts=calls[-1].ts if calls else st.st_mtime,
+        extra_tag="OMP" if is_omp else "",
     )
     return ParsedFileResult(
         platform="Pi",

@@ -16,11 +16,14 @@ from typing import Any
 
 from .models import HARNESS_REGISTRY, ParsedFileResult
 from .parsers import (
+    agy_file_stat_sig,
+    claude_config_roots,
     discover_agy_files,
     discover_claude_files,
     discover_codex_files,
     discover_pi_files,
     load_agy_titles,
+    load_claude_historical_daily_tokens,
     load_codex_historical_daily_tokens,
     load_codex_parent_edges,
     load_codex_titles,
@@ -29,6 +32,7 @@ from .parsers import (
     parse_claude_file,
     parse_codex_file,
     parse_pi_file,
+    pi_session_dirs,
 )
 from .parsers.antigravity import default_agy_root
 from .parsers.claude_code import default_claude_root
@@ -39,7 +43,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 
@@ -109,6 +113,7 @@ class TelemetryStore:
         self.t3_detected: bool = False
         self._aux_sig: tuple[tuple[str, int, int], ...] | None = None
         self._codex_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
+        self._claude_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._discovered_codex_paths: set[str] = set()
         self._init_db()
 
@@ -274,17 +279,18 @@ class TelemetryStore:
             self.t3_detected = t3_detected
 
             unreadable_pfs: set[str] = set()
-            agy_base = (self.agy_root or default_agy_root()) / "brain"
-            claude_base = (self.claude_root or default_claude_root()) / "projects"
+            agy_root_eff = self.agy_root or default_agy_root()
             codex_root = self.codex_root or default_codex_home()
-            pi_base = default_pi_sessions_dir(self.pi_root)
-            if self._root_unreadable(agy_base):
+            if self._root_unreadable(agy_root_eff / "brain") or self._root_unreadable(agy_root_eff / "conversations"):
                 unreadable_pfs.add("Antigravity")
-            if self._root_unreadable(claude_base):
+            if any(
+                self._root_unreadable(cr / "projects") or self._root_unreadable(cr / "transcripts")
+                for cr in claude_config_roots(self.claude_root)
+            ):
                 unreadable_pfs.add("Claude Code")
             if self._root_unreadable(codex_root / "sessions") or self._root_unreadable(codex_root / "archived_sessions"):
                 unreadable_pfs.add("Codex")
-            if self._root_unreadable(pi_base):
+            if any(self._root_unreadable(pd) for pd in pi_session_dirs(self.pi_root)):
                 unreadable_pfs.add("Pi")
 
             discovered: list[tuple[str, Path]] = []
@@ -310,13 +316,20 @@ class TelemetryStore:
                 to_parse: list[tuple[str, Path]] = []
                 for pf, path in discovered:
                     sp = str(path)
-                    try:
-                        st = path.stat()
-                    except OSError:
-                        continue
+                    if pf == "Antigravity":
+                        sig = agy_file_stat_sig(path)
+                        if sig is None:
+                            continue
+                        cur_mtime_ns, cur_size = sig
+                    else:
+                        try:
+                            st = path.stat()
+                        except OSError:
+                            continue
+                        cur_mtime_ns, cur_size = st.st_mtime_ns, st.st_size
                     current_paths.add(sp)
                     prev = existing.get(sp)
-                    if prev is None or prev[1] != st.st_mtime_ns or prev[2] != st.st_size:
+                    if prev is None or prev[1] != cur_mtime_ns or prev[2] != cur_size:
                         to_parse.append((pf, path))
 
                 removed = [
@@ -621,6 +634,25 @@ class TelemetryStore:
         )
         with self._lock:
             self._codex_hist_cache = (sig_key, res)
+        return res
+
+    def get_claude_historical_daily_tokens(self) -> dict[tuple[int, int, int], int]:
+        """Cached read of Claude Code `stats-cache.json` historical daily tokens (zero network)."""
+        sig_parts: list[Any] = [self.revision]
+        for cr in claude_config_roots(self.claude_root):
+            p = cr / "stats-cache.json"
+            try:
+                st = p.stat()
+                sig_parts.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig_parts.append((str(p), 0, 0))
+        sig_key = tuple(sig_parts)
+        with self._lock:
+            if self._claude_hist_cache is not None and self._claude_hist_cache[0] == sig_key:
+                return self._claude_hist_cache[1]
+        res = load_claude_historical_daily_tokens(root=self.claude_root)
+        with self._lock:
+            self._claude_hist_cache = (sig_key, res)
         return res
 
     def get_latest_codex_rate_limits(self, con: sqlite3.Connection | None = None) -> tuple[dict[str, Any] | None, float]:

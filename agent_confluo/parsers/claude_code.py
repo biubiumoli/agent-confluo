@@ -1,15 +1,20 @@
 """Strictly read-only parser for Claude Code local project logs.
 
 Reads ONLY:
-  - ~/.claude/projects/**/*.jsonl (respects $CLAUDE_CONFIG_DIR)
+  - ~/.claude/projects/**/*.jsonl & ~/.claude/transcripts/*.jsonl
+  - ~/.config/claude/projects/**/*.jsonl (XDG path; respects multi-path $CLAUDE_CONFIG_DIR)
+  - Optional ~/.claude/stats-cache.json (historical 52w heatmap beyond 30d transcript cleanup)
   - Optional ~/.claude/statusline*.json passive quota snapshot (ZERO API/keychain reads)
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+from collections import defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +44,8 @@ _CL_ANTH_ID_RE = re.compile(rb'"id"\s*:\s*"(msg_[^"]+)"')
 _CL_TOOL_USE_RE = re.compile(rb'"type"\s*:\s*"tool_use"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
 _CL_IS_META_RE = re.compile(rb'"isMeta"\s*:\s*true\b')
 _CL_API_ERR_RE = re.compile(rb'"isApiErrorMessage"\s*:\s*true\b')
+_CL_DUR_MS_RE = re.compile(rb'"durationMs"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+_CL_TOOL_RES_RE = re.compile(rb'"type"\s*:\s*"tool_result"')
 _CL_NOISE_BLOCK_RE = re.compile(
     r"<(?:local-command-caveat|local-command-stdout|local-command-stderr|"
     r"command-name|command-message|command-args|system-reminder|"
@@ -52,18 +59,113 @@ _CL_NOISE_BLOCK_RE = re.compile(
 def default_claude_root() -> Path:
     env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     if env_dir:
-        return Path(env_dir).expanduser()
+        first = env_dir.split(",")[0].strip()
+        if first:
+            return Path(first).expanduser()
     return Path.home() / ".claude"
 
 
+def claude_config_roots(root: Path | None = None) -> list[Path]:
+    """Return all Claude Code config directories (supports comma-separated `$CLAUDE_CONFIG_DIR` & XDG)."""
+    if root is not None:
+        return [root]
+    cands: list[Path] = []
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        for part in env_dir.split(","):
+            s = part.strip()
+            if s:
+                cands.append(Path(s).expanduser())
+    if not cands:
+        cands.append(Path.home() / ".claude")
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg and os.path.isabs(xdg):
+            cands.append(Path(xdg).expanduser() / "claude")
+        else:
+            cands.append(Path.home() / ".config" / "claude")
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in cands:
+        key = str(p.expanduser())
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def discover_claude_files(root: Path | None = None) -> list[Path]:
-    base = (root or default_claude_root()) / "projects"
-    if not base.is_dir() or base.is_symlink():
-        return []
-    try:
-        return sorted(p for p in base.rglob("*.jsonl") if is_safe_regular_file(p, root=base))
-    except OSError:
-        return []
+    files: list[Path] = []
+    seen_resolved: set[str] = set()
+    for cfg_root in claude_config_roots(root):
+        for sub, recursive in (("projects", True), ("transcripts", False)):
+            base = cfg_root / sub
+            if not base.is_dir() or base.is_symlink():
+                continue
+            try:
+                it = base.rglob("*.jsonl") if recursive else base.glob("*.jsonl")
+                for p in it:
+                    if not is_safe_regular_file(p, root=base):
+                        continue
+                    try:
+                        rk = str(p.resolve())
+                    except OSError:
+                        rk = str(p)
+                    if rk not in seen_resolved:
+                        seen_resolved.add(rk)
+                        files.append(p)
+            except OSError:
+                continue
+    return sorted(files)
+
+
+def load_claude_historical_daily_tokens(root: Path | None = None) -> dict[tuple[int, int, int], int]:
+    """Read historical daily token totals from Claude Code `stats-cache.json` (zero network).
+
+    Preserves 52-week heatmap activity for sessions older than Claude Code's 30-day
+    `cleanupPeriodDays` transcript pruning window.
+    """
+    daily: dict[tuple[int, int, int], int] = defaultdict(int)
+    for cfg_root in claude_config_roots(root):
+        sc_path = cfg_root / "stats-cache.json"
+        if not is_safe_regular_file(sc_path, root=cfg_root):
+            continue
+        try:
+            raw = json.loads(sc_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        entries = raw.get("dailyModelTokens")
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            d_str = item.get("date")
+            if not isinstance(d_str, str) or len(d_str) < 10:
+                continue
+            try:
+                d_obj = date.fromisoformat(d_str[:10])
+            except ValueError:
+                continue
+            tbm = item.get("tokensByModel")
+            if not isinstance(tbm, dict):
+                continue
+            day_sum = 0
+            for val in tbm.values():
+                if isinstance(val, dict):
+                    day_sum += (
+                        safe_int(val.get("inputTokens"))
+                        + safe_int(val.get("outputTokens"))
+                        + safe_int(val.get("cacheReadInputTokens"))
+                        + safe_int(val.get("cacheCreationInputTokens"))
+                    )
+                else:
+                    day_sum += safe_int(val)
+            if day_sum > 0:
+                dk = (d_obj.year, d_obj.month, d_obj.day)
+                daily[dk] = max(daily[dk], day_sum)
+    return dict(daily)
 
 
 def _extract_clean_user_prompt(content: Any) -> str:
@@ -138,6 +240,37 @@ def parse_claude_file(
     msg_order: list[str] = []
     msg_map: dict[str, dict[str, Any]] = {}
     fallback_idx = 0
+    turn_mids: list[str] = []
+    turn_has_tool = False
+
+    def _apply_turn_duration(dur_ms_val: object) -> None:
+        nonlocal turn_mids, turn_has_tool
+        if not turn_mids or dur_ms_val is None or isinstance(dur_ms_val, bool):
+            turn_mids = []
+            turn_has_tool = False
+            return
+        try:
+            dur_s = float(dur_ms_val) / 1000.0
+        except (TypeError, ValueError):
+            turn_mids = []
+            turn_has_tool = False
+            return
+        if not math.isfinite(dur_s) or not (0.1 <= dur_s <= 3600.0):
+            turn_mids = []
+            turn_has_tool = False
+            return
+        if len(turn_mids) == 1 and not turn_has_tool:
+            rec = msg_map.get(turn_mids[0])
+            if rec is not None and 0.35 <= dur_s <= 300.0:
+                rec["dur"] = round(dur_s, 3)
+        elif turn_has_tool:
+            known_llm = sum(float(msg_map[m]["dur"] or 0.0) for m in turn_mids if m in msg_map)
+            leftover = max(0.0, dur_s - known_llm)
+            last_rec = msg_map.get(turn_mids[-1])
+            if last_rec is not None and leftover > 0.1 and float(last_rec.get("tool_sec") or 0.0) == 0.0:
+                last_rec["tool_sec"] = min(300.0, round(leftover, 2))
+        turn_mids = []
+        turn_has_tool = False
 
     def _record_assistant(
         *,
@@ -152,11 +285,13 @@ def parse_claude_file(
         cmd: str,
         is_api_err: bool,
     ) -> None:
-        nonlocal fallback_idx, last_trigger_ts, pending_compaction
+        nonlocal fallback_idx, last_trigger_ts, pending_compaction, turn_has_tool
         if not raw_mid:
             fallback_idx += 1
             raw_mid = f"anon:{fallback_idx}"
         ts = ev_ts if ev_ts > 0 else st.st_mtime
+        if cmd != "final":
+            turn_has_tool = True
         if raw_mid not in msg_map:
             trig_ts = last_trigger_ts
             last_trigger_ts = 0.0
@@ -166,11 +301,13 @@ def parse_claude_file(
                 if 0.35 <= d_cand <= 180.0:
                     meas_dur = d_cand
             msg_order.append(raw_mid)
+            turn_mids.append(raw_mid)
             msg_map[raw_mid] = {
                 "raw_mid": raw_mid,
                 "ts": ts,
                 "trig_ts": trig_ts,
                 "dur": meas_dur,
+                "tool_sec": 0.0,
                 "model_raw": model_raw or "claude-sonnet-4-6",
                 "uncached": in_tok,
                 "c_read": c_read,
@@ -230,6 +367,11 @@ def parse_claude_file(
                         session_id = ov_sid
                 if et_b == b"user":
                     if not _CL_IS_META_RE.search(head):
+                        if _CL_TOOL_RES_RE.search(head):
+                            turn_has_tool = True
+                        else:
+                            turn_mids = []
+                            turn_has_tool = False
                         tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
                         if tsm:
                             ts_v = parse_ts(tsm.group(1).decode("utf-8", "ignore"))
@@ -240,6 +382,10 @@ def parse_claude_file(
                     if sm and sm.group(1) in (b"compact_boundary", b"microcompact_boundary"):
                         pending_compaction = True
                         checkpoint_count += 1
+                    elif sm and sm.group(1) == b"turn_duration":
+                        dm = _CL_DUR_MS_RE.search(head) or _CL_DUR_MS_RE.search(tail_bytes)
+                        if dm:
+                            _apply_turn_duration(dm.group(1).decode("utf-8", "ignore"))
                 elif et_b == b"assistant":
                     is_api_err = bool(_CL_API_ERR_RE.search(head) or _CL_API_ERR_RE.search(tail_bytes))
                     if is_api_err:
@@ -325,17 +471,28 @@ def parse_claude_file(
                 pending_compaction = True
                 checkpoint_count += 1
                 continue
+            if etype == "system" and subtype == "turn_duration":
+                _apply_turn_duration(obj.get("durationMs"))
+                continue
 
             if etype == "user":
                 if not obj.get("isMeta"):
+                    msg = obj.get("message")
+                    content_u = msg.get("content") if isinstance(msg, dict) else None
+                    is_tool_result_u = isinstance(content_u, list) and any(
+                        isinstance(blk, dict) and blk.get("type") == "tool_result" for blk in content_u
+                    )
+                    if is_tool_result_u:
+                        turn_has_tool = True
+                    else:
+                        turn_mids = []
+                        turn_has_tool = False
                     if ev_ts > 0:
                         last_trigger_ts = ev_ts
-                    if not first_user_prompt:
-                        msg = obj.get("message")
-                        if isinstance(msg, dict):
-                            cand = _extract_clean_user_prompt(msg.get("content"))
-                            if cand:
-                                first_user_prompt = cand
+                    if not first_user_prompt and isinstance(msg, dict):
+                        cand = _extract_clean_user_prompt(content_u)
+                        if cand:
+                            first_user_prompt = cand
                 continue
 
             is_api_err = bool(obj.get("isApiErrorMessage"))
@@ -416,8 +573,9 @@ def parse_claude_file(
                 cache_write_tokens=rec["c_write"],
                 output_tokens=rec["out"],
                 reasoning_tokens=rec["reas"],
-                duration_sec=round(dur_sec, 2) if dur_sec is not None else None,
+                duration_sec=round(dur_sec, 3) if dur_sec is not None else None,
                 ttft_sec=None,
+                tool_sec=round(float(rec.get("tool_sec") or 0.0), 2),
                 gap_sec=round(gap_sec, 1),
                 cmd=rec["cmd"],
                 is_error=rec["is_err"],
@@ -479,56 +637,56 @@ def _extract_quota_remaining_pct(win: dict[str, Any]) -> int | None:
 
 def load_claude_statusline_quota(root: Path | None = None, now_ts: float | None = None) -> QuotaColumn | None:
     """Read optional passive Claude Code statusLine quota snapshot from disk."""
-    base = root or default_claude_root()
-    for cand in (
-        base / "statusline_quota.json",
-        base / "quota_snapshot.json",
-    ):
-        if not is_safe_regular_file(cand, root=base):
-            continue
-        try:
-            raw = json.loads(cand.read_text(encoding="utf-8"))
-            rl = raw.get("rate_limits") if isinstance(raw, dict) else None
-            if not isinstance(rl, dict):
+    for base in claude_config_roots(root):
+        for cand in (
+            base / "statusline_quota.json",
+            base / "quota_snapshot.json",
+        ):
+            if not is_safe_regular_file(cand, root=base):
                 continue
-            w7 = rl.get("seven_day") or rl.get("weekly")
-            w5 = rl.get("five_hour")
-            w7_obj: QuotaWindow | None = None
-            w5_obj: QuotaWindow | None = None
-            if isinstance(w7, dict):
-                rem7 = _extract_quota_remaining_pct(w7)
-                if rem7 is not None:
-                    rts7 = parse_ts(w7.get("resets_at"))
-                    w7_obj = QuotaWindow(
-                        rem=rem7,
-                        est=rem7,
-                        reset=format_reset_countdown(rts7, rem7, now_ts=now_ts),
-                        reset_ts=rts7,
-                    )
-            if isinstance(w5, dict):
-                rem5 = _extract_quota_remaining_pct(w5)
-                if rem5 is not None:
-                    rts5 = parse_ts(w5.get("resets_at"))
-                    w5_obj = QuotaWindow(
-                        rem=rem5,
-                        est=rem5,
-                        reset=format_reset_countdown(rts5, rem5, now_ts=now_ts),
-                        reset_ts=rts5,
-                    )
-            if w7_obj is None and w5_obj is None:
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                rl = raw.get("rate_limits") if isinstance(raw, dict) else None
+                if not isinstance(rl, dict):
+                    continue
+                w7 = rl.get("seven_day") or rl.get("weekly")
+                w5 = rl.get("five_hour")
+                w7_obj: QuotaWindow | None = None
+                w5_obj: QuotaWindow | None = None
+                if isinstance(w7, dict):
+                    rem7 = _extract_quota_remaining_pct(w7)
+                    if rem7 is not None:
+                        rts7 = parse_ts(w7.get("resets_at"))
+                        w7_obj = QuotaWindow(
+                            rem=rem7,
+                            est=rem7,
+                            reset=format_reset_countdown(rts7, rem7, now_ts=now_ts),
+                            reset_ts=rts7,
+                        )
+                if isinstance(w5, dict):
+                    rem5 = _extract_quota_remaining_pct(w5)
+                    if rem5 is not None:
+                        rts5 = parse_ts(w5.get("resets_at"))
+                        w5_obj = QuotaWindow(
+                            rem=rem5,
+                            est=rem5,
+                            reset=format_reset_countdown(rts5, rem5, now_ts=now_ts),
+                            reset_ts=rts5,
+                        )
+                if w7_obj is None and w5_obj is None:
+                    continue
+                return QuotaColumn(
+                    id="claude-main",
+                    platform="Claude Code",
+                    label="Claude Code",
+                    plan=str(raw.get("plan") or "Claude"),
+                    source="被动快照：Claude Code 官方 statusLine 本地落盘（零网络）",
+                    w7d=w7_obj,
+                    w5h=w5_obj,
+                    can_sync=False,
+                    live_local=True,
+                    synced_ts=cand.stat().st_mtime,
+                )
+            except Exception:
                 continue
-            return QuotaColumn(
-                id="claude-main",
-                platform="Claude Code",
-                label="Claude Code",
-                plan=str(raw.get("plan") or "Claude"),
-                source="被动快照：Claude Code 官方 statusLine 本地落盘（零网络）",
-                w7d=w7_obj,
-                w5h=w5_obj,
-                can_sync=False,
-                live_local=True,
-                synced_ts=cand.stat().st_mtime,
-            )
-        except Exception:
-            continue
     return None

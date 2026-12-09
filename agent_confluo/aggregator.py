@@ -144,13 +144,17 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
 
     dur_f = float(dur)
     e2e = out / dur_f
-    if e2e > 450.0:
+    if e2e > 800.0:
         res = (0, 0, 0.0, None, 0.0)
         row["_tps"] = res
         return res
 
     vis_out = max(0, out - reas)
-    raw_dec = (dur_f - float(ttft)) if (has_native and ttft is not None and dur_f > float(ttft) + 0.15) else None
+    raw_dec: float | None = None
+    if has_native and ttft is not None and dur_f > float(ttft) + 0.15:
+        cand_dec = dur_f - float(ttft)
+        if (out / cand_dec) <= 1500.0:
+            raw_dec = cand_dec
     res = (vis_out, out, dur_f, raw_dec, round(e2e, 1))
     row["_tps"] = res
     return res
@@ -290,7 +294,7 @@ def estimate_ttft_otps(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     for r in rows:
         d = r.get("duration_sec")
         o = int(r.get("output_tokens") or 0)
-        if d is not None and 1.0 <= float(d) <= 180.0 and o >= 20 and (o / float(d)) <= 450.0:
+        if d is not None and 1.0 <= float(d) <= 180.0 and o >= 20 and (o / float(d)) <= 800.0:
             pts.append((o, float(d)))
     if len(pts) < 20:
         return None
@@ -315,7 +319,7 @@ def estimate_ttft_otps(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not slopes:
         return None
     slope = statistics.median(slopes)
-    if slope <= 1.0 / 450.0 or slope >= 1.0 / 5.0:
+    if slope <= 1.0 / 1200.0 or slope >= 1.0 / 5.0:
         return None
 
     ttft = statistics.median(d - slope * o for o, d in bins)
@@ -391,25 +395,22 @@ def _compute_bucket_otps(
 
     tot_tok = 0.0
     tot_dec = 0.0
-    has_native = False
-    has_est = False
+    est_tok = 0.0
     for key, items in bm.items():
         nat = [(to, rd) for _, to, _, rd in items if rd is not None and rd > 0]
         if nat:
-            has_native = True
             tot_tok += sum(x[0] for x in nat)
             tot_dec += sum(x[1] for x in nat)
             continue
         bfit = estimate_ttft_otps([x[0] for x in items]) if (allow_local_fit and len(items) >= 20) else None
         if bfit is not None:
-            has_est = True
             m_tok = sum(x[1] for x in items)
             tot_tok += m_tok
+            est_tok += m_tok
             tot_dec += m_tok / float(bfit["otps"])
             continue
         wfit = fit_map.get(key)
         if wfit is not None:
-            has_est = True
             f_otps = float(wfit["otps"])
             f_ttft = float(wfit["ttft"])
             for _, to, d, _ in items:
@@ -420,6 +421,7 @@ def _compute_bucket_otps(
                     raw_d = d - f_ttft
                     dec_i = max(base_dec * 0.65, min(base_dec * 1.65, raw_d)) if raw_d >= 0.3 else base_dec
                 tot_tok += to
+                est_tok += to
                 tot_dec += dec_i
 
     if tot_dec <= 0:
@@ -429,7 +431,8 @@ def _compute_bucket_otps(
         e2e_val = round(tot_e2e_tok / tot_e2e_dur, 1)
         if otps_val < e2e_val:
             otps_val = e2e_val
-    return otps_val, has_est
+    is_est = est_tok > 0 and (tot_tok <= 0 or (est_tok / tot_tok) >= 0.10)
+    return otps_val, is_est
 
 
 def _build_annual_activity(
@@ -483,7 +486,7 @@ def _build_annual_activity(
         if dt <= today:
             by_day_pf[(dt.year, dt.month, dt.day)][r["platform"]] += int(r["tot"] or 0)
 
-    # Merge pruned historical Codex threads from state_5.sqlite (zero source side effects) when viewing all/native
+    # Merge pruned historical Codex threads (state_5.sqlite) & Claude Code history (stats-cache.json) when viewing all/native
     has_pruned_history = False
     if client_filter != "t3":
         hist_daily = store.get_codex_historical_daily_tokens(codex_sids)
@@ -491,6 +494,16 @@ def _build_annual_activity(
             if tok > 0:
                 by_day_pf[day_key]["Codex"] += tok
                 has_pruned_history = True
+        existing_claude_days = {
+            dk for dk, pf_map in by_day_pf.items() if pf_map.get("Claude Code", 0) > 0
+        }
+        claude_hist = store.get_claude_historical_daily_tokens()
+        for day_key, tok in claude_hist.items():
+            if day_key not in existing_claude_days and tok > 0:
+                d_cand = date(day_key[0], day_key[1], day_key[2])
+                if grid_start <= d_cand <= today:
+                    by_day_pf[day_key]["Claude Code"] += tok
+                    has_pruned_history = True
 
     act_days: list[dict[str, Any]] = []
     month_cols: list[dict[str, Any]] = []
@@ -628,28 +641,27 @@ def _build_turn_list(
         t_ttft_est = False
         t_raw_est = False
 
-        if t_ttft is None and rt is None and d_meas > 0 and out_t > 0:
+        has_native_row = bool(r.get("has_native_timing"))
+        if not has_native_row and t_ttft is None and rt is None and d_meas > 0 and out_t > 0:
             mfit = fmap.get((str(r["platform"]), str(r["model_display"]))) or fmap.get(("*", "*"))
             if mfit:
                 fit_otps = float(mfit["otps"])
                 fit_ttft = float(mfit["ttft"])
-                est_dec = out_t / fit_otps
-                if d_meas > est_dec + 0.3:
+                est_dec = max(0.15, out_t / fit_otps)
+                if d_meas > est_dec + 0.15:
                     t_ttft = round(d_meas - est_dec, 2)
-                    rt = round(fit_otps, 1)
+                    rt = round(max(et, out_t / max(0.15, d_meas - t_ttft)), 1)
                 else:
-                    t_ttft = round(max(0.2, min(fit_ttft * 0.25, d_meas * 0.15)), 2)
-                    rt = round(out_t / max(0.2, d_meas - t_ttft), 1)
+                    ttft_share = max(0.05, min(0.50, fit_ttft / max(0.2, fit_ttft + est_dec)))
+                    t_ttft = round(max(0.10, min(fit_ttft, d_meas * ttft_share)), 2)
+                    rt = round(max(et, out_t / max(0.15, d_meas - t_ttft)), 1)
                 t_ttft_est = True
                 t_raw_est = True
 
         tool_s = round(float(r["tool_sec"] or 0.0), 2)
         has_dur = d_meas > 0
         if has_dur:
-            p_s = round(min(d_meas * 0.85, float(t_ttft)), 2) if t_ttft is not None else 0.0
-            if t_ttft_est and t_ttft is not None and p_s < float(t_ttft):
-                t_ttft = p_s
-                rt = round(max(et, out_t / max(0.2, d_meas - t_ttft)), 1)
+            p_s = round(min(d_meas, max(0.0, float(t_ttft))), 2) if t_ttft is not None else 0.0
             rem_s = max(0.0, d_meas - p_s)
             r_frac = (reas_t / max(1, out_t)) if out_t > 0 else 0.0
             r_s = round(rem_s * min(0.95, r_frac), 2)
@@ -873,7 +885,7 @@ def build_live_snapshot(
         for key, mrows in all_mod_groups_for_fit.items():
             fit = estimate_ttft_otps(mrows)
             mod_fit_cache[key] = fit
-            if fit is None and rng in ("1h", "1d"):
+            if fit is None and rng in ("1h", "today", "1d"):
                 missing_fit_keys.append(key)
         if missing_fit_keys:
             cut30 = now - 30 * 86400
@@ -898,15 +910,16 @@ def build_live_snapshot(
         scoped_fit_pairs = [(k, mod_fit_cache[k]) for k in scoped_mod_keys if mod_fit_cache.get(k) is not None]
         scoped_fits = [f for _, f in scoped_fit_pairs]
         raw_breakdown = ""
-        if raw_avg is None and scoped_fits:
-            # True time-weighted OTPS across models (consistent with bucketed series & heatmap)
-            tw_otps, tw_est = _compute_bucket_otps(scoped_rows, mod_fit_cache, allow_local_fit=False)
-            if tw_otps is not None:
-                raw_avg = tw_otps
-                raw_est = tw_est
-            else:
-                raw_est = True
-                raw_avg = round(sum(f["otps"] * f["n"] for f in scoped_fits) / sum(f["n"] for f in scoped_fits), 1)
+        tw_otps, tw_est = _compute_bucket_otps(scoped_rows, mod_fit_cache, allow_local_fit=False)
+        if tw_otps is not None:
+            raw_avg = tw_otps
+            raw_est = tw_est
+            raw_sub_txt = f"E2E {e2e_avg:.1f}"
+            if raw_est and scoped_fit_pairs:
+                raw_breakdown = " · ".join(f"{k[1]} 估{f['otps']:.1f} (r={f['r']})" for k, f in scoped_fit_pairs)
+        elif raw_avg is None and scoped_fits:
+            raw_est = True
+            raw_avg = round(sum(f["otps"] * f["n"] for f in scoped_fits) / sum(f["n"] for f in scoped_fits), 1)
             raw_sub_txt = f"E2E {e2e_avg:.1f}"
             raw_breakdown = " · ".join(f"{k[1]} 估{f['otps']:.1f} (r={f['r']})" for k, f in scoped_fit_pairs)
         elif raw_avg is None:
@@ -1032,14 +1045,13 @@ def build_live_snapshot(
                 h_ttft = f"估{est_t:.2f}s"
             else:
                 h_ttft = "N/A"
-            if h_raw is None and h_fits:
-                h_tw_otps, h_tw_est = _compute_bucket_otps(h_rows, mod_fit_cache, allow_local_fit=False)
-                if h_tw_otps is not None:
-                    h_raw = h_tw_otps
-                    h_raw_est = h_tw_est
-                else:
-                    h_raw_est = True
-                    h_raw = round(sum(f["otps"] * f["n"] for f in h_fits) / sum(f["n"] for f in h_fits), 1)
+            h_tw_otps, h_tw_est = _compute_bucket_otps(h_rows, mod_fit_cache, allow_local_fit=False)
+            if h_tw_otps is not None:
+                h_raw = h_tw_otps
+                h_raw_est = h_tw_est
+            elif h_raw is None and h_fits:
+                h_raw_est = True
+                h_raw = round(sum(f["otps"] * f["n"] for f in h_fits) / sum(f["n"] for f in h_fits), 1)
             if h_raw is not None and h_e2e > 0 and h_raw < h_e2e:
                 h_raw = h_e2e
             h_raw_lbl = "N/A" if h_raw is None else (f"估{h_raw:.1f}" if h_raw_est else f"{h_raw:.1f}")

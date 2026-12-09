@@ -44,6 +44,7 @@ _B_PTYPE_RE = re.compile(rb'"payload"\s*:\s*\{[^}]{0,256}"type"\s*:\s*"([^"]+)"'
 _NEEDLES = (
     b'"token_usage_record"',
     b'"token_count"',
+    b'"item_completed"',
     b'"session_meta"',
     b'"turn_context"',
     b'"task_started"',
@@ -296,8 +297,10 @@ def parse_codex_file(
     last_event_ts = 0.0
     last_call_ts = 0.0
     tc_last_call_ts = 0.0
+    pending_first_stream_ts = 0.0
     tool_starts: dict[str, float] = {}
     tool_stack: list[float] = []
+    seen_tool_ids: set[str] = set()
     pending_tool_sec = 0.0
     pending_cmd = "exec"
     pending_retry = False
@@ -353,7 +356,10 @@ def parse_codex_file(
                                     start_ts = tool_stack.pop()
                                 if start_ts > 0 and ts_val >= start_ts:
                                     pending_tool_sec += min(120.0, ts_val - start_ts)
+                                if tc_id:
+                                    seen_tool_ids.add(tc_id)
                                 last_event_ts = ts_val
+                                pending_first_stream_ts = 0.0
                 continue
 
             if not any(n in raw_line for n in _NEEDLES):
@@ -452,7 +458,10 @@ def parse_codex_file(
                             start_ts = tool_stack.pop()
                         if start_ts > 0 and ts >= start_ts:
                             pending_tool_sec += min(120.0, ts - start_ts)
+                        if tc_id:
+                            seen_tool_ids.add(tc_id)
                         last_event_ts = ts
+                        pending_first_stream_ts = 0.0
                 continue
 
             if etype == "event_msg":
@@ -460,6 +469,31 @@ def parse_codex_file(
                 if pt == "task_started":
                     if ts > 0:
                         last_event_ts = ts
+                    pending_first_stream_ts = 0.0
+                    continue
+                if pt == "item_completed":
+                    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+                    itype = str(item.get("type") or "")
+                    s_ts = parse_ts(payload.get("started_at_ms") or item.get("started_at_ms"))
+                    e_ts = parse_ts(payload.get("completed_at_ms") or item.get("completed_at_ms"))
+                    if itype == "UserMessage":
+                        u_ts = e_ts or ts
+                        if u_ts > 0:
+                            last_event_ts = u_ts
+                        pending_first_stream_ts = 0.0
+                    elif itype in ("Reasoning", "AgentMessage"):
+                        if s_ts > 0 and (pending_first_stream_ts == 0.0 or s_ts < pending_first_stream_ts):
+                            pending_first_stream_ts = s_ts
+                    elif itype in ("McpToolCall", "CommandExecution", "FileChange", "WebSearch"):
+                        it_id = str(item.get("id") or "")
+                        if s_ts > 0 and e_ts >= s_ts and (not it_id or it_id not in seen_tool_ids):
+                            pending_tool_sec += min(120.0, e_ts - s_ts)
+                            if it_id:
+                                seen_tool_ids.add(it_id)
+                        t_end = e_ts or ts
+                        if t_end > last_event_ts:
+                            last_event_ts = t_end
+                        pending_first_stream_ts = 0.0
                     continue
                 if pt == "turn_aborted":
                     error_count += 1
@@ -467,6 +501,7 @@ def parse_codex_file(
                     tc_pending_retry = True
                     if ts > 0:
                         last_event_ts = ts
+                    pending_first_stream_ts = 0.0
                     continue
                 if pt == "context_compacted":
                     if not pending_compaction:
@@ -551,10 +586,19 @@ def parse_codex_file(
 
                 call_ts = ts if ts > 0 else st.st_mtime
                 dur_sec: float | None = None
+                ttft_sec: float | None = None
+                has_native_timing = False
                 if last_event_ts > 0 and call_ts > last_event_ts:
                     delta = call_ts - last_event_ts
-                    if 0.4 <= delta <= 180.0 and (out_tok / delta) <= 450.0:
-                        dur_sec = delta
+                    if 0.35 <= delta <= 300.0 and (out_tok / delta) <= 800.0:
+                        dur_sec = round(delta, 3)
+                        if pending_first_stream_ts > last_event_ts:
+                            cand_ttft = pending_first_stream_ts - last_event_ts
+                            cand_dec = delta - cand_ttft
+                            if 0.05 <= cand_ttft <= 120.0 and cand_dec >= 0.15 and (out_tok / cand_dec) <= 1000.0:
+                                ttft_sec = round(cand_ttft, 3)
+                                has_native_timing = True
+                pending_first_stream_ts = 0.0
 
                 gap_sec = 0.0
                 if last_call_ts > 0 and call_ts > last_call_ts:
@@ -582,14 +626,14 @@ def parse_codex_file(
                         output_tokens=out_tok,
                         reasoning_tokens=reas_tok,
                         duration_sec=dur_sec,
-                        ttft_sec=None,
+                        ttft_sec=ttft_sec,
                         tool_sec=round(pending_tool_sec, 2),
                         gap_sec=round(gap_sec, 1),
                         cmd=pending_cmd,
                         is_error=False,
                         is_retry=pending_retry,
                         is_compaction=is_compaction,
-                        has_native_timing=False,
+                        has_native_timing=has_native_timing,
                         turn_index=turn_idx,
                     )
                 )

@@ -1986,6 +1986,414 @@ class TestParsersAndReconciliation(unittest.TestCase):
             today_slice = json.loads(entries["snap:today|all|all||"][0].decode("utf-8"))
             self.assertEqual(today_slice["meta"]["cloud"]["syncedAt"], meta["syncedAt"])
 
+    def test_native_db_timings_and_all_platform_parser_upgrades(self) -> None:
+        """Verify Antigravity native DB timings, 85%-clamp removal, Pi/OMP, Claude Code, and Codex item_completed."""
+        import os
+        import sqlite3
+        from datetime import datetime, timedelta
+        from unittest.mock import patch
+
+        from agent_confluo.aggregator import _build_turn_list
+        from agent_confluo.parsers.antigravity import discover_agy_files
+        from agent_confluo.parsers.claude_code import discover_claude_files, load_claude_historical_daily_tokens
+        from agent_confluo.parsers.pi_agent import discover_pi_files
+
+        def _pb_varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def _pb_fld_varint(fn: int, v: int) -> bytes:
+            return _pb_varint((fn << 3) | 0) + _pb_varint(v)
+
+        def _pb_fld_bytes(fn: int, data: bytes) -> bytes:
+            return _pb_varint((fn << 3) | 2) + _pb_varint(len(data)) + data
+
+        def _pb_duration(sec: int, nanos: int) -> bytes:
+            b = b""
+            if sec:
+                b += _pb_fld_varint(1, sec)
+            if nanos:
+                b += _pb_fld_varint(2, nanos)
+            return b
+
+        def _pb_gen_meta(
+            *,
+            uncached_in: int,
+            cache_read: int,
+            out_tok: int,
+            thinking_tok: int,
+            ttft_s: float,
+            stream_s: float,
+            model: str,
+            last_step_idx: int,
+        ) -> bytes:
+            usage_b = (
+                _pb_fld_varint(2, uncached_in)
+                + _pb_fld_varint(3, out_tok)
+                + (_pb_fld_varint(5, cache_read) if cache_read else b"")
+                + (_pb_fld_varint(9, thinking_tok) if thinking_tok else b"")
+                + _pb_fld_varint(10, max(0, out_tok - thinking_tok))
+            )
+            t_sec = int(ttft_s)
+            t_ns = int(round((ttft_s - t_sec) * 1e9))
+            s_sec = int(stream_s)
+            s_ns = int(round((stream_s - s_sec) * 1e9))
+            kv_b = _pb_fld_bytes(1, b"last_step_index") + _pb_fld_bytes(2, str(last_step_idx).encode())
+            chat_b = (
+                _pb_fld_bytes(4, usage_b)
+                + _pb_fld_bytes(11, _pb_duration(t_sec, t_ns))
+                + _pb_fld_bytes(12, _pb_duration(s_sec, s_ns))
+                + _pb_fld_bytes(19, model.encode())
+                + _pb_fld_bytes(20, kv_b)
+            )
+            return _pb_fld_bytes(1, chat_b)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+            t0 = now - 600.0
+
+            # 1. Antigravity: transcript.jsonl enriched by sibling conversations/<cid>.db + standalone CLI .db
+            agy_root = root / "agy"
+            cid = "11111111-2222-3333-4444-555555555555"
+            tr_path = agy_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            tr_path.parent.mkdir(parents=True)
+            tr_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "created_at": _iso(t0), "content": "Test AGY native DB"}),
+                        # Turn 1: TTFT=10.0s, stream=1.2s (TTFT is 89.3% > 85% — MUST NOT be clamped!)
+                        json.dumps({
+                            "type": "PLANNER_RESPONSE",
+                            "step_index": 1,
+                            "created_at": _iso(t0 + 1),
+                            "model": "gemini-4-neon-xhigh",
+                            "input_tokens": 2000,
+                            "cache_read_tokens": 20000,
+                            "output_tokens": 300,
+                            "thinking": "short summary",
+                        }),
+                        # Turn 2: single-chunk buffered tool call (stream=0.004s < 0.15s) -> exact E2E kept, TTFT/OTPS not polluted!
+                        json.dumps({
+                            "type": "PLANNER_RESPONSE",
+                            "step_index": 5,
+                            "created_at": _iso(t0 + 30),
+                            "model": "gemini-4-neon-xhigh",
+                            "input_tokens": 1500,
+                            "cache_read_tokens": 22000,
+                            "output_tokens": 600,
+                            "tool_calls": [{"name": "run_command"}],
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            conv_dir = agy_root / "conversations"
+            conv_dir.mkdir(parents=True)
+            db_path = conv_dir / f"{cid}.db"
+            con = sqlite3.connect(str(db_path))
+            con.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0)")
+            con.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
+                (0, _pb_gen_meta(uncached_in=2000, cache_read=20000, out_tok=300, thinking_tok=180, ttft_s=10.0, stream_s=1.2, model="gemini-4-neon", last_step_idx=0)),
+            )
+            con.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
+                (1, _pb_gen_meta(uncached_in=1500, cache_read=22000, out_tok=600, thinking_tok=20, ttft_s=12.0, stream_s=0.004, model="gemini-4-neon", last_step_idx=4)),
+            )
+            con.commit()
+            con.close()
+
+            # Standalone DB-only conversation (no brain/*/transcript.jsonl)
+            db_only_cid = "aaaa1111-bbbb-2222-cccc-333333333333"
+            db_only_path = conv_dir / f"{db_only_cid}.db"
+            con2 = sqlite3.connect(str(db_only_path))
+            con2.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0)")
+            con2.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB)")
+            step_ts_blob = _pb_fld_bytes(1, _pb_duration(int(t0 + 60), 0))
+            con2.execute("INSERT INTO steps (idx, step_type, metadata) VALUES (?, ?, ?)", (1, 15, step_ts_blob))
+            con2.execute(
+                "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
+                (0, _pb_gen_meta(uncached_in=1000, cache_read=5000, out_tok=400, thinking_tok=250, ttft_s=2.0, stream_s=2.0, model="gemini-4-neon", last_step_idx=0)),
+            )
+            con2.commit()
+            con2.close()
+
+            agy_files = discover_agy_files(agy_root)
+            self.assertEqual(len(agy_files), 2)
+
+            # 2. Pi (official durationMs + non-assistant usage entries) + Oh My Pi (native ttft & duration)
+            pi_root = root / "pi"
+            pi_sess = pi_root / "sessions" / "proj-x"
+            pi_sess.mkdir(parents=True)
+            (pi_sess / "pi-native.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session", "id": "pi-up-1", "cwd": "/tmp/proj-x"}),
+                        json.dumps({"type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet-4-6"}),
+                        json.dumps({"type": "message", "id": "u1", "timestamp": _iso(t0 + 10), "message": {"role": "user", "content": "Hello Pi"}}),
+                        json.dumps({
+                            "type": "message",
+                            "id": "a1",
+                            "timestamp": _iso(t0 + 18),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "anthropic",
+                                "model": "claude-sonnet-4-6",
+                                "responseModel": "claude-sonnet-4-6",
+                                "usage": {"input": 500, "cacheRead": 4000, "cacheWrite": 0, "output": 300, "cost": {"total": 0.01}},
+                                "durationMs": 4500,
+                                "timestamp": int((t0 + 13.5) * 1000),
+                            },
+                        }),
+                        # Non-assistant billable records: usage, compaction.usage, branch_summary.usage, toolResult.usage
+                        json.dumps({"type": "usage", "id": "us1", "kind": "cache_warm", "timestamp": _iso(t0 + 20), "provider": "anthropic", "model": "claude-sonnet-4-6", "usage": {"input": 100, "cacheRead": 4000, "output": 20, "cost": {"total": 0.002}}}),
+                        json.dumps({"type": "compaction", "id": "cp1", "timestamp": _iso(t0 + 25), "usage": {"input": 800, "output": 150, "cost": {"total": 0.005}}}),
+                        json.dumps({"type": "branch_summary", "id": "bs1", "timestamp": _iso(t0 + 30), "usage": {"input": 400, "output": 80, "cost": {"total": 0.003}}}),
+                        json.dumps({"type": "message", "id": "tr1", "timestamp": _iso(t0 + 35), "message": {"role": "toolResult", "toolName": "web_search", "isError": False, "durationMs": 1200, "usage": {"input": 200, "output": 50, "cost": {"total": 0.001}}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Oh My Pi session with native ttft & duration & model_usage
+            omp_sess = root / "omp_home" / "agent" / "sessions" / "proj-omp"
+            omp_sess.mkdir(parents=True)
+            (omp_sess / "omp-sess.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session", "id": "omp-up-1", "cwd": "/tmp/proj-omp"}),
+                        json.dumps({
+                            "type": "message",
+                            "id": "oa1",
+                            "timestamp": _iso(t0 + 50),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "openai",
+                                "model": "gpt-5.4",
+                                "usage": {"input": 600, "cacheRead": 5000, "output": 500, "cost": {"total": 0.02}},
+                                "duration": 6000,
+                                "ttft": 1000,
+                                "completedAt": int((t0 + 50) * 1000),
+                            },
+                        }),
+                        json.dumps({
+                            "type": "model_usage",
+                            "id": "omu1",
+                            "purpose": "title",
+                            "timestamp": _iso(t0 + 55),
+                            "provider": "openai",
+                            "model": "gpt-5.4",
+                            "duration": 2000,
+                            "ttft": 500,
+                            "usage": {"input": 300, "output": 150, "cost": {"total": 0.004}},
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(pi_root), "OMP_HOME": str(root / "omp_home")}, clear=False):
+                discovered_pi = discover_pi_files()
+                self.assertEqual(len(discovered_pi), 2)
+            omp_parsed = parse_pi_file(omp_sess / "omp-sess.jsonl")
+            self.assertEqual(len(omp_parsed.calls), 2)
+            self.assertTrue(omp_parsed.calls[0].has_native_timing)
+            self.assertAlmostEqual(omp_parsed.calls[0].ttft_sec or 0.0, 1.0, places=2)
+            self.assertAlmostEqual(omp_parsed.calls[0].duration_sec or 0.0, 6.0, places=2)
+            self.assertTrue(omp_parsed.calls[1].has_native_timing)
+            self.assertEqual(omp_parsed.calls[1].cmd, "title")
+
+            # 3. Claude Code: turn_duration + transcripts/ + multi-path CLAUDE_CONFIG_DIR + stats-cache.json
+            cl_root = root / "claude_a"
+            cl_proj = cl_root / "projects" / "myproj"
+            cl_proj.mkdir(parents=True)
+            cl_trans = cl_root / "transcripts"
+            cl_trans.mkdir(parents=True)
+            (cl_proj / "cl-sess-1.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 100), "message": {"role": "user", "content": "Explain design"}}),
+                        json.dumps({"type": "assistant", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 105), "message": {"id": "cm1", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 500, "cache_read_input_tokens": 6000, "output_tokens": 250}, "content": [{"type": "text", "text": "Here is the design."}]}}),
+                        json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 4200, "timestamp": _iso(t0 + 105)}),
+                        # Multi-step tool turn: tool_result user line continues same turn, turn_duration attributes leftover to tool_sec
+                        json.dumps({"type": "user", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 120), "message": {"role": "user", "content": "Run grep"}}),
+                        json.dumps({"type": "assistant", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 123), "message": {"id": "cm2", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 200, "cache_read_input_tokens": 6200, "output_tokens": 80}, "content": [{"type": "tool_use", "name": "Grep"}]}}),
+                        json.dumps({"type": "user", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 127), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "match"}]}}),
+                        json.dumps({"type": "assistant", "sessionId": "cl-sess-1", "timestamp": _iso(t0 + 130), "message": {"id": "cm3", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 300, "cache_read_input_tokens": 6500, "output_tokens": 120}, "content": [{"type": "text", "text": "Found it"}]}}),
+                        json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 10000, "timestamp": _iso(t0 + 130)}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cl_root_b = root / "claude_b"
+            (cl_root_b / "projects" / "other").mkdir(parents=True)
+            (cl_root_b / "projects" / "other" / "cl-sess-2.jsonl").write_text(
+                json.dumps({"type": "assistant", "sessionId": "cl-sess-2", "timestamp": _iso(t0 + 140), "message": {"id": "cb1", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 100, "output_tokens": 50}}}) + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": f"{cl_root}, {cl_root_b}"}, clear=False):
+                self.assertEqual(len(discover_claude_files()), 2)
+
+            # stats-cache.json historical day (45 days ago -> included) + today (already in JSONL -> NOT double-counted!)
+            old_day = (datetime.fromtimestamp(now).astimezone().date() - timedelta(days=45))
+            today_d = datetime.fromtimestamp(now).astimezone().date()
+            (cl_root / "stats-cache.json").write_text(
+                json.dumps({
+                    "dailyModelTokens": [
+                        {"date": old_day.isoformat(), "tokensByModel": {"claude-sonnet-4-6": {"inputTokens": 100000, "outputTokens": 50000, "cacheReadInputTokens": 850000, "cacheCreationInputTokens": 0}}},
+                        {"date": today_d.isoformat(), "tokensByModel": {"claude-sonnet-4-6": 9999999}},
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            cl_hist = load_claude_historical_daily_tokens(cl_root)
+            self.assertEqual(cl_hist[(old_day.year, old_day.month, old_day.day)], 1_000_000)
+
+            # 4. Codex: item_completed (UserMessage -> Reasoning -> AgentMessage -> token_usage_record + McpToolCall)
+            cdx_root = root / "codex"
+            cdx_sess = cdx_root / "sessions" / "2026" / "12" / "09"
+            cdx_sess.mkdir(parents=True)
+            u_ms = int(t0 + 200) * 1000
+            r_start_ms = u_ms + 2000  # 2.0s TTFT
+            a_end_ms = r_start_ms + 10000  # 10.0s decode -> 500 tok / 10.0s = 50.0 t/s OTPS
+            (cdx_sess / "rollout-item-comp.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": _iso(t0 + 199), "type": "session_meta", "payload": {"id": "cdx-ic-1"}}),
+                        json.dumps({"timestamp": _iso(t0 + 199.5), "type": "turn_context", "payload": {"model": "gpt-5.4", "effort": "high"}}),
+                        json.dumps({"timestamp": _iso(u_ms / 1000.0), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": u_ms, "completed_at_ms": u_ms, "item": {"type": "UserMessage", "id": "u1"}}}),
+                        json.dumps({"timestamp": _iso((r_start_ms + 50) / 1000.0), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": r_start_ms, "completed_at_ms": r_start_ms + 50, "item": {"type": "Reasoning", "id": "rs1"}}}),
+                        json.dumps({"timestamp": _iso(a_end_ms / 1000.0), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": r_start_ms + 100, "completed_at_ms": a_end_ms, "item": {"type": "AgentMessage", "id": "am1"}}}),
+                        json.dumps({"timestamp": _iso(a_end_ms / 1000.0), "type": "token_usage_record", "payload": {"response_id": "resp-ic-1", "usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 500, "reasoning_output_tokens": 100}}}),
+                        json.dumps({"timestamp": _iso((a_end_ms + 1500) / 1000.0), "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": a_end_ms + 200, "completed_at_ms": a_end_ms + 1500, "item": {"type": "McpToolCall", "id": "mcp1"}}}),
+                        json.dumps({"timestamp": _iso((a_end_ms + 4500) / 1000.0), "type": "token_usage_record", "payload": {"response_id": "resp-ic-2", "usage": {"input_tokens": 11000, "cached_input_tokens": 9000, "output_tokens": 120, "reasoning_output_tokens": 0}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=agy_root,
+                codex_root=cdx_root,
+                claude_root=cl_root,
+                pi_root=pi_root,
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="1h", pf="all", now_ts=now)
+
+            # Verify Antigravity native timing (TTFT=10.0s & 2.0s -> NO "估" prefix; thinking_tokens=180 & 250 exact!)
+            agy_h = next(h for h in snap["harnesses"] if h["id"] == "Antigravity")
+            self.assertFalse(agy_h["rawEst"])
+            self.assertNotIn("估", agy_h["ttftStr"])
+            self.assertEqual(agy_h["calls"], 3)  # 2 from transcript+db + 1 standalone db
+            # Native OTPS = (300 + 400) / (1.2 + 2.0) = 700 / 3.2 = 218.8 t/s (degenerate 0.004s call excluded!)
+            self.assertAlmostEqual(agy_h["raw"], 218.8, delta=0.2)
+
+            # Verify >85% native TTFT (10.0s out of 11.2s = 89.3%) is NOT clamped in turn breakdown!
+            agy_sess = next(s for s in snap["sessions"] if s["rawId"] == cid)
+            t1_ui = agy_sess["turns"][0]
+            self.assertFalse(t1_ui["ttftEst"])
+            self.assertAlmostEqual(t1_ui["ttft"], 10.0, places=2)
+            self.assertAlmostEqual(t1_ui["p"], 10.0, places=2)
+            self.assertAlmostEqual(t1_ui["raw"], 250.0, delta=0.5)
+            self.assertEqual(t1_ui["reas"], 180)
+            # Degenerate single-chunk buffered call keeps exact duration & E2E, does NOT fabricate fake OTPS!
+            t2_ui = agy_sess["turns"][1]
+            self.assertAlmostEqual(t2_ui["durSec"], 12.004, delta=0.02)
+            self.assertEqual(t2_ui["ttft"], "-")
+            self.assertEqual(t2_ui["raw"], "-")
+
+            # Verify Codex item_completed native TTFT=2.0s & OTPS=50.0 t/s (NO "估") and McpToolCall tool_sec=1.3s!
+            cdx_h = next(h for h in snap["harnesses"] if h["id"] == "Codex")
+            self.assertFalse(cdx_h["rawEst"])
+            self.assertEqual(cdx_h["ttftStr"], "2.00s")
+            self.assertAlmostEqual(cdx_h["raw"], 50.0, delta=0.2)
+            cdx_sess = next(s for s in snap["sessions"] if s["pf"] == "Codex")
+            self.assertAlmostEqual(cdx_sess["turns"][1]["t"], 1.3, delta=0.05)
+
+            # Verify Pi captured all 5 billable entries (assistant + usage + compaction + branch_summary + toolResult) & durationMs
+            pi_h = next(h for h in snap["harnesses"] if h["id"] == "Pi")
+            self.assertEqual(pi_h["calls"], 5)
+            pi_sess = next(s for s in snap["sessions"] if s["pf"] == "Pi")
+            self.assertAlmostEqual(pi_sess["turns"][0]["durSec"], 4.5, delta=0.05)
+
+            # Verify Claude Code turn_duration (4.2s single-step, 4.0s leftover tool_sec on multi-step) & stats-cache backfill
+            cl_sess = next(s for s in snap["sessions"] if s["pf"] == "Claude Code")
+            self.assertAlmostEqual(cl_sess["turns"][0]["durSec"], 4.2, delta=0.05)
+            self.assertAlmostEqual(cl_sess["turns"][2]["t"], 4.0, delta=0.2)
+            self.assertTrue(snap["meta"]["hasPrunedHistory"])
+            old_day_entry = next(d for d in snap["actDays"] if d["iso"] == old_day.isoformat())
+            self.assertAlmostEqual(old_day_entry["byPf"]["Claude Code"], 1.0, places=3)
+            # Today's Claude Code activity MUST come strictly from JSONL (~0.02M), NOT double-counted with 9.99M from stats-cache!
+            today_entry = next(d for d in snap["actDays"] if d["iso"] == today_d.isoformat())
+            self.assertLess(today_entry["byPf"]["Claude Code"], 0.1)
+
+            # Verify non-native regression-estimated short-output turn is NOT clamped to 85%
+            est_turns, _ = _build_turn_list(
+                [
+                    {
+                        "platform": "Claude Code",
+                        "model_display": "Claude Sonnet 4.6",
+                        "turn_index": 1,
+                        "ts": t0,
+                        "total_input": 10000,
+                        "uncached_input": 1000,
+                        "cache_read": 9000,
+                        "output_tokens": 50,
+                        "reasoning_tokens": 0,
+                        "duration_sec": 10.0,
+                        "ttft_sec": None,
+                        "tool_sec": 0.0,
+                        "gap_sec": 0.0,
+                        "cmd": "final",
+                        "cost_usd": 0.01,
+                        "is_error": 0,
+                        "is_retry": 0,
+                        "is_compaction": 0,
+                        "has_native_timing": 0,
+                    }
+                ],
+                now,
+                fit_map={("Claude Code", "Claude Sonnet 4.6"): {"ttft": 6.0, "otps": 100.0, "r": 0.95, "n": 40}},
+            )
+            # 50 tok / 100 t/s = 0.5s decode -> TTFT = 9.5s (95% > 85%, NOT clamped!), OTPS = 100.0 t/s!
+            self.assertTrue(est_turns[0]["ttftEst"])
+            self.assertAlmostEqual(est_turns[0]["ttft"], 9.5, places=2)
+            self.assertAlmostEqual(est_turns[0]["p"], 9.5, places=2)
+            self.assertAlmostEqual(est_turns[0]["raw"], 100.0, delta=0.5)
+
+            # Verify incremental sync picks up an update to conversations/<cid>.db even if transcript.jsonl is untouched!
+            con_u = sqlite3.connect(str(db_path))
+            con_u.execute(
+                "UPDATE gen_metadata SET data = ? WHERE idx = 0",
+                (_pb_gen_meta(uncached_in=2000, cache_read=20000, out_tok=300, thinking_tok=210, ttft_s=5.0, stream_s=1.5, model="gemini-4-neon", last_step_idx=0),),
+            )
+            con_u.commit()
+            con_u.close()
+            # Ensure mtime moves visibly on fast filesystems
+            cur_st = db_path.stat()
+            os.utime(db_path, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns + 5_000_000_000))
+            sync_res2 = store.sync()
+            self.assertGreaterEqual(sync_res2["parsedFiles"], 1)
+            snap2 = build_live_snapshot(store, rng="1h", pf="Antigravity", now_ts=now)
+            agy_sess2 = next(s for s in snap2["sessions"] if s["rawId"] == cid)
+            self.assertAlmostEqual(agy_sess2["turns"][0]["ttft"], 5.0, places=2)
+            self.assertEqual(agy_sess2["turns"][0]["reas"], 210)
+
 
 if __name__ == "__main__":
     unittest.main()

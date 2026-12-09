@@ -208,24 +208,69 @@ def open_third_party_sqlite_ro(
 
     Opening a WAL-mode SQLite file directly (even with `?mode=ro`) allows SQLite to
     create `-shm` sidecars or contend for locks in the third-party app's directory.
-    Instead, we stream-copy the DB file (and optional `-wal` sidecar) read-only into a
-    private `0o700` temporary directory, open that isolated snapshot with
-    `PRAGMA query_only=ON`, and delete the temporary copy on exit.
+    - When the DB is quiescent (no non-empty `-wal`/`-journal` sidecar and mtime >= 2s ago),
+      we open it zero-copy via `?mode=ro&immutable=1` + `PRAGMA query_only=ON` (0 locks,
+      0 sidecars created, works even for multi-hundred-MB historical DBs in <1ms).
+    - Otherwise (active DB or WAL present), we stream-copy the DB file (and optional `-wal`)
+      read-only into a private `0o700` temp dir, open with `PRAGMA query_only=ON`, and delete on exit.
     """
     if not is_safe_regular_file(db_path, root=root):
         yield None
         return
     try:
-        sz = db_path.stat().st_size
-        if sz <= 0 or sz > max_bytes:
+        st = db_path.stat()
+        sz = st.st_size
+        if sz <= 0:
             yield None
             return
     except OSError:
         yield None
         return
 
+    src_wal = db_path.with_name(f"{db_path.name}-wal")
+    src_journal = db_path.with_name(f"{db_path.name}-journal")
+    has_active_sidecar = False
+    for sc in (src_wal, src_journal):
+        try:
+            if sc.exists() and sc.stat().st_size > 0:
+                has_active_sidecar = True
+                break
+        except OSError:
+            has_active_sidecar = True
+            break
+
     con: sqlite3.Connection | None = None
     yielded = False
+    # Zero-copy immutable fast path for quiescent, already-checkpointed DBs (zero locks / zero -shm!)
+    if not has_active_sidecar and (time.time() - st.st_mtime) >= 2.0:
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                yielded = True
+                yield con
+                return
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
+        except Exception:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
+            if yielded:
+                return
+
+    if sz > max_bytes:
+        yield None
+        return
+
     try:
         with tempfile.TemporaryDirectory(prefix="confluo-ro-") as tmp_dir:
             try:
@@ -234,7 +279,6 @@ def open_third_party_sqlite_ro(
                 pass
             dst_db = Path(tmp_dir) / db_path.name
             shutil.copyfile(db_path, dst_db)
-            src_wal = db_path.with_name(f"{db_path.name}-wal")
             if is_safe_regular_file(src_wal, root=root):
                 try:
                     if src_wal.stat().st_size <= max_bytes:

@@ -6186,8 +6186,9 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagEst],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>Native Timing Sources (Unmarked · Measured)</strong>: Reads native millisecond <code>TTFT</code> and <code>stream_duration</code> (plus native thinking tokens) directly from Antigravity <code>conversations/*.db</code> (unencrypted SQLite snapshot), Codex <code>item_completed</code> first-output timestamps, and Oh My Pi (<code>~/.omp/agent/sessions/</code>) <code>ttft</code> / <code>duration</code>; also uses official Pi <code>durationMs</code> and Claude Code <code>turn_duration</code>.</div>
           <div>• <strong>P50 / P95 Percentiles</strong>: Because LLM latency is right-skewed, the dashboard computes both median (<strong>P50</strong>) and tail (<strong>P95</strong>) turn duration and native TTFT (hover cards or model rows to inspect).</div>
-          <div>• <strong>Robust Linear Regression (marked <code>~</code>)</strong>: When local logs lack native first-token timestamps, output lengths are binned and fitted with <strong>Theil-Sen robust regression</strong> (<code>T ≈ TTFT + Output / OTPS</code>). Estimates appear only when <code>n ≥ 20</code>, output span <code>≥ 150 tok</code>, and <code>r ≥ 0.80</code> (dashed lines); otherwise <code>N/A</code> is shown honestly.</div>
+          <div>• <strong>Robust Linear Regression (marked <code>~</code>)</strong>: When local logs lack native first-token timestamps (e.g. Claude Code, older Codex rollouts, or standard Pi), output lengths are binned and fitted with <strong>Theil-Sen robust regression</strong> (<code>T ≈ TTFT + Output / OTPS</code>). Estimates appear only when <code>n ≥ 20</code>, output span <code>≥ 150 tok</code>, and <code>r ≥ 0.80</code> (dashed lines); otherwise <code>N/A</code> is shown honestly.</div>
           ${fitTableHtml}
         </div>`
     },
@@ -6245,8 +6246,9 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagEst],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>原生耗时与首字埋点（无「估」前缀 · 原盘实测）</strong>：直接从 Antigravity <code>conversations/*.db</code>（未加密本地 SQLite 只读快照）读取毫秒级原生 <code>TTFT</code>、<code>stream_duration</code> 与思维链 Token 数；支持 Codex 新版 <code>item_completed</code> 首包时间、Oh My Pi（<code>~/.omp/agent/sessions/</code>）原生 <code>ttft</code> / <code>duration</code>，以及官方 Pi <code>durationMs</code> 与 Claude Code <code>turn_duration</code>。</div>
           <div>• <strong>P50 / P95 分位数（OTel / Vertex AI / 7 大可观测平台共识）</strong>：LLM 延迟天然右偏（偶尔长思考或排队会拉歪均值），看板对实测单轮耗时与原生 TTFT 同步计算 <strong>P50（中位数）</strong> 与 <strong>P95（长尾）</strong>，悬停卡片/模型行可见。</div>
-          <div>• <strong>无原生首字埋点时的线性回归估算（标 <code>估</code>）</strong>：当本地日志未记录 SSE 首包时间戳时，按输出长度分 4–8 桶取中位数做 <strong>Theil-Sen 稳健回归</strong>（<code>T ≈ TTFT + Output / OTPS</code>）。仅当样本 <code>n ≥ 20</code>、输出跨度 <code>≥ 150 tok</code>、线性相关系数 <code>r ≥ 0.80</code> 时输出 <strong>估</strong> 值（曲线以<strong>虚线</strong>区分），否则如实标 <code>N/A</code>；全局多模型汇总统一按时间加权。</div>
+          <div>• <strong>无原生首字埋点时的线性回归估算（标 <code>估</code>）</strong>：当本地日志未记录首包时间（如 Claude Code、旧版 Codex 或标准版 Pi）时，按输出长度分 4–8 桶取中位数做 <strong>Theil-Sen 稳健回归</strong>（<code>T ≈ TTFT + Output / OTPS</code>）。仅当样本 <code>n ≥ 20</code>、输出跨度 <code>≥ 150 tok</code>、线性相关系数 <code>r ≥ 0.80</code> 时输出 <strong>估</strong> 值（曲线以<strong>虚线</strong>区分），否则如实标 <code>N/A</code>；全局多模型汇总统一按时间加权。</div>
           ${fitTableHtml}
         </div>`
     },

@@ -1,8 +1,10 @@
-"""Strictly read-only parser for Antigravity local telemetry & official CLI quota.
+"""Strictly read-only parser for Antigravity local logs, native DB timings & official CLI quota.
 
 Reads ONLY:
   - ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl
-  - ~/.gemini/antigravity/conversation_summaries.db (?mode=ro)
+  - ~/.gemini/antigravity/conversations/*.db (isolated temp snapshot, PRAGMA query_only=ON)
+  - ~/.gemini/antigravity-cli/conversations/*.db (isolated temp snapshot, PRAGMA query_only=ON)
+  - ~/.gemini/antigravity/conversation_summaries.db (isolated temp snapshot, PRAGMA query_only=ON)
   - Official `agy usage --json` ONLY when explicitly requested or past cooldown
     (ZERO background timers, ZERO credential/auth/keychain file access).
 """
@@ -10,6 +12,7 @@ Reads ONLY:
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -30,6 +33,288 @@ from .common import (
     safe_int,
 )
 
+_MAX_VALID_TS = 4_102_444_800.0
+_MAX_NATIVE_DECODE_TPS = 1500.0
+_MIN_NATIVE_STREAM_SEC = 0.15
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """Decode an unsigned Protobuf base-128 varint with strict bounds checking."""
+    res = 0
+    shift = 0
+    n = len(buf)
+    while pos < n and shift <= 63:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    raise ValueError("invalid or truncated protobuf varint")
+
+
+def _pb_iter_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+    """Decode top-level fields of a raw Protobuf wire message safely (stdlib-only)."""
+    pos = 0
+    n = len(buf)
+    out: list[tuple[int, int, int | bytes]] = []
+    while pos < n:
+        tag, pos = _pb_read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 7
+        if field_num <= 0:
+            raise ValueError("invalid protobuf field number")
+        if wire_type == 0:
+            val, pos = _pb_read_varint(buf, pos)
+            out.append((field_num, 0, val))
+        elif wire_type == 1:
+            if pos + 8 > n:
+                raise ValueError("truncated fixed64")
+            out.append((field_num, 1, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            ln, pos = _pb_read_varint(buf, pos)
+            if ln < 0 or pos + ln > n:
+                raise ValueError("truncated length-delimited field")
+            out.append((field_num, 2, buf[pos : pos + ln]))
+            pos += ln
+        elif wire_type == 5:
+            if pos + 4 > n:
+                raise ValueError("truncated fixed32")
+            out.append((field_num, 5, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type}")
+    return out
+
+
+def _pb_to_signed64(v: int) -> int:
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def _pb_decode_duration_sec(buf: bytes) -> float | None:
+    """Decode a `google.protobuf.Duration` message into non-negative seconds."""
+    try:
+        sec = 0
+        nanos = 0
+        for fn, wt, v in _pb_iter_fields(buf):
+            if wt != 0 or not isinstance(v, int):
+                continue
+            if fn == 1:
+                sec = _pb_to_signed64(v)
+            elif fn == 2:
+                nanos = _pb_to_signed64(v)
+        val = sec + nanos / 1_000_000_000.0
+        if not math.isfinite(val) or val < 0.0:
+            return None
+        return val
+    except ValueError:
+        return None
+
+
+def _pb_decode_timestamp_sec(buf: bytes) -> float:
+    """Decode a `google.protobuf.Timestamp` message into finite UTC epoch seconds."""
+    try:
+        sec = 0
+        nanos = 0
+        for fn, wt, v in _pb_iter_fields(buf):
+            if wt != 0 or not isinstance(v, int):
+                continue
+            if fn == 1:
+                sec = _pb_to_signed64(v)
+            elif fn == 2:
+                nanos = _pb_to_signed64(v)
+        val = sec + nanos / 1_000_000_000.0
+        if math.isfinite(val) and 0.0 < val <= _MAX_VALID_TS:
+            return val
+        return 0.0
+    except ValueError:
+        return 0.0
+
+
+def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
+    """Decode one `gen_metadata.data` Protobuf BLOB (unencrypted wire serialization).
+
+    Known Antigravity `gen_metadata` wire layout:
+      - field 1 (message): chat generation metadata container
+        - subfield 4 (message): token usage (2=uncached_in, 3=out, 5=cache_read, 9=thinking, 10=visible)
+        - subfield 11 (Duration): native TTFT
+        - subfield 12 (Duration): native streaming decode duration
+        - subfield 19 (string): served model identifier
+        - subfield 20 (map<string,string>): metadata tags incl. `last_step_index`, `request_id`
+    """
+    if not blob:
+        return None
+    try:
+        top = _pb_iter_fields(blob)
+    except ValueError:
+        return None
+
+    for fn, wt, val in top:
+        if fn != 1 or wt != 2 or not isinstance(val, bytes):
+            continue
+        try:
+            sub = _pb_iter_fields(val)
+        except ValueError:
+            return None
+        rec: dict[str, Any] = {
+            "uncached_in": 0,
+            "cache_read": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "visible_tokens": 0,
+            "ttft_sec": None,
+            "stream_sec": None,
+            "model": "",
+            "last_step_index": None,
+            "request_id": "",
+        }
+        for sfn, swt, sv in sub:
+            if swt != 2 or not isinstance(sv, bytes):
+                continue
+            if sfn == 4:
+                try:
+                    for ufn, uwt, uv in _pb_iter_fields(sv):
+                        if uwt != 0 or not isinstance(uv, int):
+                            continue
+                        if ufn == 2:
+                            rec["uncached_in"] = max(0, uv)
+                        elif ufn == 3:
+                            rec["output_tokens"] = max(0, uv)
+                        elif ufn == 5:
+                            rec["cache_read"] = max(0, uv)
+                        elif ufn == 9:
+                            rec["thinking_tokens"] = max(0, uv)
+                        elif ufn == 10:
+                            rec["visible_tokens"] = max(0, uv)
+                except ValueError:
+                    pass
+            elif sfn == 11:
+                rec["ttft_sec"] = _pb_decode_duration_sec(sv)
+            elif sfn == 12:
+                rec["stream_sec"] = _pb_decode_duration_sec(sv)
+            elif sfn == 19:
+                rec["model"] = sv.decode("utf-8", errors="ignore").strip()
+            elif sfn == 20:
+                try:
+                    k_str = ""
+                    v_str = ""
+                    for kfn, kwt, kv in _pb_iter_fields(sv):
+                        if kwt == 2 and isinstance(kv, bytes):
+                            if kfn == 1:
+                                k_str = kv.decode("utf-8", errors="ignore")
+                            elif kfn == 2:
+                                v_str = kv.decode("utf-8", errors="ignore")
+                    if k_str == "last_step_index" and v_str.isdigit():
+                        rec["last_step_index"] = int(v_str)
+                    elif k_str == "request_id" and v_str:
+                        rec["request_id"] = v_str
+                except ValueError:
+                    pass
+        if (
+            rec["ttft_sec"] is not None
+            or rec["stream_sec"] is not None
+            or rec["output_tokens"] > 0
+            or rec["uncached_in"] > 0
+            or rec["cache_read"] > 0
+        ):
+            return rec
+    return None
+
+
+def _load_conv_db_metadata(
+    db_path: Path,
+    *,
+    root: Path | None = None,
+    include_step_ts: bool = False,
+) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], dict[int, float]]:
+    """Read native `gen_metadata` (and optional `steps` timestamps) via isolated read-only snapshot."""
+    by_step: dict[int, dict[str, Any]] = {}
+    ordered: list[dict[str, Any]] = []
+    step_ts: dict[int, float] = {}
+    if not is_safe_regular_file(db_path, root=root):
+        return by_step, ordered, step_ts
+    try:
+        with open_third_party_sqlite_ro(db_path, root=root, max_bytes=256 * 1024 * 1024) as con:
+            if con is None:
+                return by_step, ordered, step_ts
+            try:
+                rows = con.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
+            except sqlite3.OperationalError:
+                return by_step, ordered, step_ts
+            for idx, blob in rows:
+                if not isinstance(blob, (bytes, bytearray)):
+                    continue
+                rec = _decode_gen_metadata_blob(bytes(blob))
+                if rec is None:
+                    continue
+                rec["gm_idx"] = safe_int(idx)
+                ordered.append(rec)
+                lsi = rec.get("last_step_index")
+                if isinstance(lsi, int) and lsi >= 0:
+                    # Antigravity records the step index immediately preceding the PLANNER_RESPONSE step
+                    by_step[lsi + 1] = rec
+            if include_step_ts:
+                try:
+                    for sidx, smeta in con.execute("SELECT idx, metadata FROM steps"):
+                        if not isinstance(smeta, (bytes, bytearray)):
+                            continue
+                        try:
+                            for fn, wt, val in _pb_iter_fields(bytes(smeta)):
+                                if fn == 1 and wt == 2 and isinstance(val, bytes):
+                                    ts_v = _pb_decode_timestamp_sec(val)
+                                    if ts_v > 0:
+                                        step_ts[safe_int(sidx)] = ts_v
+                                    break
+                        except ValueError:
+                            continue
+                except sqlite3.OperationalError:
+                    pass
+    except Exception:
+        return {}, [], {}
+    return by_step, ordered, step_ts
+
+
+def _conv_db_for_transcript(file_path: Path) -> tuple[Path | None, Path | None]:
+    """Return `(conv_db_path, conv_dir)` for a `brain/<cid>/.system_generated/logs/transcript.jsonl`."""
+    try:
+        cid = file_path.parents[2].name
+        agy_root = file_path.parents[4]
+    except IndexError:
+        return None, None
+    conv_dir = agy_root / "conversations"
+    cand = conv_dir / f"{cid}.db"
+    if is_safe_regular_file(cand, root=conv_dir):
+        return cand, conv_dir
+    return None, None
+
+
+def agy_file_stat_sig(file_path: Path) -> tuple[int, int] | None:
+    """Return combined `(mtime_ns, size_bytes)` incorporating sibling conversation `.db` & `-wal`."""
+    try:
+        st = file_path.stat()
+    except OSError:
+        return None
+    mtime_ns = st.st_mtime_ns
+    size_bytes = st.st_size
+    extras: list[Path] = []
+    if file_path.suffix == ".db":
+        extras.append(file_path.with_name(f"{file_path.name}-wal"))
+    else:
+        conv_db, _ = _conv_db_for_transcript(file_path)
+        if conv_db is not None:
+            extras.append(conv_db)
+            extras.append(conv_db.with_name(f"{conv_db.name}-wal"))
+    for xp in extras:
+        try:
+            xst = xp.stat()
+            if xst.st_mtime_ns > mtime_ns:
+                mtime_ns = xst.st_mtime_ns
+            size_bytes += xst.st_size
+        except OSError:
+            continue
+    return mtime_ns, size_bytes
+
 
 def default_agy_root() -> Path:
     env_dir = os.environ.get("ANTIGRAVITY_HOME")
@@ -38,20 +323,46 @@ def default_agy_root() -> Path:
     return Path.home() / ".gemini" / "antigravity"
 
 
+def default_agy_cli_root() -> Path:
+    env_dir = os.environ.get("GEMINI_CLI_HOME")
+    if env_dir:
+        return Path(env_dir).expanduser() / "antigravity-cli"
+    return Path.home() / ".gemini" / "antigravity-cli"
+
+
 def discover_agy_files(root: Path | None = None) -> list[Path]:
-    base = (root or default_agy_root()) / "brain"
-    if not base.is_dir() or base.is_symlink():
-        return []
+    agy_root = root or default_agy_root()
+    base = agy_root / "brain"
     files: list[Path] = []
-    try:
-        for entry in base.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            cand = entry / ".system_generated" / "logs" / "transcript.jsonl"
-            if is_safe_regular_file(cand, root=base):
-                files.append(cand)
-    except OSError:
-        return []
+    seen_cids: set[str] = set()
+    if base.is_dir() and not base.is_symlink():
+        try:
+            for entry in base.iterdir():
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                cand = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                if is_safe_regular_file(cand, root=base):
+                    files.append(cand)
+                    seen_cids.add(entry.name)
+        except OSError:
+            pass
+
+    # Standalone conversation DBs without a brain/transcript.jsonl (e.g. Antigravity CLI or DB-only sessions)
+    conv_dirs: list[Path] = [agy_root / "conversations"]
+    if root is None:
+        conv_dirs.append(default_agy_cli_root() / "conversations")
+    for cdir in conv_dirs:
+        if not cdir.is_dir() or cdir.is_symlink():
+            continue
+        try:
+            for dbp in sorted(cdir.glob("*.db")):
+                if dbp.stem in seen_cids:
+                    continue
+                if is_safe_regular_file(dbp, root=cdir):
+                    files.append(dbp)
+                    seen_cids.add(dbp.stem)
+        except OSError:
+            continue
     return sorted(files)
 
 
@@ -97,12 +408,143 @@ def load_agy_titles(root: Path | None = None) -> dict[str, dict[str, str]]:
     return out
 
 
+def _apply_native_gen_metadata(ev: CallEvent, gm: dict[str, Any]) -> None:
+    """Enrich a CallEvent in-place with native millisecond timing & thinking tokens from `gen_metadata`."""
+    thinking = safe_int(gm.get("thinking_tokens"))
+    if thinking > 0 and ev.output_tokens > 0:
+        ev.reasoning_tokens = min(ev.output_tokens, thinking)
+
+    ttft_s = gm.get("ttft_sec")
+    stream_s = gm.get("stream_sec")
+    if ttft_s is None or stream_s is None:
+        return
+    total_s = float(ttft_s) + float(stream_s)
+    if not (0.05 <= total_s <= 600.0):
+        return
+    ev.duration_sec = round(total_s, 3)
+    ev.has_native_timing = True
+    if (
+        float(stream_s) >= _MIN_NATIVE_STREAM_SEC
+        and float(ttft_s) >= 0.01
+        and (ev.output_tokens <= 0 or (ev.output_tokens / float(stream_s)) <= _MAX_NATIVE_DECODE_TPS)
+    ):
+        ev.ttft_sec = round(float(ttft_s), 3)
+    else:
+        # Degenerate single-chunk buffered response (e.g. tool call JSON emitted in 1 chunk):
+        # keep exact native E2E duration, avoid polluting TTFT/OTPS with single-chunk spikes.
+        ev.ttft_sec = None
+
+
+def _parse_agy_standalone_db(
+    file_path: Path,
+    titles_map: dict[str, dict[str, str]] | None = None,
+    t3_sessions: dict[str, str] | None = None,
+) -> ParsedFileResult:
+    """Parse a standalone Antigravity conversation `.db` (e.g. Antigravity CLI) with zero side effects."""
+    sig = agy_file_stat_sig(file_path)
+    if sig is None:
+        return ParsedFileResult(platform="Antigravity", file_path=str(file_path), mtime_ns=0, size_bytes=0, io_error=True)
+    eff_mtime_ns, eff_size = sig
+    fallback_ts = eff_mtime_ns / 1_000_000_000.0
+    session_id = file_path.stem
+    t3_map = t3_sessions or {}
+    client = "t3" if session_id.lower() in t3_map else "native"
+    meta_info = (titles_map or {}).get(session_id, {})
+
+    _, ordered, step_ts = _load_conv_db_metadata(file_path, root=file_path.parent, include_step_ts=True)
+    calls: list[CallEvent] = []
+    prev_end_ts = 0.0
+    for turn_idx, gm in enumerate(ordered, start=1):
+        uncached_in = safe_int(gm.get("uncached_in"))
+        cache_read = safe_int(gm.get("cache_read"))
+        out_tok = safe_int(gm.get("output_tokens"))
+        if uncached_in == 0 and cache_read == 0 and out_tok == 0:
+            continue
+        lsi = gm.get("last_step_index")
+        step_key = (lsi + 1) if isinstance(lsi, int) else gm.get("gm_idx", turn_idx)
+        ev_ts = 0.0
+        if isinstance(lsi, int):
+            ev_ts = step_ts.get(lsi + 1) or step_ts.get(lsi) or 0.0
+        if ev_ts <= 0.0:
+            ev_ts = fallback_ts
+
+        model_raw = str(gm.get("model") or "gemini-4-neon")
+        model_disp, model_sub = format_model_label(model_raw, platform="Antigravity")
+        gap_sec = 0.0
+        if prev_end_ts > 0.0 and ev_ts > prev_end_ts:
+            gap_sec = min(604800.0, ev_ts - prev_end_ts)
+
+        ev = CallEvent(
+            platform="Antigravity",
+            session_id=session_id,
+            call_id=f"{session_id}:db:{step_key}:{turn_idx}",
+            ts=ev_ts,
+            model_raw=model_raw,
+            model_display=model_disp,
+            model_sub=model_sub,
+            client=client,
+            uncached_input=uncached_in,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=0,
+            output_tokens=out_tok,
+            reasoning_tokens=min(out_tok, safe_int(gm.get("thinking_tokens"))),
+            duration_sec=None,
+            ttft_sec=None,
+            tool_sec=0.0,
+            gap_sec=round(gap_sec, 1),
+            cmd="step",
+            is_error=False,
+            is_retry=False,
+            is_compaction=False,
+            has_native_timing=False,
+            turn_index=turn_idx,
+        )
+        _apply_native_gen_metadata(ev, gm)
+        calls.append(ev)
+        prev_end_ts = ev_ts + (ev.duration_sec or 0.0)
+
+    is_cli = "antigravity-cli" in file_path.parts
+    originator = "Antigravity CLI" if is_cli else "Antigravity"
+    raw_title = meta_info.get("title") or t3_map.get(session_id.lower()) or meta_info.get("preview") or ""
+    final_title = clean_title(
+        raw_title,
+        fallback=f"{'AGY CLI' if is_cli else 'AGY'} 会话 {session_id[:8]}",
+    )
+    updated_ts = calls[-1].ts if calls else fallback_ts
+    parent_id = meta_info.get("parent_id", "")
+    role_label = (meta_info.get("agent_name") or "子代理") if parent_id else ""
+    extra_tag = role_label or ("CLI" if is_cli else "")
+    session = SessionMeta(
+        platform="Antigravity",
+        session_id=session_id,
+        title=final_title,
+        client=client,
+        source_path=str(file_path),
+        cwd=meta_info.get("workspace", ""),
+        originator=originator,
+        updated_ts=updated_ts,
+        extra_tag=extra_tag,
+        parent_session_id=parent_id,
+        role_label=role_label,
+    )
+    return ParsedFileResult(
+        platform="Antigravity",
+        file_path=str(file_path),
+        mtime_ns=eff_mtime_ns,
+        size_bytes=eff_size,
+        session=session,
+        calls=calls,
+        error_count=0,
+        checkpoint_count=0,
+    )
+
+
 def parse_agy_file(
     file_path: Path,
     titles_map: dict[str, dict[str, str]] | None = None,
     t3_sessions: dict[str, str] | None = None,
 ) -> ParsedFileResult:
-    """Parse one Antigravity transcript.jsonl into normalized CallEvents.
+    """Parse one Antigravity transcript.jsonl (enriched with native conversations/*.db) or standalone .db.
 
     Token accounting invariant for Antigravity:
       - `input_tokens` is UNCACHED input ONLY.
@@ -110,6 +552,13 @@ def parse_agy_file(
       - `total_input = input_tokens + cache_read_tokens`.
       - `output_tokens` is output (incl. thinking).
     """
+    if file_path.suffix == ".db":
+        return _parse_agy_standalone_db(file_path, titles_map=titles_map, t3_sessions=t3_sessions)
+
+    sig = agy_file_stat_sig(file_path)
+    if sig is None:
+        return ParsedFileResult(platform="Antigravity", file_path=str(file_path), mtime_ns=0, size_bytes=0, io_error=True)
+    eff_mtime_ns, eff_size = sig
     try:
         st = file_path.stat()
     except OSError:
@@ -135,6 +584,7 @@ def parse_agy_file(
     _LARGE_LINE = 262_144
 
     calls: list[CallEvent] = []
+    call_step_indices: list[int | None] = []
     error_count = 0
     checkpoint_count = 0
     prev_planner_end_ts = 0.0
@@ -177,7 +627,7 @@ def parse_agy_file(
                                 pending_gen["max_comp_ts"] = nts
                                 if 1.0 <= delta <= 180.0:
                                     out_t = pending_gen["out_tok"]
-                                    if not (delta < 2.0 and out_t > 600) and (out_t / delta) <= 450.0:
+                                    if not (delta < 2.0 and out_t > 600) and (out_t / delta) <= 800.0:
                                         pending_gen["call"].duration_sec = delta
                         for m_ts in _b_completed_re.findall(head):
                             cts = parse_ts(m_ts.decode("utf-8", "ignore"))
@@ -212,7 +662,7 @@ def parse_agy_file(
                             pending_gen["max_comp_ts"] = nts
                             if 1.0 <= delta <= 180.0:
                                 out_t = pending_gen["out_tok"]
-                                if not (delta < 2.0 and out_t > 600) and (out_t / delta) <= 450.0:
+                                if not (delta < 2.0 and out_t > 600) and (out_t / delta) <= 800.0:
                                     pending_gen["call"].duration_sec = delta
                     gcontent = str(obj.get("content") or "")[:256]
                     for m_ts in _completed_re.findall(gcontent):
@@ -295,6 +745,7 @@ def parse_agy_file(
             pending_error = False
 
             raw_step_idx = obj.get("step_index")
+            step_idx_int = safe_int(raw_step_idx, default=-1)
             step_key = raw_step_idx if raw_step_idx is not None else turn_idx
             call_id = f"{session_id}:{step_key}:{turn_idx}"
             ev = CallEvent(
@@ -323,6 +774,7 @@ def parse_agy_file(
                 turn_index=turn_idx,
             )
             calls.append(ev)
+            call_step_indices.append(step_idx_int if step_idx_int >= 0 else None)
             if has_native_timing:
                 if ts > 0:
                     prev_planner_end_ts = ts + (dur_sec if dur_sec is not None else 0.0)
@@ -340,10 +792,48 @@ def parse_agy_file(
         return ParsedFileResult(
             platform="Antigravity",
             file_path=str(file_path),
-            mtime_ns=st.st_mtime_ns,
-            size_bytes=st.st_size,
+            mtime_ns=eff_mtime_ns,
+            size_bytes=eff_size,
             io_error=True,
         )
+
+    # Enrich with native millisecond TTFT, stream_duration, and thinking tokens from sibling conversations/<cid>.db
+    if calls:
+        conv_db, conv_dir = _conv_db_for_transcript(file_path)
+        if conv_db is not None:
+            by_step, ordered, _ = _load_conv_db_metadata(conv_db, root=conv_dir, include_step_ts=False)
+            if by_step or ordered:
+                used_gm: set[int] = set()
+                unmatched_idx: list[int] = []
+                for ci, ev in enumerate(calls):
+                    si = call_step_indices[ci]
+                    gm = by_step.get(si) if si is not None else None
+                    if gm is not None and gm["gm_idx"] not in used_gm:
+                        _apply_native_gen_metadata(ev, gm)
+                        used_gm.add(gm["gm_idx"])
+                    else:
+                        unmatched_idx.append(ci)
+                if unmatched_idx and ordered:
+                    # Fallback monotonic match by exact token fingerprint (uncached_in, cache_read, output)
+                    gm_ptr = 0
+                    n_ord = len(ordered)
+                    for ci in unmatched_idx:
+                        ev = calls[ci]
+                        while gm_ptr < n_ord and ordered[gm_ptr]["gm_idx"] in used_gm:
+                            gm_ptr += 1
+                        for probe in range(gm_ptr, min(n_ord, gm_ptr + 12)):
+                            cand = ordered[probe]
+                            if cand["gm_idx"] in used_gm:
+                                continue
+                            if (
+                                cand["output_tokens"] == ev.output_tokens
+                                and cand["uncached_in"] == ev.uncached_input
+                                and cand["cache_read"] == ev.cache_read_tokens
+                            ):
+                                _apply_native_gen_metadata(ev, cand)
+                                used_gm.add(cand["gm_idx"])
+                                gm_ptr = probe + 1
+                                break
 
     final_title = clean_title(
         title or meta_info.get("preview") or first_user_text,
@@ -369,8 +859,8 @@ def parse_agy_file(
     return ParsedFileResult(
         platform="Antigravity",
         file_path=str(file_path),
-        mtime_ns=st.st_mtime_ns,
-        size_bytes=st.st_size,
+        mtime_ns=eff_mtime_ns,
+        size_bytes=eff_size,
         session=session,
         calls=calls,
         error_count=error_count,
