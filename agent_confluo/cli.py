@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import threading
@@ -21,16 +22,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="Agent Confluo — local-first, read-only usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi & T3 Code).",
         epilog=(
             "Optional background auto-start service (off by default):\n"
-            "  confluo service install [--port 7890] [--host 127.0.0.1] [--themes-dir DIR]\n"
+            "  confluo service install [--port 7890] [--host 127.0.0.1] [--cache-dir DIR] [--themes-dir DIR]\n"
             "  confluo service status | restart | uninstall"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--port", type=int, default=7890, help="Local loopback port (default: 7890)")
+    p.add_argument(
+        "--port",
+        type=int,
+        default=7890,
+        help="Local loopback port (default: 7890; auto-switches to a free port on conflict, or 0 for OS ephemeral port)",
+    )
     p.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     p.add_argument("--demo", action="store_true", help="Serve 100%% synthetic demo dataset (zero local logs read)")
     p.add_argument("--no-open", action="store_true", help="Do not auto-open browser on startup")
     p.add_argument("--sync-quota", action="store_true", help="Sync official `agy usage --json` once on startup (respects cooldown)")
+    p.add_argument("--cache-dir", default=None, help="Optional directory for the incremental SQLite index & local cache")
     p.add_argument("--themes-dir", default=None, help="Optional directory containing external custom theme packs")
     p.add_argument("--version", action="version", version=f"agent-confluo {__version__}")
     return p
@@ -58,9 +65,28 @@ def main(argv: list[str] | None = None) -> int:
 
     _set_process_title("agent-confluo")
     args = build_parser().parse_args(raw_argv)
+    cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
     themes_dir = Path(args.themes_dir).expanduser() if args.themes_dir else None
+    if cache_dir is not None:
+        os.environ["AGENT_CONFLUO_CACHE_DIR"] = str(cache_dir)
+
+    def _on_port_fallback(req_port: int, new_port: int) -> None:
+        print(
+            f"[Agent Confluo] Port {req_port} is already in use; automatically switched to free port {new_port} "
+            "(use --port to specify another).",
+            flush=True,
+        )
+
     try:
-        server, ctx = create_server(host=args.host, port=args.port, demo=args.demo, themes_dir=themes_dir)
+        server, ctx = create_server(
+            host=args.host,
+            port=args.port,
+            demo=args.demo,
+            cache_dir=cache_dir,
+            themes_dir=themes_dir,
+            auto_fallback_port=True,
+            on_port_fallback=_on_port_fallback,
+        )
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"[Agent Confluo] Error: {exc}", file=sys.stderr)
         return 2

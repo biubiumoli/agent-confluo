@@ -59,6 +59,17 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "agent-confluo"
 
 
+def _format_display_path(path: Path) -> str:
+    """Format a directory path for UI display, collapsing $HOME to ~ for readability and privacy."""
+    expanded = path.expanduser()
+    try:
+        rel = expanded.relative_to(Path.home())
+        base = "~" if str(rel) == "." else f"~/{rel.as_posix()}"
+    except ValueError:
+        base = expanded.as_posix()
+    return base if base.endswith("/") else f"{base}/"
+
+
 class TelemetryStore:
     """Thread-safe incremental SQLite index over local agent logs."""
 
@@ -658,6 +669,12 @@ class TelemetryStore:
                 finally:
                     own.close()
 
+        resolved_paths = {
+            "Antigravity": _format_display_path((self.agy_root or default_agy_root()) / "brain"),
+            "Claude Code": _format_display_path((self.claude_root or default_claude_root()) / "projects"),
+            "Codex": _format_display_path((self.codex_root or default_codex_home()) / "sessions"),
+            "Pi": _format_display_path(default_pi_sessions_dir(self.pi_root)),
+        }
         installed: dict[str, bool] = {}
         sources: list[dict[str, Any]] = []
         for h in HARNESS_REGISTRY:
@@ -676,7 +693,7 @@ class TelemetryStore:
                 {
                     "id": pid,
                     "short": h["short"],
-                    "path": h["path"],
+                    "path": resolved_paths.get(pid, h["path"]),
                     "colKey": h["colKey"],
                     "txKey": h["txKey"],
                     "detected": det,

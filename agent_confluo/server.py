@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
+import errno
 import hashlib
 import json
 import re
@@ -30,6 +32,12 @@ _CN_ASSET_NAME_RE = re.compile(r"^[a-z0-9_-]{1,48}\.webp$")
 _ART_ASSET_NAME_RE = re.compile(r"^[a-f0-9]{16}\.(?:webp|png|jpg)$")
 _INLINE_ART_DATA_URI_RE = re.compile(rb"data:image/(webp|png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ADDR_IN_USE_ERRNOS = frozenset(
+    code
+    for code in (getattr(errno, "EADDRINUSE", None), getattr(errno, "WSAEADDRINUSE", None), 48, 98, 10048)
+    if isinstance(code, int)
+)
+_AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
 _SNAPSHOT_CACHE_MAX = 32
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
@@ -109,7 +117,9 @@ class ConfluoContext:
     ) -> None:
         self.store = store
         self.demo = demo
+        self.requested_port = bound_port
         self.bound_port = bound_port
+        self.port_fallback_from: int | None = None
         self.themes_dir = themes_dir if themes_dir is not None else default_themes_dir()
         self._sync_lock = threading.Lock()
         self._quota_lock = threading.Lock()
@@ -624,13 +634,35 @@ class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
+def is_loopback_port_listening(bind_host: str, port: int, timeout: float = 0.15) -> bool:
+    """Return True if any local process is already accepting TCP connections on (bind_host, port).
+
+    Catches wildcard (0.0.0.0 / ::) listeners on macOS/Windows where SO_REUSEADDR might
+    otherwise permit a second loopback bind without raising EADDRINUSE.
+    """
+    if port <= 0:
+        return False
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        return sock.connect_ex((bind_host, port)) == 0
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def create_server(
     host: str = "127.0.0.1",
     port: int = 7890,
     *,
     demo: bool = False,
     store: TelemetryStore | None = None,
+    cache_dir: Path | None = None,
     themes_dir: Path | None = None,
+    auto_fallback_port: bool = False,
+    on_port_fallback: Callable[[int, int], None] | None = None,
 ) -> tuple[ThreadingHTTPServer, ConfluoContext]:
     """Create a loopback ThreadingHTTPServer ready to serve Agent Confluo."""
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -642,13 +674,49 @@ def create_server(
 
     bind_host = "127.0.0.1" if host == "localhost" else host
     ctx = ConfluoContext(store=None, demo=demo, bound_port=port, themes_dir=themes_dir)
+    ctx.requested_port = port
     server_cls = _IPv6ThreadingHTTPServer if ":" in bind_host else ThreadingHTTPServer
-    # Bind BEFORE initializing/scanning disk cache so port conflicts fail immediately!
-    server = server_cls((bind_host, port), _make_handler(ctx))
+    handler_cls = _make_handler(ctx)
+
+    candidates: list[int] = [port]
+    if auto_fallback_port and port > 0:
+        end_port = min(65535, port + _AUTO_PORT_SCAN_LIMIT)
+        candidates.extend(range(port + 1, end_port + 1))
+        candidates.append(0)
+
+    # Bind BEFORE initializing/scanning disk cache so port conflicts resolve/fail immediately!
+    server: ThreadingHTTPServer | None = None
+    fallback_from: int | None = None
+    last_os_err: OSError | None = None
+    for idx, cand_port in enumerate(candidates):
+        if auto_fallback_port and cand_port > 0 and is_loopback_port_listening(bind_host, cand_port):
+            if idx == 0:
+                fallback_from = port
+            last_os_err = OSError(errno.EADDRINUSE, f"Port {cand_port} is already in use")
+            continue
+        try:
+            server = server_cls((bind_host, cand_port), handler_cls)
+            break
+        except OSError as exc:
+            if auto_fallback_port and port > 0 and exc.errno in _ADDR_IN_USE_ERRNOS:
+                if idx == 0:
+                    fallback_from = port
+                last_os_err = exc
+                continue
+            raise
+
+    if server is None:
+        raise last_os_err or OSError(errno.EADDRINUSE, f"Port {port} is already in use")
+
     server.daemon_threads = True
-    ctx.bound_port = int(server.server_address[1])
+    actual_port = int(server.server_address[1])
+    ctx.bound_port = actual_port
+    if fallback_from is not None and actual_port != fallback_from:
+        ctx.port_fallback_from = fallback_from
+        if on_port_fallback is not None:
+            on_port_fallback(fallback_from, actual_port)
     try:
-        active_store = None if demo else (store or TelemetryStore())
+        active_store = None if demo else (store or TelemetryStore(cache_dir=cache_dir))
         if active_store is not None:
             active_store.sync()
         ctx.store = active_store

@@ -1553,6 +1553,154 @@ class TestParsersAndReconciliation(unittest.TestCase):
         finally:
             srv.server_close()
 
+    def test_port_auto_fallback_custom_paths_and_service_overrides(self) -> None:
+        import plistlib
+        import socket
+        import subprocess
+        import sys
+        from agent_confluo.cache import TelemetryStore
+        from agent_confluo.server import create_server
+        from agent_confluo.service import (
+            collect_service_env_overrides,
+            linux_unit_path,
+            macos_plist_path,
+            read_installed_service_endpoint,
+            render_linux_systemd_unit,
+            render_macos_plist,
+            render_windows_vbs,
+            select_available_service_port,
+            windows_startup_path,
+        )
+
+        # 1. Port conflict triggers callback + auto-fallback to next free port (both library and CLI)
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = int(blocker.getsockname()[1])
+        try:
+            events: list[tuple[int, int]] = []
+            srv, ctx = create_server(
+                host="127.0.0.1",
+                port=busy_port,
+                demo=True,
+                auto_fallback_port=True,
+                on_port_fallback=lambda old_p, new_p: events.append((old_p, new_p)),
+            )
+            try:
+                self.assertEqual(ctx.port_fallback_from, busy_port)
+                self.assertNotEqual(ctx.bound_port, busy_port)
+                self.assertEqual(events, [(busy_port, ctx.bound_port)])
+            finally:
+                srv.server_close()
+
+            # Service port selector also detects conflict and advances cleanly
+            sel_port, conflict_from = select_available_service_port("127.0.0.1", busy_port)
+            self.assertEqual(conflict_from, busy_port)
+            self.assertNotEqual(sel_port, busy_port)
+
+            # Foreground CLI reports the conflict first, then reports the actual deployed URL
+            repo_root = Path(__file__).resolve().parent.parent
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "agent_confluo", "--demo", "--no-open", "--port", str(busy_port)],
+                cwd=str(repo_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert proc.stdout is not None
+                line1 = proc.stdout.readline()
+                line2 = proc.stdout.readline()
+                self.assertIn(f"Port {busy_port} is already in use", line1)
+                self.assertIn("automatically switched to free port", line1)
+                self.assertIn("http://127.0.0.1:", line2)
+                self.assertNotIn(f":{busy_port}", line2)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        finally:
+            blocker.close()
+
+        # 2. Service env passthrough preserves only allowlisted non-secret path variables
+        fake_env = {
+            "CODEX_HOME": "/data/my-codex",
+            "ANTIGRAVITY_HOME": "/data/my-agy",
+            "AGENT_CONFLUO_CACHE_DIR": "/data/cache",
+            "AGENT_CONFLUO_CLOUD_TOKEN": "super-secret-token",
+            "OPENAI_API_KEY": "sk-secret",
+            "CLAUDE_CONFIG_DIR": "bad\nvalue",
+        }
+        preserved = collect_service_env_overrides(fake_env)
+        self.assertEqual(
+            preserved,
+            {
+                "ANTIGRAVITY_HOME": "/data/my-agy",
+                "CODEX_HOME": "/data/my-codex",
+                "AGENT_CONFLUO_CACHE_DIR": "/data/cache",
+            },
+        )
+        self.assertNotIn("AGENT_CONFLUO_CLOUD_TOKEN", preserved)
+        self.assertNotIn("OPENAI_API_KEY", preserved)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", preserved)
+
+        # 3. Rendered templates include extra_env and read_installed_service_endpoint parses custom port across OSes
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            args_custom = ["/opt/bin/confluo", "--host", "127.0.0.1", "--port", "8899", "--no-open", "--cache-dir", "/data/cache"]
+
+            plist_file = macos_plist_path(home)
+            plist_file.parent.mkdir(parents=True, exist_ok=True)
+            plist_xml = render_macos_plist(
+                args_custom,
+                working_dir=None,
+                log_path=home / "confluo.log",
+                home_dir=home,
+                env_path="/usr/bin",
+                extra_env=preserved,
+            )
+            plist_file.write_text(plist_xml, encoding="utf-8")
+            parsed_plist = plistlib.loads(plist_xml.encode("utf-8"))
+            self.assertEqual(parsed_plist["EnvironmentVariables"]["CODEX_HOME"], "/data/my-codex")
+            self.assertEqual(read_installed_service_endpoint(platform_name="darwin", home_dir=home), ("127.0.0.1", 8899))
+
+            unit_file = linux_unit_path(home)
+            unit_file.parent.mkdir(parents=True, exist_ok=True)
+            unit_txt = render_linux_systemd_unit(args_custom, working_dir="/srv/app", env_path="/usr/bin", extra_env=preserved)
+            unit_file.write_text(unit_txt, encoding="utf-8")
+            self.assertIn('Environment="CODEX_HOME=/data/my-codex"', unit_txt)
+            self.assertEqual(read_installed_service_endpoint(platform_name="linux", home_dir=home), ("127.0.0.1", 8899))
+
+            appdata_dir = home / "AppData" / "Roaming"
+            vbs_file = windows_startup_path(appdata=str(appdata_dir), home_dir=home)
+            vbs_file.parent.mkdir(parents=True, exist_ok=True)
+            vbs_txt = render_windows_vbs(
+                [r"C:\Python312\pythonw.exe", "-m", "agent_confluo", "--host", "localhost", "--port", "8899", "--no-open"],
+                working_dir=r"C:\dev",
+                extra_env={"CODEX_HOME": r"D:\my-codex"},
+            )
+            vbs_file.write_text(vbs_txt, encoding="utf-8")
+            self.assertIn('procEnv("CODEX_HOME") = "D:\\my-codex"', vbs_txt)
+            self.assertEqual(
+                read_installed_service_endpoint(platform_name="win32", appdata=str(appdata_dir), home_dir=home),
+                ("localhost", 8899),
+            )
+
+            # 4. Data source summary reports actual resolved custom root path
+            custom_codex = home / "custom-codex"
+            custom_cache = home / "custom-cache"
+            store = TelemetryStore(cache_dir=custom_cache, codex_root=custom_codex)
+            _, sources = store.get_source_summary()
+            codex_src = next(s for s in sources if s["id"] == "Codex")
+            self.assertTrue(codex_src["path"].endswith("custom-codex/sessions/"))
+
 
 if __name__ == "__main__":
     unittest.main()

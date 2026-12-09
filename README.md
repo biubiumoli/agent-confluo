@@ -138,10 +138,10 @@ python3 -m agent_confluo --demo
 ```bash
 # 安装并立即启动开机后台常驻（macOS LaunchAgent / Linux systemd --user / Windows 启动项）
 confluo service install
-# 可选指定端口或外置主题目录：
-# confluo service install --port 7890 --themes-dir ~/.config/agent-confluo/themes
+# 可选指定端口、缓存目录或外置主题目录（若端口冲突会自动顺延空闲端口并汇报实际地址）：
+# confluo service install --port 7890 --cache-dir ~/.cache/agent-confluo --themes-dir ~/.config/agent-confluo/themes
 
-# 查看常驻状态、PID 与日志路径
+# 查看常驻状态、PID、实际部署端口健康检查与日志路径
 confluo service status
 
 # 重启后台服务
@@ -189,26 +189,30 @@ tailscale serve --bg 7890
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--port` | `7890` | 本地回环服务端口，设为 `0` 时自动分配空闲端口 |
+| `--port` | `7890` | 本地回环服务端口；若目标端口已被占用，会先提示冲突并自动顺延至下一个空闲端口，同时汇报实际部署地址（设为 `0` 时直接由系统分配空闲端口） |
 | `--host` | `127.0.0.1` | 绑定地址，仅允许 `127.0.0.1`、`localhost` 或 `::1` |
 | `--demo` | 关闭 | 启用 100% 合成的五平台演示数据集，不读取磁盘日志 |
 | `--no-open` | 关闭 | 启动后不自动打开系统默认浏览器 |
 | `--sync-quota` | 关闭 | 启动时执行一次受冷却保护的 `agy usage --json` 额度同步（需安装官方 `agy` 命令行工具） |
+| `--cache-dir` | 用户缓存目录 | 指定本地增量 SQLite 索引与缓存目录，也可通过环境变量 `AGENT_CONFLUO_CACHE_DIR` 配置 |
 | `--themes-dir` | 用户配置目录 | 指定外置自定义主题目录，也可通过环境变量 `AGENT_CONFLUO_THEMES_DIR` 配置 |
 | `--version` | 无 | 输出当前版本号并退出 |
 
 <details>
-<summary>查看各平台默认探测路径与本地缓存位置</summary>
+<summary>查看各平台默认探测路径与自定义环境变量</summary>
 
-| 项目 | 默认路径 |
-| :--- | :--- |
-| Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 |
-| Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` |
-| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子 Agent 文件（支持 `CLAUDE_CONFIG_DIR`） |
-| Pi 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件（支持 `PI_CODING_AGENT_DIR` 与 `PI_CODING_AGENT_SESSION_DIR`） |
-| T3 Code 归因库 | `~/.t3/userdata/statev2.sqlite` 或桌面端应用数据目录（兼容旧版 `state.sqlite`，支持 `T3CODE_HOME` 与 `T3_HOME`） |
-| 本地增量索引缓存 | macOS 与 Linux：`~/.cache/agent-confluo/index.sqlite`；Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
-| 外置主题默认目录 | macOS 与 Linux：`~/.config/agent-confluo/themes/`；Windows：`%APPDATA%\agent-confluo\themes\` |
+所有日志目录、本地缓存、外置主题与云同步配置路径均支持通过环境变量自定义；安装后台常驻服务（`confluo service install`）时，会自动保留当前终端已设置的非敏感路径覆盖变量（绝不写入任何 Token 或密钥）。
+
+| 项目 | 默认路径 | 自定义环境变量 / 参数 |
+| :--- | :--- | :--- |
+| Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 | `ANTIGRAVITY_HOME` |
+| Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` | `CODEX_HOME` |
+| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子 Agent 文件 | `CLAUDE_CONFIG_DIR` |
+| Pi 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件 | `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` |
+| T3 Code 归因库 | `~/.t3/userdata/statev2.sqlite` 或桌面端应用数据目录（兼容旧版 `state.sqlite`） | `T3CODE_HOME`、`T3_HOME` |
+| 本地增量索引缓存 | macOS 与 Linux：`${XDG_CACHE_HOME:-~/.cache}/agent-confluo/index.sqlite`<br>Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` | `--cache-dir` 或 `AGENT_CONFLUO_CACHE_DIR` |
+| 外置主题默认目录 | macOS 与 Linux：`${XDG_CONFIG_HOME:-~/.config}/agent-confluo/themes/`<br>Windows：`%APPDATA%\agent-confluo\themes\` | `--themes-dir` 或 `AGENT_CONFLUO_THEMES_DIR` |
+| 可选云同步配置 | macOS 与 Linux：`${XDG_CONFIG_HOME:-~/.config}/agent-confluo/cloud.json`<br>Windows：`%APPDATA%\agent-confluo\cloud.json` | `AGENT_CONFLUO_CLOUD_CONFIG` |
 
 </details>
 

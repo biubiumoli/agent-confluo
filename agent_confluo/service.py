@@ -15,14 +15,22 @@ Security invariants:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+import json
 import os
 from pathlib import Path
+import plistlib
+import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
 from xml.sax.saxutils import escape as xml_escape
+
+from .server import is_loopback_port_listening
 
 
 SERVICE_LABEL = "com.agentconfluo.server"
@@ -30,10 +38,49 @@ MACOS_PROCESS_NAME = "Agent Confluo"
 SYSTEMD_UNIT_NAME = "agent-confluo.service"
 WINDOWS_STARTUP_FILENAME = "agent-confluo.vbs"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SERVICE_PORT_SCAN_LIMIT = 50
+# Strictly non-secret directory/config path overrides forwarded to background services.
+# Credentials/API tokens are NEVER serialized into service files.
+SERVICE_PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
+    "ANTIGRAVITY_HOME",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "T3CODE_HOME",
+    "T3_HOME",
+    "AGENT_CONFLUO_CACHE_DIR",
+    "AGENT_CONFLUO_THEMES_DIR",
+    "AGENT_CONFLUO_CLOUD_CONFIG",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+)
+_RESERVED_SERVICE_ENV_KEYS = frozenset({"HOME", "PATH", "PYTHONPATH"})
 
 
 def _has_control_chars(s: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+
+def _validate_optional_dir(dir_path: Path | None, flag_name: str) -> str | None:
+    if dir_path is None:
+        return None
+    raw = str(dir_path.expanduser().resolve())
+    if _has_control_chars(raw):
+        raise ValueError(f"Invalid control character in {flag_name} path.")
+    return raw
+
+
+def collect_service_env_overrides(environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Capture user-configured non-secret path overrides from the environment."""
+    src = os.environ if environ is None else environ
+    out: dict[str, str] = {}
+    for key in SERVICE_PASSTHROUGH_ENV_KEYS:
+        val = (src.get(key) or "").strip()
+        if not val or _has_control_chars(val):
+            continue
+        out[key] = val
+    return out
 
 
 def validate_service_params(host: str, port: int, themes_dir: Path | None = None) -> tuple[str, int, str | None]:
@@ -44,13 +91,42 @@ def validate_service_params(host: str, port: int, themes_dir: Path | None = None
         )
     if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
         raise ValueError(f"Invalid service port {port!r}: expected an integer between 1 and 65535.")
-    clean_themes: str | None = None
-    if themes_dir is not None:
-        raw_td = str(themes_dir.expanduser().resolve())
-        if _has_control_chars(raw_td):
-            raise ValueError("Invalid control character in --themes-dir path.")
-        clean_themes = raw_td
+    clean_themes = _validate_optional_dir(themes_dir, "--themes-dir")
     return clean_host, port, clean_themes
+
+
+def _is_loopback_port_free(host: str, port: int) -> bool:
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    if is_loopback_port_listening(bind_host, port):
+        return False
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((bind_host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def select_available_service_port(host: str, requested_port: int) -> tuple[int, int | None]:
+    """Return `(selected_port, conflict_from_port)` by advancing sequentially if `requested_port` is occupied."""
+    if _is_loopback_port_free(host, requested_port):
+        return requested_port, None
+    end_port = min(65535, requested_port + _SERVICE_PORT_SCAN_LIMIT)
+    for cand in range(requested_port + 1, end_port + 1):
+        if _is_loopback_port_free(host, cand):
+            return cand, requested_port
+    bind_host = "127.0.0.1" if host == "localhost" else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((bind_host, 0))
+        return int(sock.getsockname()[1]), requested_port
+    finally:
+        sock.close()
 
 
 def build_service_path(base_env_path: str | None = None, home_dir: Path | None = None) -> str:
@@ -84,6 +160,7 @@ def resolve_launch_command(
     host: str,
     port: int,
     themes_dir: str | None = None,
+    cache_dir: str | None = None,
     platform_name: str | None = None,
     python_exe: str | None = None,
 ) -> tuple[list[str], str | None]:
@@ -93,6 +170,8 @@ def resolve_launch_command(
     pkg_parent = str(Path(__file__).resolve().parent.parent)
 
     tail = ["--host", host, "--port", str(port), "--no-open"]
+    if cache_dir:
+        tail.extend(["--cache-dir", cache_dir])
     if themes_dir:
         tail.extend(["--themes-dir", themes_dir])
 
@@ -201,6 +280,7 @@ def render_macos_plist(
     home_dir: Path,
     env_path: str,
     pythonpath: str | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> str:
     args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in program_args)
     wd_block = (
@@ -216,6 +296,16 @@ def render_macos_plist(
         if pythonpath
         else ""
     )
+    extra_blocks: list[str] = []
+    if extra_env:
+        for k in sorted(extra_env):
+            if k in _RESERVED_SERVICE_ENV_KEYS or _has_control_chars(k):
+                continue
+            v = str(extra_env[k]).strip()
+            if not v or _has_control_chars(v):
+                continue
+            extra_blocks.append(f"\n    <key>{xml_escape(k)}</key>\n    <string>{xml_escape(v)}</string>")
+    extra_xml = "".join(extra_blocks)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -234,7 +324,7 @@ def render_macos_plist(
         "    <key>HOME</key>\n"
         f"    <string>{home_str}</string>\n"
         "    <key>PATH</key>\n"
-        f"    <string>{path_str}</string>{pypath_block}\n"
+        f"    <string>{path_str}</string>{pypath_block}{extra_xml}\n"
         "  </dict>\n\n"
         "  <key>RunAtLoad</key>\n"
         "  <true/>\n\n"
@@ -261,10 +351,20 @@ def render_linux_systemd_unit(
     *,
     working_dir: str | None,
     env_path: str,
+    extra_env: Mapping[str, str] | None = None,
 ) -> str:
     exec_start = " ".join(_systemd_quote(a) for a in program_args)
     wd_line = f"WorkingDirectory={_systemd_quote(working_dir)}\n" if working_dir else ""
-    env_line = f"Environment={_systemd_quote(f'PATH={env_path}')}\n"
+    env_lines = [f"Environment={_systemd_quote(f'PATH={env_path}')}\n"]
+    if extra_env:
+        for k in sorted(extra_env):
+            if k in _RESERVED_SERVICE_ENV_KEYS or _has_control_chars(k):
+                continue
+            v = str(extra_env[k]).strip()
+            if not v or _has_control_chars(v):
+                continue
+            env_lines.append(f"Environment={_systemd_quote(f'{k}={v}')}\n")
+    env_block = "".join(env_lines)
     return (
         "[Unit]\n"
         "Description=Agent Confluo Local Agent Platform Analytics Dashboard (loopback only)\n"
@@ -272,7 +372,7 @@ def render_linux_systemd_unit(
         "[Service]\n"
         "Type=simple\n"
         f"{wd_line}"
-        f"{env_line}"
+        f"{env_block}"
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n\n"
@@ -281,13 +381,33 @@ def render_linux_systemd_unit(
     )
 
 
-def render_windows_vbs(program_args: list[str], *, working_dir: str | None) -> str:
+def render_windows_vbs(
+    program_args: list[str],
+    *,
+    working_dir: str | None,
+    extra_env: Mapping[str, str] | None = None,
+) -> str:
     cmd = subprocess.list2cmdline(program_args)
     vbs_cmd = cmd.replace('"', '""')
     lines = [
         "' Agent Confluo optional background login launcher (loopback only)",
         'Set sh = CreateObject("WScript.Shell")',
     ]
+    clean_extra: list[tuple[str, str]] = []
+    if extra_env:
+        for k in sorted(extra_env):
+            if k in _RESERVED_SERVICE_ENV_KEYS or _has_control_chars(k):
+                continue
+            v = str(extra_env[k]).strip()
+            if not v or _has_control_chars(v):
+                continue
+            clean_extra.append((k, v))
+    if clean_extra:
+        lines.append('Set procEnv = sh.Environment("Process")')
+        for k, v in clean_extra:
+            vk = k.replace('"', '""')
+            vv = v.replace('"', '""')
+            lines.append(f'procEnv("{vk}") = "{vv}"')
     if working_dir:
         vbs_wd = working_dir.replace('"', '""')
         lines.append(f'sh.CurrentDirectory = "{vbs_wd}"')
@@ -295,12 +415,99 @@ def render_windows_vbs(program_args: list[str], *, working_dir: str | None) -> s
     return "\r\n".join(lines) + "\r\n"
 
 
+def extract_endpoint_from_argv(argv: list[str]) -> tuple[str, int] | None:
+    """Extract `(host, port)` from a service launch argv list."""
+    host: str | None = None
+    port: int | None = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--host" and i + 1 < len(argv):
+            host = argv[i + 1].strip()
+            i += 2
+            continue
+        if tok.startswith("--host="):
+            host = tok.split("=", 1)[1].strip()
+        elif tok == "--port" and i + 1 < len(argv):
+            try:
+                port = int(argv[i + 1].strip())
+            except ValueError:
+                port = None
+            i += 2
+            continue
+        elif tok.startswith("--port="):
+            try:
+                port = int(tok.split("=", 1)[1].strip())
+            except ValueError:
+                port = None
+        i += 1
+    if host is None and port is None:
+        return None
+    eff_host = host if host in _LOOPBACK_HOSTS else "127.0.0.1"
+    eff_port = port if (port is not None and 1 <= port <= 65535) else 7890
+    return eff_host, eff_port
+
+
+def read_installed_service_endpoint(
+    *,
+    platform_name: str | None = None,
+    home_dir: Path | None = None,
+    xdg_config_home: str | None = None,
+    appdata: str | None = None,
+) -> tuple[str, int] | None:
+    """Read the configured `(host, port)` from an already-installed background service file."""
+    plat = platform_name or sys.platform
+    try:
+        if plat == "darwin":
+            plist = macos_plist_path(home_dir)
+            if not plist.is_file():
+                return None
+            parsed = plistlib.loads(plist.read_bytes())
+            args = parsed.get("ProgramArguments")
+            if isinstance(args, list):
+                return extract_endpoint_from_argv([str(x) for x in args])
+            return None
+
+        if plat.startswith("linux"):
+            unit = linux_unit_path(home_dir, xdg_config_home=xdg_config_home)
+            if not unit.is_file():
+                return None
+            for line in unit.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("ExecStart="):
+                    raw_cmd = s.split("=", 1)[1].strip().replace("%%", "%")
+                    return extract_endpoint_from_argv(shlex.split(raw_cmd))
+            return None
+
+        if plat == "win32":
+            launcher = windows_startup_path(appdata=appdata, home_dir=home_dir)
+            if not launcher.is_file():
+                return None
+            text = launcher.read_text(encoding="utf-8", errors="replace")
+            m_host = re.search(r'--host(?:\s+|=)(?:"")?([^\s"]+)', text)
+            m_port = re.search(r'--port(?:\s+|=)(?:"")?(\d+)', text)
+            if not m_host and not m_port:
+                return None
+            args_list: list[str] = []
+            if m_host:
+                args_list.extend(["--host", m_host.group(1)])
+            if m_port:
+                args_list.extend(["--port", m_port.group(1)])
+            return extract_endpoint_from_argv(args_list)
+    except Exception:
+        return None
+    return None
+
+
 def _probe_health(host: str, port: int, timeout: float = 0.6) -> bool:
     host_disp = f"[{host}]" if ":" in host else host
     url = f"http://{host_disp}:{port}/api/health"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read(4096).decode("utf-8", "replace"))
+            return isinstance(data, dict) and data.get("ok") is True and "version" in data
     except Exception:
         return False
 
@@ -318,10 +525,37 @@ def _format_url(host: str, port: int) -> str:
     return f"http://{host_disp}:{port}"
 
 
-def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Path | None = None) -> int:
-    clean_host, clean_port, clean_themes = validate_service_params(host, port, themes_dir)
-    argv, wd = resolve_launch_command(host=clean_host, port=clean_port, themes_dir=clean_themes)
-    url = _format_url(clean_host, clean_port)
+def _wait_port_released(host: str, port: int, attempts: int = 12) -> None:
+    for _ in range(attempts):
+        if _is_loopback_port_free(host, port):
+            return
+        time.sleep(0.15)
+
+
+def install_service(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7890,
+    themes_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> int:
+    clean_host, requested_port, clean_themes = validate_service_params(host, port, themes_dir)
+    clean_cache = _validate_optional_dir(cache_dir, "--cache-dir")
+    extra_env = collect_service_env_overrides()
+    if clean_cache is not None:
+        extra_env["AGENT_CONFLUO_CACHE_DIR"] = clean_cache
+    if clean_themes is not None:
+        extra_env["AGENT_CONFLUO_THEMES_DIR"] = clean_themes
+
+    def _pick_port() -> int:
+        selected, conflict_from = select_available_service_port(clean_host, requested_port)
+        if conflict_from is not None:
+            print(
+                f"[Agent Confluo] Port {conflict_from} is already in use; "
+                f"automatically switched background service to free port {selected}.",
+                flush=True,
+            )
+        return selected
 
     if sys.platform == "darwin":
         home = Path.home()
@@ -330,11 +564,34 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
         env_path = build_service_path(home_dir=home)
         plist.parent.mkdir(parents=True, exist_ok=True)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        uid = os.getuid()
+        domain = f"gui/{uid}"
+        target = f"{domain}/{SERVICE_LABEL}"
+        # Stop any existing Confluo service first so reinstalling on the same port never falsely detects self-conflict.
+        subprocess.run(["launchctl", "bootout", target], check=False, capture_output=True)
+        for _ in range(15):
+            chk = subprocess.run(["launchctl", "print", target], check=False, capture_output=True)
+            if chk.returncode != 0:
+                break
+            time.sleep(0.15)
+        if plist.exists():
+            _wait_port_released(clean_host, requested_port)
+
+        clean_port = _pick_port()
+        url = _format_url(clean_host, clean_port)
+        argv, wd = resolve_launch_command(
+            host=clean_host,
+            port=clean_port,
+            themes_dir=clean_themes,
+            cache_dir=clean_cache,
+        )
         pythonpath: str | None = None
         named = prepare_macos_named_launcher(home_dir=home, env_path=env_path)
         if named is not None:
             launcher_bin, pkg_root = named
             tail = ["--host", clean_host, "--port", str(clean_port), "--no-open"]
+            if clean_cache:
+                tail.extend(["--cache-dir", clean_cache])
             if clean_themes:
                 tail.extend(["--themes-dir", clean_themes])
             argv = [str(launcher_bin), "-m", "agent_confluo", *tail]
@@ -347,18 +604,9 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
             home_dir=home,
             env_path=env_path,
             pythonpath=pythonpath,
+            extra_env=extra_env,
         )
         plist.write_text(content, encoding="utf-8")
-        uid = os.getuid()
-        domain = f"gui/{uid}"
-        target = f"{domain}/{SERVICE_LABEL}"
-        subprocess.run(["launchctl", "bootout", target], check=False, capture_output=True)
-        # launchd tears down bootout asynchronously; wait briefly so bootstrap does not race with error 5.
-        for _ in range(15):
-            chk = subprocess.run(["launchctl", "print", target], check=False, capture_output=True)
-            if chk.returncode != 0:
-                break
-            time.sleep(0.15)
         subprocess.run(["launchctl", "enable", target], check=False, capture_output=True)
         boot = None
         for attempt in range(4):
@@ -380,6 +628,8 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
         print(f"[Agent Confluo] Installed macOS LaunchAgent: {plist}")
         if named is not None:
             print(f"[Agent Confluo] Process name: {MACOS_PROCESS_NAME} (Activity Monitor)")
+        if extra_env:
+            print(f"[Agent Confluo] Preserved path overrides: {', '.join(sorted(extra_env))}")
         print(f"[Agent Confluo] Dashboard URL: {url} ({'LIVE' if healthy else 'starting...'})")
         print(f"[Agent Confluo] Logs: {log_path}")
         print("[Agent Confluo] Remove anytime with: confluo service uninstall")
@@ -389,10 +639,22 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
         home = Path.home()
         unit = linux_unit_path(home)
         unit.parent.mkdir(parents=True, exist_ok=True)
+        if unit.exists() and shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "stop", SYSTEMD_UNIT_NAME], check=False, capture_output=True)
+            _wait_port_released(clean_host, requested_port)
+        clean_port = _pick_port()
+        url = _format_url(clean_host, clean_port)
+        argv, wd = resolve_launch_command(
+            host=clean_host,
+            port=clean_port,
+            themes_dir=clean_themes,
+            cache_dir=clean_cache,
+        )
         content = render_linux_systemd_unit(
             argv,
             working_dir=wd,
             env_path=build_service_path(home_dir=home),
+            extra_env=extra_env,
         )
         unit.write_text(content, encoding="utf-8")
         if shutil.which("systemctl"):
@@ -406,6 +668,8 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
             if en.returncode == 0:
                 healthy = _wait_health(clean_host, clean_port)
                 print(f"[Agent Confluo] Installed systemd user service: {unit}")
+                if extra_env:
+                    print(f"[Agent Confluo] Preserved path overrides: {', '.join(sorted(extra_env))}")
                 print(f"[Agent Confluo] Dashboard URL: {url} ({'LIVE' if healthy else 'starting...'})")
                 print("[Agent Confluo] Remove anytime with: confluo service uninstall")
                 return 0
@@ -419,22 +683,40 @@ def install_service(*, host: str = "127.0.0.1", port: int = 7890, themes_dir: Pa
     if sys.platform == "win32":
         launcher = windows_startup_path()
         launcher.parent.mkdir(parents=True, exist_ok=True)
-        launcher.write_text(render_windows_vbs(argv, working_dir=wd), encoding="utf-8")
-        creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        try:
-            subprocess.Popen(
-                argv,
-                cwd=wd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creation_flags,
-            )
-        except OSError as exc:
-            print(f"[Agent Confluo] Wrote {launcher}, but could not start background process now: {exc}", file=sys.stderr)
-            return 1
+        existing_ep = read_installed_service_endpoint(platform_name="win32") if launcher.exists() else None
+        already_running_same = (
+            existing_ep == (clean_host, requested_port) and _probe_health(clean_host, requested_port)
+        )
+        clean_port = requested_port if already_running_same else _pick_port()
+        url = _format_url(clean_host, clean_port)
+        argv, wd = resolve_launch_command(
+            host=clean_host,
+            port=clean_port,
+            themes_dir=clean_themes,
+            cache_dir=clean_cache,
+        )
+        launcher.write_text(render_windows_vbs(argv, working_dir=wd, extra_env=extra_env), encoding="utf-8")
+        if not already_running_same:
+            creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            try:
+                proc_env = dict(os.environ)
+                proc_env.update(extra_env)
+                subprocess.Popen(
+                    argv,
+                    cwd=wd,
+                    env=proc_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation_flags,
+                )
+            except OSError as exc:
+                print(f"[Agent Confluo] Wrote {launcher}, but could not start background process now: {exc}", file=sys.stderr)
+                return 1
         healthy = _wait_health(clean_host, clean_port)
         print(f"[Agent Confluo] Installed Windows Startup launcher: {launcher}")
+        if extra_env:
+            print(f"[Agent Confluo] Preserved path overrides: {', '.join(sorted(extra_env))}")
         print(f"[Agent Confluo] Dashboard URL: {url} ({'LIVE' if healthy else 'starting...'})")
         print("[Agent Confluo] Remove anytime with: confluo service uninstall")
         return 0
@@ -523,8 +805,11 @@ def restart_service() -> int:
     return 0
 
 
-def service_status(*, host: str = "127.0.0.1", port: int = 7890) -> int:
-    clean_host, clean_port, _ = validate_service_params(host, port)
+def service_status(*, host: str | None = None, port: int | None = None) -> int:
+    detected = read_installed_service_endpoint() if (host is None or port is None) else None
+    eff_host = host if host is not None else (detected[0] if detected is not None else "127.0.0.1")
+    eff_port = port if port is not None else (detected[1] if detected is not None else 7890)
+    clean_host, clean_port, _ = validate_service_params(eff_host, eff_port)
     url = _format_url(clean_host, clean_port)
     live = _probe_health(clean_host, clean_port)
     if sys.platform == "darwin":
@@ -598,16 +883,17 @@ def build_service_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
 
     p_ins = sub.add_parser("install", help="Install & start optional login background service (macOS/Linux/Windows)")
-    p_ins.add_argument("--port", type=int, default=7890, help="Local loopback port (default: 7890)")
+    p_ins.add_argument("--port", type=int, default=7890, help="Local loopback port (default: 7890; auto-switches on conflict)")
     p_ins.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
+    p_ins.add_argument("--cache-dir", default=None, help="Optional directory for the incremental SQLite index & local cache")
     p_ins.add_argument("--themes-dir", default=None, help="Optional custom external themes directory")
 
     sub.add_parser("uninstall", help="Stop and remove the background service")
     sub.add_parser("restart", help="Restart the installed background service")
 
     p_st = sub.add_parser("status", help="Show background service status and live health")
-    p_st.add_argument("--port", type=int, default=7890, help="Port to probe for live health (default: 7890)")
-    p_st.add_argument("--host", default="127.0.0.1", help="Host to probe for live health (default: 127.0.0.1)")
+    p_st.add_argument("--port", type=int, default=None, help="Port to probe (default: auto-read installed service port)")
+    p_st.add_argument("--host", default=None, help="Host to probe (default: auto-read installed service host)")
     return p
 
 
@@ -616,7 +902,8 @@ def run_service_cli(argv: list[str]) -> int:
     try:
         if args.action == "install":
             td = Path(args.themes_dir) if args.themes_dir else None
-            return install_service(host=args.host, port=args.port, themes_dir=td)
+            cd = Path(args.cache_dir) if args.cache_dir else None
+            return install_service(host=args.host, port=args.port, themes_dir=td, cache_dir=cd)
         if args.action == "uninstall":
             return uninstall_service()
         if args.action == "restart":

@@ -138,10 +138,10 @@ By default, `Agent Confluo` **never** installs any startup items or background d
 ```bash
 # Install & start background login service (macOS LaunchAgent / Linux systemd --user / Windows Startup)
 confluo service install
-# Optional custom port or themes directory:
-# confluo service install --port 7890 --themes-dir ~/.config/agent-confluo/themes
+# Optional custom port, cache dir, or themes dir (automatically switches to a free port on conflict):
+# confluo service install --port 7890 --cache-dir ~/.cache/agent-confluo --themes-dir ~/.config/agent-confluo/themes
 
-# Inspect service state, PID, live health, and log path
+# Inspect service state, PID, live health on the installed port, and log path
 confluo service status
 
 # Restart the background service
@@ -189,26 +189,30 @@ Agent Confluo ships with a built-in, opt-in incremental snapshot publisher (`con
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--port` | `7890` | Local loopback HTTP port (`0` selects an ephemeral free port) |
+| `--port` | `7890` | Local loopback HTTP port; if already in use, warns about the conflict, automatically switches to the next free port, and reports the deployed URL (`0` requests an OS ephemeral port) |
 | `--host` | `127.0.0.1` | Loopback bind address (`127.0.0.1`, `localhost`, or `::1` only) |
 | `--demo` | Off | Serve the 100% synthetic 5-platform demo dataset without reading disk logs |
 | `--no-open` | Off | Start the local server without automatically opening a browser tab |
 | `--sync-quota` | Off | Run one cooldown-guarded `agy usage --json` sync at startup (requires official `agy` CLI) |
+| `--cache-dir` | User cache dir | Override the incremental SQLite index & local cache directory (also reads `AGENT_CONFLUO_CACHE_DIR`) |
 | `--themes-dir` | User config dir | Override external custom themes directory (also reads `AGENT_CONFLUO_THEMES_DIR`) |
 | `--version` | None | Print the installed version and exit |
 
 <details>
-<summary>Default platform discovery paths and local cache locations</summary>
+<summary>Default discovery paths and environment variable overrides</summary>
 
-| Component | Default Path |
-| :--- | :--- |
-| Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database |
-| Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` |
-| Claude Code logs | JSONL session and subagent files under `~/.claude/projects/` (respects `CLAUDE_CONFIG_DIR`) |
-| Pi logs | JSONL session files under `~/.pi/agent/sessions/` (respects `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`) |
-| T3 Code attribution | `~/.t3/userdata/statev2.sqlite` or desktop userdata dir (falls back to legacy `state.sqlite`; respects `T3CODE_HOME` and `T3_HOME`) |
-| Incremental SQLite cache | macOS and Linux: `~/.cache/agent-confluo/index.sqlite`; Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` |
-| External themes directory | macOS and Linux: `~/.config/agent-confluo/themes/`; Windows: `%APPDATA%\agent-confluo\themes\` |
+All platform log roots, cache paths, custom theme directories, and cloud config paths can be overridden via environment variables. Running `confluo service install` automatically preserves active non-secret path overrides in the installed background service (tokens and credentials are never written to service files).
+
+| Component | Default Path | Override Env Var / Flag |
+| :--- | :--- | :--- |
+| Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database | `ANTIGRAVITY_HOME` |
+| Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` | `CODEX_HOME` |
+| Claude Code logs | JSONL session and subagent files under `~/.claude/projects/` | `CLAUDE_CONFIG_DIR` |
+| Pi logs | JSONL session files under `~/.pi/agent/sessions/` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+| T3 Code attribution | `~/.t3/userdata/statev2.sqlite` or desktop userdata dir (falls back to legacy `state.sqlite`) | `T3CODE_HOME`, `T3_HOME` |
+| Incremental SQLite cache | macOS & Linux: `${XDG_CACHE_HOME:-~/.cache}/agent-confluo/index.sqlite`<br>Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` | `--cache-dir` or `AGENT_CONFLUO_CACHE_DIR` |
+| External themes directory | macOS & Linux: `${XDG_CONFIG_HOME:-~/.config}/agent-confluo/themes/`<br>Windows: `%APPDATA%\agent-confluo\themes\` | `--themes-dir` or `AGENT_CONFLUO_THEMES_DIR` |
+| Optional cloud sync config | macOS & Linux: `${XDG_CONFIG_HOME:-~/.config}/agent-confluo/cloud.json`<br>Windows: `%APPDATA%\agent-confluo\cloud.json` | `AGENT_CONFLUO_CLOUD_CONFIG` |
 
 </details>
 
