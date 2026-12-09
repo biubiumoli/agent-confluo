@@ -553,6 +553,72 @@ async function handleCloudUpdateCheck(request, env, url) {
   }
 }
 
+function serveServiceWorker(env) {
+  const htmlVer = String(env.HTML_ETAG || "v1").replace(/[^a-zA-Z0-9_-]/g, "");
+  const themeVer = String(env.THEMES_ETAG || "t1").replace(/[^a-zA-Z0-9_-]/g, "");
+  const cacheName = `confluo-shell-${htmlVer}-${themeVer}`;
+  const assetCache = `confluo-assets-v1`;
+  const swCode = `const SHELL_CACHE=${JSON.stringify(cacheName)};
+const ASSET_CACHE=${JSON.stringify(assetCache)};
+self.addEventListener("install",e=>{
+  e.waitUntil(
+    caches.open(SHELL_CACHE).then(async c=>{
+      try{
+        const r=await fetch(new Request("/index.html",{cache:"no-cache",credentials:"same-origin",redirect:"manual"}));
+        if(r&&r.ok&&r.type==="basic"&&!r.redirected)await c.put("/index.html",r.clone());
+      }catch(_){}
+    }).then(()=>self.skipWaiting())
+  );
+});
+self.addEventListener("activate",e=>{
+  e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==SHELL_CACHE&&k!==ASSET_CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));
+});
+self.addEventListener("fetch",e=>{
+  const req=e.request;
+  if(req.method!=="GET")return;
+  const u=new URL(req.url);
+  if(u.origin!==self.location.origin)return;
+  const p=u.pathname;
+  if(p.startsWith("/assets/art/")||p.startsWith("/assets/cn/")||p.startsWith("/api/themes/asset/")){
+    e.respondWith(caches.open(ASSET_CACHE).then(async c=>{
+      const hit=await c.match(req);
+      if(hit)return hit;
+      const net=await fetch(req);
+      if(net&&net.ok&&net.type==="basic"&&!net.redirected)c.put(req,net.clone()).catch(()=>{});
+      return net;
+    }));
+    return;
+  }
+  if(p==="/"||p==="/index.html"){
+    e.respondWith(caches.open(SHELL_CACHE).then(async c=>{
+      const hit=await c.match("/index.html");
+      const netP=fetch(new Request("/index.html",{cache:"no-cache",credentials:"same-origin",redirect:"manual"})).then(r=>{
+        if(r&&r.ok&&r.type==="basic"&&!r.redirected){
+          c.put("/index.html",r.clone()).catch(()=>{});
+        }else if(r&&(r.status===401||r.status===403||r.redirected||r.type==="opaqueredirect")){
+          c.delete("/index.html").catch(()=>{});
+        }
+        return r;
+      }).catch(()=>null);
+      if(hit){e.waitUntil(netP);return hit;}
+      const net=await netP;
+      return net||new Response("Offline",{status:503});
+    }));
+  }
+});
+`;
+  return new Response(swCode, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/javascript; charset=utf-8",
+      "Cache-Control": "private, no-cache",
+      "Service-Worker-Allowed": "/",
+      "Content-Security-Policy": JSON_CSP,
+      ...BASE_SECURITY_HEADERS,
+    },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -608,6 +674,10 @@ export default {
 
     if (request.method !== "GET" && request.method !== "HEAD") {
       return jsonResp({ ok: false, error: "method_not_allowed" }, 405);
+    }
+
+    if (path === "/sw.js") {
+      return serveServiceWorker(env);
     }
 
     // HTML entry (strong ETag + 304 Not Modified -> 0 bytes on refresh)
@@ -715,7 +785,7 @@ export default {
       const fname = decodeURIComponent(path.slice("/assets/cn/".length));
       if (!CN_ASSET_RE.test(fname)) return jsonResp({ ok: false, error: "not_found" }, 404);
       const r = await serveAssetWithHeaders(env, `/assets/cn/${fname}`, request, {
-        "Cache-Control": "private, max-age=604800",
+        "Cache-Control": "private, max-age=604800, immutable",
         "Content-Security-Policy": JSON_CSP,
       });
       return r || jsonResp({ ok: false, error: "not_found" }, 404);
@@ -731,7 +801,7 @@ export default {
         return jsonResp({ ok: false, error: "not_found" }, 404);
       }
       const r = await serveAssetWithHeaders(env, `/private-themes/assets/${tid}/${rel}`, request, {
-        "Cache-Control": "private, max-age=604800",
+        "Cache-Control": "private, max-age=604800, immutable",
         "Content-Security-Policy": JSON_CSP,
       });
       return r || jsonResp({ ok: false, error: "not_found" }, 404);

@@ -69,6 +69,7 @@ def _build_html_and_art(src_html: Path, out_dir: Path) -> tuple[bytes, int, str]
     html_csp = (
         "default-src 'self'; "
         f"script-src 'sha256-{script_sha256}'; "
+        "worker-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "

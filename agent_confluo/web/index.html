@@ -5314,6 +5314,7 @@ function getAgyQuotaAgeSec(data) {
 const _snapMemCache = new Map();
 let _cloudBundlePromise = null;
 let _cloudBundleRev = null;
+let _didRegisterCloudSw = false;
 
 function _currentScopeKey() {
   return `${ST.rng}|${ST.pf}|${ST.client}|${ST.mod || ''}|${ST.modPf || ''}`;
@@ -5407,6 +5408,10 @@ function _applySnapshotData(data, opts = {}) {
   }
   if (ST.isCloud) {
     setTimeout(() => prefetchCloudBundle(false), 120);
+    if (!_didRegisterCloudSw && 'serviceWorker' in navigator && window.location.protocol === 'https:') {
+      _didRegisterCloudSw = true;
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    }
   }
 }
 
@@ -7894,7 +7899,8 @@ function render(opts = {}) {
     const fullSt = calcSessStats(baseTurns);
     const calcSt = isPartial && scopeMode === 'win' ? calcSessStats(winTurns) : fullSt;
     const hasKids = Array.isArray(s.children) && s.children.length > 0;
-    const rowSt = (s.rollup && (hasKids || !baseTurns.length)) ? {
+    const useRollup = Boolean(s.rollup && (hasKids || !baseTurns.length || scopeMode === 'win' || !isPartial));
+    const rowSt = useRollup ? {
       totStr: fmtK(s.rollup.totK),
       outStr: fmtK(s.rollup.outK),
       cache: s.rollup.cache,

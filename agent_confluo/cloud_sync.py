@@ -78,7 +78,7 @@ class CloudSyncConfig:
     cf_access_client_id: str = ""
     cf_access_client_secret: str = ""
     host_label: str = "Mac"
-    min_interval_sec: int = 600
+    min_interval_sec: int = 180
     include_titles: bool = True
 
     def endpoint_host(self) -> str:
@@ -124,9 +124,9 @@ def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None
     default_host = socket.gethostname().split(".")[0] or "Workstation"
     host_label = str(raw.get("host_label") or default_host).strip()[:32] or "Workstation"
     try:
-        min_int = max(60, min(3600, int(raw.get("min_interval_sec", 600))))
+        min_int = max(60, min(3600, int(raw.get("min_interval_sec", 180))))
     except (TypeError, ValueError):
-        min_int = 600
+        min_int = 180
     include_titles = bool(raw.get("include_titles", True))
 
     return CloudSyncConfig(
@@ -564,6 +564,8 @@ class CloudSyncWorker(threading.Thread):
         self._cfg = cfg
         self._stop = threading.Event()
         self._last_sig: tuple[str, int] | None = None
+        self._pending_sig: tuple[str, int] | None = None
+        self._pending_since: float = 0.0
         self._last_push_ts: float = 0.0
         self._backoff_until: float = 0.0
 
@@ -584,8 +586,20 @@ class CloudSyncWorker(threading.Thread):
                 sig = (str(ver.get("revision") or ""), int(ver.get("quotaRev") or 0))
                 need_push = self._last_sig is None or sig != self._last_sig
                 if need_push and (self._last_push_ts == 0.0 or (now - self._last_push_ts) >= self._cfg.min_interval_sec):
+                    # Brief trailing settle (15s quiet or 45s max) so a multi-call Agent turn lands in ONE complete push.
+                    if self._last_sig is not None:
+                        if self._pending_sig != sig:
+                            self._pending_sig = sig
+                            if self._pending_since == 0.0:
+                                self._pending_since = now
+                            if (now - self._pending_since) < 45.0:
+                                if self._stop.wait(15.0):
+                                    break
+                                continue
                     ok, msg = push_cloud_snapshot(self._cfg, self._ctx)
                     self._last_push_ts = time.time()
+                    self._pending_sig = None
+                    self._pending_since = 0.0
                     if ok:
                         self._last_sig = sig
                         print(f"[Agent Confluo] Cloud sync -> {self._cfg.endpoint_host()}: {msg}", flush=True)
@@ -598,9 +612,12 @@ class CloudSyncWorker(threading.Thread):
                             )
                         else:
                             print(f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}): {msg}", flush=True)
+                else:
+                    self._pending_sig = None
+                    self._pending_since = 0.0
             except Exception as exc:
                 print(f"[Agent Confluo] Cloud sync error: {str(exc)[:160]}", flush=True)
-            if self._stop.wait(30.0):
+            if self._stop.wait(15.0):
                 break
 
 

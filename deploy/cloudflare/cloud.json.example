@@ -5,6 +5,6 @@
   "cf_access_client_id": "YOUR_SERVICE_TOKEN_CLIENT_ID.access",
   "cf_access_client_secret": "YOUR_SERVICE_TOKEN_CLIENT_SECRET",
   "host_label": "My-Workstation",
-  "min_interval_sec": 600,
+  "min_interval_sec": 180,
   "include_titles": true
 }
