@@ -1865,6 +1865,127 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_today_range_and_cloud_quota_sync_behavior(self) -> None:
+        from datetime import datetime
+        from unittest.mock import patch
+        from agent_confluo.aggregator import _build_time_grid, build_live_snapshot
+        from agent_confluo.cloud_sync import build_cloud_entries, load_cloud_config
+        from agent_confluo.demo_data import build_demo_snapshot
+        from agent_confluo.server import ConfluoContext
+
+        # 1. `today` time grid starts at exact local midnight with 10-min buckets up to current time
+        sample_dt = datetime(2026, 12, 9, 14, 25, 0).astimezone()
+        start_ts, end_ts, starts, labels = _build_time_grid("today", sample_dt.timestamp())
+        self.assertEqual(labels[0], "00:00")
+        self.assertEqual(labels[-1], "14:20")
+        self.assertEqual(len(labels), 14 * 6 + 3)
+        self.assertAlmostEqual(end_ts - start_ts, len(labels) * 600.0, delta=1.0)
+
+        # 2. Demo snapshot supports `today`
+        demo_today = build_demo_snapshot(rng="today")
+        self.assertEqual(demo_today["meta"]["rng"], "today")
+        self.assertGreaterEqual(len(demo_today["series"]["labels"]), 6)
+        self.assertEqual(demo_today["series"]["labels"][0], "00:00")
+
+        # 3. Live snapshot `today` strictly filters out yesterday calls and includes today calls
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            codex_root = root / ".codex"
+            sess_dir = codex_root / "sessions" / "2026" / "12" / "09"
+            sess_dir.mkdir(parents=True, exist_ok=True)
+            mid_ts = datetime(2026, 12, 9, 0, 0, 0).astimezone().timestamp()
+            yest_iso = datetime.fromtimestamp(mid_ts - 3600.0).astimezone().isoformat()
+            today_iso = datetime.fromtimestamp(mid_ts + 7200.0).astimezone().isoformat()
+            lines = [
+                json.dumps({"timestamp": yest_iso, "type": "session_meta", "payload": {"session_id": "sess-today-check", "cwd": "/tmp"}}),
+                json.dumps({"timestamp": yest_iso, "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}}),
+                json.dumps(
+                    {
+                        "timestamp": yest_iso,
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": "resp_yest_1",
+                            "usage": {
+                                "input_tokens": 1000,
+                                "cached_input_tokens": 800,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 120,
+                                "reasoning_output_tokens": 20,
+                                "total_tokens": 1120,
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": today_iso,
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": "resp_today_1",
+                            "usage": {
+                                "input_tokens": 2000,
+                                "cached_input_tokens": 1800,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 250,
+                                "reasoning_output_tokens": 50,
+                                "total_tokens": 2250,
+                            },
+                        },
+                    }
+                ),
+            ]
+            (sess_dir / "rollout-2026-12-09.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                codex_root=codex_root,
+                agy_root=root / ".agy",
+                claude_root=root / ".claude",
+                pi_root=root / ".pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+
+            snap_today = build_live_snapshot(store, rng="today", now_ts=sample_dt.timestamp())
+            self.assertEqual(snap_today["meta"]["rng"], "today")
+            self.assertEqual(snap_today["kpi"]["calls"], 1)
+            snap_1d = build_live_snapshot(store, rng="1d", now_ts=sample_dt.timestamp())
+            self.assertEqual(snap_1d["kpi"]["calls"], 2)
+
+            # 4. sync_quotas only increments _quota_rev when note == 'synced'
+            ctx = ConfluoContext(store=store, demo=False, bound_port=7890)
+            with patch("agent_confluo.server.sync_agy_quota", return_value=([], 100.0, "cached")):
+                r1 = ctx.sync_quotas(force=False, min_cooldown_sec=900)
+                self.assertFalse(r1["refreshed"])
+                self.assertEqual(ctx._quota_rev, 0)
+            with patch("agent_confluo.server.sync_agy_quota", return_value=([], 200.0, "synced")):
+                r2 = ctx.sync_quotas(force=False, min_cooldown_sec=900)
+                self.assertTrue(r2["refreshed"])
+                self.assertEqual(ctx._quota_rev, 1)
+
+            # 5. Cloud config parses quota_sync_interval_sec and cloud entries include `today` + `meta.cloud.syncedAt`
+            cfg_file = root / "cloud.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "endpoint": "https://example.com/api/cloud/push",
+                        "sync_token": "tok-123",
+                        "quota_sync_interval_sec": 600,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_cloud_config(cfg_file)
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg.quota_sync_interval_sec, 600)
+
+            meta, entries = build_cloud_entries(ctx, host_label="Mac")
+            self.assertIn("snap:today|all|all||", entries)
+            today_slice = json.loads(entries["snap:today|all|all||"][0].decode("utf-8"))
+            self.assertEqual(today_slice["meta"]["cloud"]["syncedAt"], meta["syncedAt"])
+
 
 if __name__ == "__main__":
     unittest.main()

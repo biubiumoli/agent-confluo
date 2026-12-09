@@ -301,7 +301,7 @@ class ConfluoContext:
 
         self.ensure_fresh_logs(max_age_sec=2.5)
         now = time.time()
-        slot_sec = 60 if rng == "1h" else (180 if rng == "1d" else 300)
+        slot_sec = 60 if rng == "1h" else (120 if rng == "today" else (180 if rng == "1d" else 300))
         key = (self.store.revision, self._quota_rev, int(now // slot_sec), rng, pf, client, mod or "", mod_pf or "")
 
         while True:
@@ -370,27 +370,37 @@ class ConfluoContext:
         with self._update_lock:
             return check_for_updates(self._get_update_cache_path(), force=force)
 
-    def sync_quotas(self, force: bool = True, policy: str = "open15m") -> dict[str, Any]:
+    def sync_quotas(
+        self,
+        force: bool = True,
+        policy: str = "open15m",
+        *,
+        min_cooldown_sec: int | None = None,
+    ) -> dict[str, Any]:
         if self.demo or self.store is None:
             return {"status": "demo_synced", "synced": True, "syncedTs": time.time()}
         if policy == "manual" and not force:
             return {"status": "skipped_manual", "synced": False, "syncedTs": 0.0}
-        cooldown = 600 if policy == "active10m" else 900
+        cooldown = min_cooldown_sec if min_cooldown_sec is not None else (600 if policy == "active10m" else 900)
         with self._quota_lock:
             cols, ts, note = sync_agy_quota(
                 self.store.quota_cache_path,
                 force=force,
                 min_cooldown_sec=cooldown,
             )
-            self._quota_rev += 1
-        with self._sync_lock:
-            self.store.sync()
-        with self._cache_lock:
-            self._snap_cache.clear()
+            did_refresh = note == "synced"
+            if did_refresh:
+                self._quota_rev += 1
+        if did_refresh or force:
+            with self._sync_lock:
+                self.store.sync()
+            with self._cache_lock:
+                self._snap_cache.clear()
         synced_ok = note in ("synced", "cached", "cooldown_15s")
         return {
             "status": note,
             "synced": synced_ok,
+            "refreshed": did_refresh,
             "agyMissing": note == "agy_not_found",
             "syncedTs": ts,
             "agyPools": len(cols),

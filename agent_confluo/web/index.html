@@ -1415,7 +1415,8 @@
 
         <div class="pill-grp">
           <button data-rng="1h" class="rng-b pill-b">近 1 小时</button>
-          <button data-rng="1d" class="rng-b pill-b">近 1 天</button>
+          <button data-rng="today" class="rng-b pill-b">今日</button>
+          <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
           <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
           <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
         </div>
@@ -2238,15 +2239,32 @@ function buildSeries() {
     wastePct:d30.map((_,i)=>+Math.max(0.8, 4.4+jtr(i,35)*3.2).toFixed(1)),
     barGroup:1
   };
-  return { '1h':s1h, '1d':s1d, '7d':s7d, '30d':s30d };
+  const nowD = new Date();
+  const todayNb = Math.max(6, Math.min(144, Math.floor((nowD.getHours() * 60 + nowD.getMinutes()) / 10) + 1));
+  const todayStep = todayNb <= 6 ? 1 : todayNb <= 18 ? 3 : todayNb <= 48 ? 6 : todayNb <= 96 ? 12 : 24;
+  const todayBarGroup = todayNb <= 18 ? 1 : todayNb <= 48 ? 3 : 6;
+  const sToday = {
+    labels: s1d.labels.slice(0, todayNb), step: todayStep, scale: +(0.16 * Math.max(0.18, todayNb / 144)).toFixed(4),
+    unitNote: `每 10 分钟 · ${todayNb} 点`,
+    cOut: s1d.cOut.slice(0, todayNb), aOut: s1d.aOut.slice(0, todayNb), clOut: s1d.clOut.slice(0, todayNb), piOut: s1d.piOut.slice(0, todayNb),
+    cCost: s1d.cCost.slice(0, todayNb), aCost: s1d.aCost.slice(0, todayNb), clCost: s1d.clCost.slice(0, todayNb), piCost: s1d.piCost.slice(0, todayNb),
+    cCalls: s1d.cCalls.slice(0, todayNb), aCalls: s1d.aCalls.slice(0, todayNb), clCalls: s1d.clCalls.slice(0, todayNb), piCalls: s1d.piCalls.slice(0, todayNb),
+    cCache: s1d.cCache.slice(0, todayNb), aCache: s1d.aCache.slice(0, todayNb), clCache: s1d.clCache.slice(0, todayNb), piCache: s1d.piCache.slice(0, todayNb),
+    rawTps: s1d.rawTps.slice(0, todayNb), e2eTps: s1d.e2eTps.slice(0, todayNb), visTps: s1d.visTps.slice(0, todayNb),
+    aVisTps: s1d.aVisTps.slice(0, todayNb), clVisTps: s1d.clVisTps.slice(0, todayNb), piVisTps: s1d.piVisTps.slice(0, todayNb),
+    wastePct: s1d.wastePct.slice(0, todayNb),
+    barGroup: todayBarGroup
+  };
+  return { '1h':s1h, 'today':sToday, '1d':s1d, '7d':s7d, '30d':s30d };
 }
 const DATA = buildSeries();
 
 const LEN_BY_RNG = {
-  '1h':  { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[49.2,49.8,50.4,51.0,51.6,52.2], e2e:[18.4,30.2,37.8,44.6,49.5,51.4], vis:[13.8,22.6,28.4,34.0,38.2,40.1] },
-  '1d':  { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[41.8,42.2,42.9,43.4,44.0,44.6], e2e:[10.2,19.4,26.1,33.5,39.2,41.6], vis:[7.4,14.1,18.9,24.2,28.0,29.8] },
-  '7d':  { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[46.5,46.5,46.5,46.8,47.2,47.8], e2e:[14.2,25.2,32.0,39.4,45.0,47.0], vis:[10.3,18.2,23.1,28.5,32.6,34.1] },
-  '30d': { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[47.8,48.1,48.5,48.9,49.3,49.8], e2e:[16.0,27.6,34.8,42.0,47.1,48.9], vis:[11.9,20.4,25.8,31.2,35.4,37.0] }
+  '1h':    { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[49.2,49.8,50.4,51.0,51.6,52.2], e2e:[18.4,30.2,37.8,44.6,49.5,51.4], vis:[13.8,22.6,28.4,34.0,38.2,40.1] },
+  'today': { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[43.6,44.1,44.8,45.2,45.9,46.4], e2e:[11.8,21.5,28.4,35.6,41.4,43.8], vis:[8.6,15.8,20.7,25.9,30.1,32.0] },
+  '1d':    { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[41.8,42.2,42.9,43.4,44.0,44.6], e2e:[10.2,19.4,26.1,33.5,39.2,41.6], vis:[7.4,14.1,18.9,24.2,28.0,29.8] },
+  '7d':    { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[46.5,46.5,46.5,46.8,47.2,47.8], e2e:[14.2,25.2,32.0,39.4,45.0,47.0], vis:[10.3,18.2,23.1,28.5,32.6,34.1] },
+  '30d':   { labels:['60t','170t','400t','780t','1.6k','3.8k'], raw:[47.8,48.1,48.5,48.9,49.3,49.8], e2e:[16.0,27.6,34.8,42.0,47.1,48.9], vis:[11.9,20.4,25.8,31.2,35.4,37.0] }
 };
 const GAP_BY_RNG = {
   '1h': [
@@ -2326,11 +2344,14 @@ const HOURS_BY_RNG = {
   ]
 };
 const BAR_SUMMARY_BY_RNG = {
-  '1h':  '近1小时前缀稳定 97.4% · 压缩 0 次',
-  '1d':  '前缀稳定 95.4% · 今日压缩 1 次',
-  '7d':  '前缀稳定 96.2% · 近7日压缩 4 次',
-  '30d': '前缀稳定 96.8% · 近30日压缩 17 次'
+  '1h':    '近1小时前缀稳定 97.4% · 压缩 0 次',
+  'today': '今日前缀稳定 96.0% · 压缩 1 次',
+  '1d':    '前缀稳定 95.4% · 近24h压缩 1 次',
+  '7d':    '前缀稳定 96.2% · 近7日压缩 4 次',
+  '30d':   '前缀稳定 96.8% · 近30日压缩 17 次'
 };
+GAP_BY_RNG.today = GAP_BY_RNG['1d'];
+HOURS_BY_RNG.today = HOURS_BY_RNG['1d'];
 const SESSIONS = [
   {
     id:'517a054f', ageHours:0.3, when:'18m前', pf:'Antigravity', client:'t3', model:'Gemini 2.5 Pro', title:'跨模块架构重构与多阶段验证流水线',
@@ -2447,7 +2468,7 @@ const initThemeRaw = (() => {
 })();
 const initRngRaw = (() => {
   const qp = urlParams.get('rng');
-  return ['1h','1d','7d','30d'].includes(qp) ? qp : '7d';
+  return ['1h','today','1d','7d','30d'].includes(qp) ? qp : '7d';
 })();
 const savedQuotaPolicyRaw = (() => {
   try {
@@ -2481,7 +2502,7 @@ const ST = {
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:0,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
-  connectionError:false, lastRev:null, lastQuotaRev:null, lastCheckTs:0, lastCheckScanMs:null, extThemesDir:'', extThemeCount:0,
+  connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, lastCheckTs:0, lastCheckScanMs:null, extThemesDir:'', extThemeCount:0,
   openSids:new Set(), sessSub:{}, sessScope:{},
   sessPage:1, sessPageSize:8, childPage:{}, openChildIds:new Set(),
   fullTurnsCache:{}, fullTurnsOrder:[], loadingTurns:new Set(), turnsEpoch:0, turnPage:{}, childTurnPage:{},
@@ -2603,6 +2624,8 @@ function trDyn(val) {
   if ((m = s.match(/^自定义本地主题 · (.+)$/))) return `Custom local theme · ${m[1]}`;
   if ((m = s.match(/^同步未更新 \((.+)\)$/))) return `Sync skipped (${m[1]})`;
   if ((m = s.match(/^同步失败 \((.+)\)$/))) return `Sync failed (${m[1]})`;
+  if ((m = s.match(/^每 10 分钟 · (\d+) 点$/))) return `Per 10m · ${m[1]} pts`;
+  if ((m = s.match(/^逐小时 · (\d+) 点$/))) return `Hourly · ${m[1]} pts`;
   if ((m = s.match(/^正文 ([\d.]+)$/))) return `Text ${m[1]}`;
   let out = s.replace(/估(\d+(?:\.\d+)?)/g, '~$1');
   if (out !== s) return out;
@@ -2614,7 +2637,7 @@ function syncStaticI18n() {
   document.documentElement.lang = isEn() ? 'en' : 'zh-CN';
   document.title = L('Agent Confluo · 多平台 Agent 本地用量与日志分析看板', 'Agent Confluo · Local Multi-Platform Agent Analytics Dashboard');
   document.querySelectorAll('.lang-b').forEach(b => b.classList.toggle('active', b.dataset.lang === ST.lang));
-  const rngMap = { '1h': L('近 1 小时', '1 Hour'), '1d': L('近 1 天', '24 Hours'), '7d': L('近 7 天', '7 Days'), '30d': L('近 30 天', '30 Days') };
+  const rngMap = { '1h': L('近 1 小时', '1 Hour'), 'today': L('今日', 'Today'), '1d': L('近 24 小时', '24 Hours'), '7d': L('近 7 天', '7 Days'), '30d': L('近 30 天', '30 Days') };
   document.querySelectorAll('.rng-b').forEach(b => { if (rngMap[b.dataset.rng]) b.textContent = rngMap[b.dataset.rng]; });
   const srcBtn = document.getElementById('open-sources');
   if (srcBtn) srcBtn.dataset.tip = encodeURIComponent(L(
@@ -5315,6 +5338,86 @@ const _snapMemCache = new Map();
 let _cloudBundlePromise = null;
 let _cloudBundleRev = null;
 let _didRegisterCloudSw = false;
+let _swMsgBound = false;
+
+function isLikelyCloudHost() {
+  return window.location.protocol === 'https:' && !['127.0.0.1', 'localhost', '::1'].includes(window.location.hostname);
+}
+
+async function triggerCloudRelogin() {
+  try {
+    if ('caches' in window) {
+      const ks = await caches.keys();
+      await Promise.all(ks.filter(k => k.startsWith('confluo-shell-')).map(k => caches.delete(k)));
+    }
+  } catch (_) {}
+  window.location.reload();
+}
+
+function _registerCloudSwIfNeeded() {
+  if (_didRegisterCloudSw || !('serviceWorker' in navigator) || window.location.protocol !== 'https:') return;
+  _didRegisterCloudSw = true;
+  if (!_swMsgBound) {
+    _swMsgBound = true;
+    navigator.serviceWorker.addEventListener('message', ev => {
+      if (ev?.data?.type === 'confluo-auth-expired') {
+        ST.authExpired = true;
+        ST.connectionError = true;
+        renderLiveBadge();
+      }
+    });
+  }
+  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+}
+
+function _applyCloudMetaEnvelope(metaObj) {
+  if (!metaObj || typeof metaObj !== 'object') return;
+  if (metaObj.syncedAt) {
+    ST.cloudSyncedAt = Number(metaObj.syncedAt);
+    try { localStorage.setItem('confluo_cloud_synced_at_v1', String(ST.cloudSyncedAt)); } catch (_) {}
+  }
+  if (metaObj.hostLabel) ST.cloudHostLabel = String(metaObj.hostLabel);
+  if (metaObj.lastScanTs) ST.lastCheckTs = Number(metaObj.lastScanTs);
+  if (metaObj.revision !== undefined && metaObj.revision !== '') ST.lastRev = metaObj.revision;
+  if (metaObj.quotaRev !== undefined) ST.lastQuotaRev = Number(metaObj.quotaRev);
+  if (metaObj.update && typeof metaObj.update === 'object' && !ST.updateInfo) {
+    const u = metaObj.update;
+    ST.updateInfo = {
+      ok: true,
+      cloud: true,
+      hostLabel: String(metaObj.hostLabel || ST.cloudHostLabel || ''),
+      checked: Boolean(u.checked),
+      checkedAt: Number(u.checkedAt || 0),
+      status: u.checked ? 'cached' : 'never_checked',
+      currentVersion: String(u.currentVersion || metaObj.version || '0.1.0'),
+      currentCommit: String(u.currentCommit || ''),
+      latestVersion: String(u.latestVersion || ''),
+      latestCommit: String(u.latestCommit || ''),
+      hasUpdate: Boolean(u.hasUpdate),
+      source: String(u.source || ''),
+      summary: String(u.summary || ''),
+      publishedAt: String(u.publishedAt || ''),
+      releaseUrl: _safeGhUrl(u.releaseUrl),
+      repoUrl: 'https://github.com/biubiumoli/agent-confluo',
+      installMethod: String(u.installMethod || 'cloud'),
+      upgradeCommand: String(u.upgradeCommand || 'confluo update'),
+      rawCommand: String(u.upgradeCommand || 'confluo update'),
+    };
+    _didInitUpdateCheck = true;
+  }
+}
+
+async function _probeCloudAuthExpired() {
+  if (!ST.isCloud && !isLikelyCloudHost()) return false;
+  try {
+    const r = await fetch('/api/health', { cache: 'no-store', redirect: 'manual' });
+    if (r.type === 'opaqueredirect' || r.status === 401 || r.status === 403) {
+      ST.authExpired = true;
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
 
 function _currentScopeKey() {
   return `${ST.rng}|${ST.pf}|${ST.client}|${ST.mod || ''}|${ST.modPf || ''}`;
@@ -5325,24 +5428,46 @@ function invalidateSnapshotMemCache() {
   _cloudBundleRev = null;
 }
 
-async function prefetchCloudBundle(force = false) {
-  if (!ST.isCloud || window.location.protocol === 'file:') return;
+async function prefetchCloudBundle(force = false, applyCurrent = false) {
+  if ((!ST.isCloud && !isLikelyCloudHost()) || window.location.protocol === 'file:') return false;
   const revTag = `${ST.lastRev || ''}|${ST.cloudSyncedAt || 0}`;
-  if (!force && _cloudBundleRev === revTag) return;
+  if (!force && _cloudBundleRev === revTag) return true;
   if (_cloudBundlePromise) return _cloudBundlePromise;
   _cloudBundlePromise = (async () => {
     try {
-      const resp = await fetch('/api/cloud/bundle', { cache: 'no-store' });
-      if (!resp.ok) return;
+      const resp = await fetch('/api/cloud/bundle', { cache: 'no-store', redirect: 'manual' });
+      if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
+        ST.authExpired = true;
+        ST.connectionError = true;
+        renderLiveBadge();
+        return false;
+      }
+      if (!resp.ok) return false;
       const payload = await resp.json();
       if (payload && payload.ok && payload.slices && typeof payload.slices === 'object') {
+        ST.authExpired = false;
+        ST.connectionError = false;
+        if (payload.meta) _applyCloudMetaEnvelope(payload.meta);
         for (const [k, snap] of Object.entries(payload.slices)) {
           if (snap && typeof snap === 'object') _snapMemCache.set(k, snap);
         }
-        _cloudBundleRev = revTag;
+        _cloudBundleRev = `${ST.lastRev || ''}|${ST.cloudSyncedAt || 0}`;
+        if (applyCurrent && _snapMemCache.has(_currentScopeKey())) {
+          _applySnapshotData(_snapMemCache.get(_currentScopeKey()), { skipBundlePrefetch: true });
+        } else {
+          renderLiveBadge();
+          renderUpdateBadge();
+        }
+        return true;
       }
+      return false;
     } catch (_) {
-      // non-fatal background optimization
+      await _probeCloudAuthExpired();
+      if (ST.authExpired) {
+        ST.connectionError = true;
+        renderLiveBadge();
+      }
+      return false;
     } finally {
       _cloudBundlePromise = null;
     }
@@ -5353,18 +5478,28 @@ async function prefetchCloudBundle(force = false) {
 function _applySnapshotData(data, opts = {}) {
   ST.serverConnected = true;
   ST.connectionError = false;
+  ST.authExpired = false;
   ST.serverMode = data.meta?.mode || 'live';
   ST.isCloud = Boolean(data.meta?.cloud?.enabled);
-  if (data.meta?.cloud?.syncedAt) ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
+  if (data.meta?.cloud?.syncedAt) {
+    ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
+    try { localStorage.setItem('confluo_cloud_synced_at_v1', String(ST.cloudSyncedAt)); } catch (_) {}
+  }
+  if (data.meta?.cloud?.revision !== undefined && data.meta.cloud.revision !== '') ST.lastRev = data.meta.cloud.revision;
+  if (data.meta?.cloud?.quotaRev !== undefined) ST.lastQuotaRev = Number(data.meta.cloud.quotaRev);
   ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
   ST.snap = data;
   if (ST.rng === '7d' && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
     try {
       const slimSessions = Array.isArray(data.sessions)
-        ? data.sessions.slice(0, 8).map(s => ({ ...s, turns: [], children: [] }))
+        ? data.sessions.slice(0, ST.isCloud ? 24 : 16).map(s => ({
+            ...s,
+            turns: [],
+            children: Array.isArray(s.children) ? s.children.slice(0, 12).map(ch => ({ ...ch, turns: [] })) : []
+          }))
         : [];
       const slimBoot = { ...data, sessions: slimSessions };
-      localStorage.setItem('confluo_boot_snap_7d_v2', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
+      localStorage.setItem('confluo_boot_snap_7d_v3', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
     } catch (_) {}
   }
   const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
@@ -5379,6 +5514,23 @@ function _applySnapshotData(data, opts = {}) {
   if (data.meta?.mod !== undefined && data.meta.mod !== ST.mod) ST.mod = data.meta.mod;
   if (data.meta?.modPf !== undefined) ST.modPf = data.meta.modPf;
   if (!ST.mod) ST.modPf = null;
+
+  // If the user switched ranges while filtered to a platform that has 0 calls in this new window
+  // (while other installed platforms do have calls), auto-reset to 'all' instead of showing an empty dead platform.
+  if (!opts._autoResetPf && ST.pf !== 'all') {
+    const instH = (data.harnesses || []).filter(h => ST.installed[h.id]);
+    const selH = instH.find(h => h.id === ST.pf);
+    const hasOtherActive = instH.some(h => h.id !== ST.pf && Number(h.calls || 0) > 0);
+    if (selH && Number(selH.calls || 0) === 0 && hasOtherActive) {
+      ST.pf = 'all';
+      ST.mod = null;
+      ST.modPf = null;
+      ST.sessPage = 1;
+      fetchSnapshot({ ...opts, _autoResetPf: true });
+      return;
+    }
+  }
+
   render();
 
   const agyAge = getAgyQuotaAgeSec(data);
@@ -5407,11 +5559,10 @@ function _applySnapshotData(data, opts = {}) {
     });
   }
   if (ST.isCloud) {
-    setTimeout(() => prefetchCloudBundle(false), 120);
-    if (!_didRegisterCloudSw && 'serviceWorker' in navigator && window.location.protocol === 'https:') {
-      _didRegisterCloudSw = true;
-      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    if (!opts.skipBundlePrefetch) {
+      setTimeout(() => prefetchCloudBundle(false, false), 120);
     }
+    _registerCloudSwIfNeeded();
   }
 }
 
@@ -5435,7 +5586,13 @@ async function fetchSnapshot(opts = {}) {
     mod_pf: ST.modPf || ''
   });
   try {
-    const resp = await fetch(`/api/snapshot?${params.toString()}`, { cache: 'no-store' });
+    const resp = await fetch(`/api/snapshot?${params.toString()}`, { cache: 'no-store', redirect: 'manual' });
+    if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
+      ST.authExpired = true;
+      ST.connectionError = true;
+      render();
+      return { ok: false, applied: false, authExpired: true };
+    }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     if (seq !== _fetchSeq) return { ok: true, applied: false };
@@ -5446,6 +5603,7 @@ async function fetchSnapshot(opts = {}) {
     _applySnapshotData(data, opts);
     return { ok: true, applied: true };
   } catch (err) {
+    await _probeCloudAuthExpired();
     ST.connectionError = true;
     if (!ST.serverConnected) {
       ST.serverMode = 'error';
@@ -5557,15 +5715,26 @@ function fmtGap(sec) {
 function renderLiveBadge() {
   const btn = document.getElementById('live-refresh-btn');
   if (!btn) return;
+  if (ST.authExpired && window.location.protocol !== 'file:') {
+    btn.classList.remove('hidden');
+    btn.innerHTML = `<span style="color:var(--w-tx)">${L('🔒 云端登录过期 · 重新验证', '🔒 Session expired · Sign in')}</span>`;
+    btn.dataset.tip = encodeURIComponent(L(
+      '<strong>Cloudflare Access 登录态已过期</strong><div>点击将清理本地壳缓存并跳转至安全邮箱验证页面（云端服务本身正常）。</div>',
+      '<strong>Cloudflare Access session expired</strong><div>Click to clear cached shell and re-authenticate (cloud service is online).</div>'
+    ));
+    btn.onclick = () => triggerCloudRelogin();
+    return;
+  }
   if (!ST.serverConnected) {
     btn.classList.remove('hidden');
     if (window.location.protocol !== 'file:' && ST.connectionError) {
-      btn.innerHTML = `<span style="color:var(--w-tx)">${L('⚠ 本地服务未连接 · 重试', '⚠ Server offline · Retry')}</span>`;
-      btn.dataset.tip = encodeURIComponent(L(
-        '<strong>无法连接本地 Agent Confluo 服务</strong><div>请确认 <code>agent-confluo</code> 仍在运行，点击立即重试拉取实时快照。</div>',
-        '<strong>Cannot reach local Agent Confluo server</strong><div>Make sure <code>agent-confluo</code> is running, then click to retry.</div>'
-      ));
-      btn.onclick = () => fetchSnapshot();
+      const cloudHost = ST.isCloud || isLikelyCloudHost();
+      btn.innerHTML = `<span style="color:var(--w-tx)">${cloudHost ? L('⚠ 云端暂不可达 · 重试', '⚠ Cloud unreachable · Retry') : L('⚠ 本地服务未连接 · 重试', '⚠ Server offline · Retry')}</span>`;
+      btn.dataset.tip = encodeURIComponent(cloudHost
+        ? L('<strong>暂时无法连接云端快照</strong><div>可能是当前跨境网络抖动或登录态过期，点击立即重试。</div>', '<strong>Cloud snapshot temporarily unreachable</strong><div>Network hiccup or expired Access session; click to retry.</div>')
+        : L('<strong>无法连接本地 Agent Confluo 服务</strong><div>请确认 <code>agent-confluo</code> 仍在运行，点击立即重试拉取实时快照。</div>', '<strong>Cannot reach local Agent Confluo server</strong><div>Make sure <code>agent-confluo</code> is running, then click to retry.</div>')
+      );
+      btn.onclick = () => fetchSnapshot({ bypassCache: true });
       return;
     }
     btn.innerHTML = `<span style="color:var(--a-tx)">${L('✦ 离线演示', '✦ Offline Demo')}</span>`;
@@ -5585,14 +5754,14 @@ function renderLiveBadge() {
     ));
     btn.onclick = null;
   } else if (ST.connectionError) {
-    const scanTs = ST.snap?.meta?.lastScanTs || 0;
+    const scanTs = ST.isCloud ? (ST.cloudSyncedAt || ST.snap?.meta?.lastScanTs || 0) : (ST.snap?.meta?.lastScanTs || 0);
     const scanAt = scanTs > 0 ? new Date(scanTs * 1000).toTimeString().slice(0, 8) : '—';
-    btn.innerHTML = `<span style="color:var(--w-tx)">${L('⚠ 连接中断 · 重试', '⚠ Disconnected · Retry')}</span>`;
-    btn.dataset.tip = encodeURIComponent(L(
-      `<strong>本地服务暂时不可达</strong><div>当前仍保留最近一次成功快照（${scanAt}），点击立即重连。</div>`,
-      `<strong>Local server temporarily unreachable</strong><div>Showing the last successful snapshot (${scanAt}). Click to reconnect.</div>`
-    ));
-    btn.onclick = () => fetchSnapshot();
+    btn.innerHTML = `<span style="color:var(--w-tx)">${ST.isCloud ? L('⚠ 云端拉取超时 · 重试', '⚠ Cloud timeout · Retry') : L('⚠ 连接中断 · 重试', '⚠ Disconnected · Retry')}</span>`;
+    btn.dataset.tip = encodeURIComponent(ST.isCloud
+      ? L(`<strong>云端快照暂时连接超时</strong><div>当前继续展示本地缓存快照（${scanAt}），点击立即重拉。</div>`, `<strong>Cloud fetch timed out</strong><div>Showing cached snapshot (${scanAt}). Click to retry.</div>`)
+      : L(`<strong>本地服务暂时不可达</strong><div>当前仍保留最近一次成功快照（${scanAt}），点击立即重连。</div>`, `<strong>Local server temporarily unreachable</strong><div>Showing the last successful snapshot (${scanAt}). Click to reconnect.</div>`)
+    );
+    btn.onclick = () => fetchSnapshot({ bypassCache: true });
   } else if (ST.isCloud) {
     const syncTs = ST.cloudSyncedAt || ST.lastCheckTs || ST.snap?.meta?.lastScanTs || 0;
     const syncDate = syncTs > 0 ? new Date(syncTs * 1000) : null;
@@ -6185,16 +6354,17 @@ function openChartZoomModal(spec) {
   ST.activeModal = { kind: 'chart', spec, gen };
 
   const ctx = LAST_CTX;
-  const { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout } = ctx;
+  const { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout } = ctx;
   const grid = t.grid, ink3 = t.ink3, sf = t.sf, cCol = t.c, rCol = t.r, aCol = t.a, gCol = t.g, wCol = t.w, wTx = t.wTx;
   const W = 1240, H = 440, pL = 62, pR = 58, pT = 22, pB = 34;
   let title = '', subtitle = '', topControls = '', filterBar = '', legendHtml = '', svgInner = '', defaultRd = '', customChartHtml = '';
   let onWireModal = () => {};
 
   const ep = estPfx();
-  const rngPillsHtml = `<div class="pill-grp">${[['1h','1h'],['1d','24h'],['7d','7d'],['30d','30d']].map(([k,l])=>`<button data-zm-rng="${k}" class="pill-b ${ST.rng===k?'active':''}">${l}</button>`).join('')}</div>`;
-  const pfPillsHtml = (activeHarnesses && activeHarnesses.length > 1)
-    ? `<div class="pill-grp"><button data-zm-pf="all" class="pill-b ${ST.pf==='all'?'active':''}">${L('全部平台', 'All Platforms')}</button>${activeHarnesses.map(h=>`<button data-zm-pf="${escHtml(h.id)}" class="pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.short)}</button>`).join('')}</div>`
+  const rngPillsHtml = `<div class="pill-grp">${[['1h','1h'],['today',L('今日','Today')],['1d','24h'],['7d','7d'],['30d','30d']].map(([k,l])=>`<button data-zm-rng="${k}" class="pill-b ${ST.rng===k?'active':''}">${l}</button>`).join('')}</div>`;
+  const modalPfList = spec === 'act' ? (installedHarnesses || activeHarnesses || []) : (activeHarnesses || []);
+  const pfPillsHtml = (modalPfList.length > 1)
+    ? `<div class="pill-grp"><button data-zm-pf="all" class="pill-b ${ST.pf==='all'?'active':''}">${L('全部平台', 'All Platforms')}</button>${modalPfList.map(h=>`<button data-zm-pf="${escHtml(h.id)}" class="pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.short)}</button>`).join('')}</div>`
     : '';
 
   if (spec === 'act') {
@@ -6300,8 +6470,9 @@ function openChartZoomModal(spec) {
           el.classList.add('is-sel');
           const lblEsc = escHtml(trDyn(d.lbl));
           let pfPart = '';
-          if (v > 0 && ST.pf === 'all' && activeHarnesses.length > 1 && d.byPf) {
-            const pChunks = activeHarnesses
+          const actPfList = installedHarnesses || activeHarnesses || [];
+          if (v > 0 && ST.pf === 'all' && actPfList.length > 1 && d.byPf) {
+            const pChunks = actPfList
               .map(h => {
                 const pv = +(d.byPf[h.id] || 0) * (ST.serverConnected ? 1.0 : pfCliFactor(h.id));
                 return pv > 0 ? `<span style="color:var(--${h.txKey})">${escHtml(h.short)} ${fmtTokM(pv)}</span>` : '';
@@ -6813,8 +6984,9 @@ function openChartZoomModal(spec) {
 async function syncQuotas(force = true) {
   if (ST.quotaSyncing) return;
   if (ST.isCloud) {
-    ST.quotaStatusNote = L('云端只读快照 · 主机在线时自动更新额度', 'Cloud read-only snapshot · quotas sync when host is online');
-    await fetchSnapshot();
+    ST.quotaStatusNote = L('云端只读快照 · 主机在线每 15m 自动更新额度', 'Cloud read-only snapshot · quotas auto-sync every 15m when host is online');
+    invalidateSnapshotMemCache();
+    await fetchSnapshot({ bypassCache: true });
     return;
   }
   ST.quotaSyncing = true;
@@ -6863,10 +7035,11 @@ async function syncQuotas(force = true) {
 function buildOfflineSnapshot() {
   const ds = DATA[ST.rng], sc = ds.scale;
   const rngAdj = {
-    '1h':  { cache:+1.1, ttft:-0.35, vis:+4.2, raw:+2.8, waste:-1.8, pts:12, unit:'每 5 分钟 · 12 点' },
-    '1d':  { cache:-1.6, ttft:+0.42, vis:-3.4, raw:-2.1, waste:+1.5, pts:24, unit:'逐小时 · 24 点' },
-    '7d':  { cache:0,    ttft:0,     vis:0,    raw:0,    waste:0,    pts:7,  unit:'逐日 · 7 点' },
-    '30d': { cache:+0.6, ttft:-0.15, vis:+1.3, raw:+0.9, waste:-0.8, pts:30, unit:'逐日 · 30 点' }
+    '1h':    { cache:+1.1, ttft:-0.35, vis:+4.2, raw:+2.8, waste:-1.8, pts:12, unit:'每 5 分钟 · 12 点' },
+    'today': { cache:-0.9, ttft:+0.22, vis:-1.8, raw:-1.1, waste:+0.9, pts:Math.max(1, Math.min(24, Math.ceil((ds.labels?.length || 24) / 6))), unit:`逐小时 · ${Math.max(1, Math.min(24, Math.ceil((ds.labels?.length || 24) / 6)))} 点` },
+    '1d':    { cache:-1.6, ttft:+0.42, vis:-3.4, raw:-2.1, waste:+1.5, pts:24, unit:'逐小时 · 24 点' },
+    '7d':    { cache:0,    ttft:0,     vis:0,    raw:0,    waste:0,    pts:7,  unit:'逐日 · 7 点' },
+    '30d':   { cache:+0.6, ttft:-0.15, vis:+1.3, raw:+0.9, waste:-0.8, pts:30, unit:'逐日 · 30 点' }
   }[ST.rng];
   const activeH = HARNESSES.filter(h => ST.installed[h.id]);
   if (ST.pf !== 'all' && !ST.installed[ST.pf]) ST.pf = 'all';
@@ -6931,7 +7104,7 @@ function buildOfflineSnapshot() {
   const rawTpsAvg = rawMs.length ? +(rawMs.reduce((a,b)=>a+b.raw, 0) / rawMs.length).toFixed(1) : null;
   const rawSubTxt = !rawMs.length ? `正文 ${visTps.toFixed(1)}` : `E2E ${e2eTps.toFixed(1)}`;
   const sess = Math.max(1, Math.round(harnesses.filter(x => effPf==='all' || x.id===effPf).reduce((a,x)=>a+x.sess,0) * (selMod ? modShare : 1)));
-  const missCnt = Math.max(1, Math.round((ST.rng==='1h'?2:ST.rng==='1d'?7:19) * (ST.rng==='30d'?3.6:1) * (ST.pf==='all'?1:0.4)));
+  const missCnt = Math.max(1, Math.round((ST.rng==='1h'?2:ST.rng==='today'?5:ST.rng==='1d'?7:19) * (ST.rng==='30d'?3.6:1) * (ST.pf==='all'?1:0.4)));
 
   const quotas = [];
   activeH.forEach(h => h.quotaCols.forEach(q => {
@@ -6964,7 +7137,8 @@ function buildOfflineSnapshot() {
     });
   }
 
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
+  const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
   const sessions = SESSIONS.filter(s => s.ageHours <= maxAgeH && ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod||(s.model===selMod.id && s.pf===selMod.pf)));
 
   return {
@@ -7021,11 +7195,12 @@ function render(opts = {}) {
   const cTx = t.cTx, aTx = t.aTx, rTx = t.rTx, gTx = t.gTx, wTx = t.wTx;
   const ink = t.ink, ink3 = t.ink3, grid = t.grid;
 
-  const activeHarnesses = (snap.harnesses || []).filter(h => ST.installed[h.id]);
-  const hById = Object.fromEntries(activeHarnesses.map(h => [h.id, h]));
+  const installedHarnesses = (snap.harnesses || []).filter(h => ST.installed[h.id]);
+  const activeHarnesses = installedHarnesses.filter(h => Number(h.calls || 0) > 0);
+  const hById = Object.fromEntries(installedHarnesses.map(h => [h.id, h]));
   if (ST.pf !== 'all' && !ST.installed[ST.pf]) ST.pf = 'all';
 
-  // Header dynamic alphabetical platform filter + optional T3 entry filter + Datasources pill
+  // Header dynamic alphabetical platform filter (strictly platforms with calls in the selected range)
   document.getElementById('pf-bar').innerHTML = `
     <button data-pf="all" class="pf-b pill-b ${ST.pf==='all'?'active':''}">${L('全部','All')} (${activeHarnesses.length})</button>
     ${activeHarnesses.map(h => `<button data-pf="${escHtml(h.id)}" class="pf-b pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.id)}</button>`).join('')}`;
@@ -7042,10 +7217,10 @@ function render(opts = {}) {
     clBar.innerHTML = '';
   }
   const totalEngineCnt = (snap.sources && snap.sources.length) || HARNESSES.length;
-  document.getElementById('open-sources').textContent = `⚙ ${L('数据源','Sources')} ${activeHarnesses.length}/${totalEngineCnt}`;
+  document.getElementById('open-sources').textContent = `⚙ ${L('数据源','Sources')} ${installedHarnesses.length}/${totalEngineCnt}`;
   renderUpdateBadge();
 
-  const models = (snap.models || []).filter(m => ST.installed[m.pf] && (ST.pf === 'all' || m.pf === ST.pf));
+  const models = (snap.models || []).filter(m => ST.installed[m.pf] && Number(m.calls || 0) > 0 && (ST.pf === 'all' || m.pf === ST.pf));
   const selMod = ST.mod ? (models.find(m => m.id === ST.mod && (!ST.modPf || m.pf === ST.modPf)) || models.find(m => m.id === ST.mod)) : null;
   if (ST.mod && !selMod) { ST.mod = null; ST.modPf = null; }
   const effPf = selMod ? selMod.pf : ST.pf;
@@ -7057,7 +7232,7 @@ function render(opts = {}) {
   if (clearModBtn) clearModBtn.onclick = () => window.clearMod();
 
   const kpi = snap.kpi || { totTokM:0, outM:0, costUsd:0, savedUsd:0, cachePct:0, warmCachePct:0, cacheWritePct:null, visTps:0, rawSubTxt:'OTPS N/A', calls:0, sess:0, wastePct:0, missCnt:0, barSummary:L('暂无数据','No data') };
-  const rngLabel = ST.rng==='1h' ? L('近 1 小时','Last 1 Hour') : ST.rng==='1d' ? L('近 24 小时','Last 24 Hours') : ST.rng==='7d' ? L('近 7 天','Last 7 Days') : L('近 30 天','Last 30 Days');
+  const rngLabel = ST.rng==='1h' ? L('近 1 小时','Last 1 Hour') : ST.rng==='today' ? L('今日','Today') : ST.rng==='1d' ? L('近 24 小时','Last 24 Hours') : ST.rng==='7d' ? L('近 7 天','Last 7 Days') : L('近 30 天','Last 30 Days');
   const scopeEl = document.getElementById('scope-label');
   if (scopeEl) {
     scopeEl.textContent = selMod
@@ -7153,7 +7328,7 @@ function render(opts = {}) {
     ? [mixHex(t.sfHex, t.ink, 0.055), mixHex(t.sfHex, actCol, 0.24), mixHex(t.sfHex, actCol, 0.48), mixHex(t.sfHex, actCol, 0.78), mixHex(actCol, '#1a1422', 0.22)]
     : [mixHex(t.sfHex, '#ffffff', 0.055), mixHex(t.sfHex, actCol, 0.26), mixHex(t.sfHex, actCol, 0.52), mixHex(t.sfHex, actCol, 0.80), mixHex(actCol, '#ffffff', 0.14)];
   const actVal = d => {
-    const pfs = ST.pf === 'all' ? activeHarnesses.map(h => h.id) : [ST.pf];
+    const pfs = ST.pf === 'all' ? installedHarnesses.map(h => h.id) : [ST.pf];
     const sum = pfs.reduce((s, id) => s + (d.byPf[id] || 0) * (ST.serverConnected ? 1.0 : pfCliFactor(id)), 0);
     return +sum.toFixed(3);
   };
@@ -7541,7 +7716,7 @@ function render(opts = {}) {
         </div>
         ${t3Strip}
       </div>`;
-  }).join('') || `<div class="well p-4 text-center l5">${L('未检测到本地平台日志','No local agent logs detected')}</div>`;
+  }).join('') || `<div class="well p-4 text-center l5">${installedHarnesses.length > 0 ? L(`${rngLabel}内暂无平台调用记录`, `No platform calls in ${rngLabel}`) : L('未检测到本地平台日志','No local agent logs detected')}</div>`;
 
   // ROW 4: MODEL TABLE (REAL PER-RANGE METRICS, REGRESSION TTFT/OTPS ESTIMATES, P50/P95 & 4-PART TOKENS)
   const naTimingTip = encodeURIComponent(L(
@@ -7618,7 +7793,7 @@ function render(opts = {}) {
   const gapData = diag.gapBins;
   const hoursData = diag.hours;
   const tObj = ST.tm === 'time'
-    ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='1d'?36:ST.rng==='30d'?10:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
+    ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='today'?Math.max(1, Math.ceil((ser.labels?.length||1)/4)):ST.rng==='1d'?36:ST.rng==='30d'?10:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
     : { labels: lenCur.labels, step: 1, raw: lenCur.raw, rawEst: !!lenCur.rawEst, e2e: lenCur.e2e, vis: lenCur.vis };
 
   const avgArr = arr => {
@@ -7705,7 +7880,7 @@ function render(opts = {}) {
   const bVals = [];
   for (let gi = 0; gi < ser.labels.length; gi += bg) {
     const sliceEnd = Math.min(ser.labels.length, gi + bg);
-    const lb = ST.rng === '1d' ? `${ser.labels[gi].slice(0,2)}h` : ser.labels[gi];
+    const lb = (ST.rng === '1d' || (ST.rng === 'today' && bg >= 6)) ? `${ser.labels[gi].slice(0,2)}h` : ser.labels[gi];
     if (ST.bm === 'calls') {
       const segs = barHarnesses.map(h => {
         const sKey = (selMod && selMod.pf === h.id && ser.byPf[selMod.id]) ? selMod.id : h.id;
@@ -7755,7 +7930,7 @@ function render(opts = {}) {
   }
   const maxB = ST.bm==='calls' ? arrMax(bVals.map(v=>v.tot), 10)*1.12 : 100;
   const BW=286, BH=104, bpL=32, bpR=10, bpT=6, bpB=17, bPlot=BW-bpL-bpR, bN=bVals.length, slot=bPlot/Math.max(1,bN), barW=Math.max(3.5,Math.min(18,slot*0.64));
-  const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='1h'?4:ST.rng==='1d'?8:10;
+  const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='1h'?4:ST.rng==='today'?Math.max(1, Math.ceil(bN/4)):ST.rng==='1d'?8:10;
   document.getElementById('bar-chart').innerHTML = `
     <svg id="b-svg" viewBox="0 0 ${BW} ${BH}" class="w-full h-[104px] block select-none">
       ${[0,maxB/2,maxB].map(v=>`<line x1="${bpL}" y1="${by(v)}" x2="${BW-bpR}" y2="${by(v)}" stroke="${grid}"/><text x="${bpL-4}" y="${by(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${ST.bm==='calls'?(v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)):Math.round(v)+'%'}</text>`).join('')}
@@ -7763,7 +7938,7 @@ function render(opts = {}) {
         const x = bpL + i*slot + (slot-barW)/2, sh = (i%bTick===0)||i===bN-1;
         const anc = i===0 ? 'start' : i===bN-1 ? 'end' : 'middle';
         const txPos = i===0 ? bpL : i===bN-1 ? BW-bpR : x+barW/2;
-        const tickTxt = (ST.rng==='1h' || ST.rng==='1d') ? v.lb : v.lb.slice(-2);
+        const tickTxt = (ST.rng==='1h' || ST.rng==='today' || ST.rng==='1d') ? v.lb : v.lb.slice(-2);
         let rects = '';
         if (ST.bm === 'calls') {
           let curY = BH - bpB;
@@ -7834,7 +8009,8 @@ function render(opts = {}) {
   }).join('');
 
   // ROW 6: HIERARCHICAL SINGLE SESSIONS (PAGINATED 8/PAGE + NESTED CHILD SESSIONS 5/PAGE + 3-MODE CHART + ADAPTIVE X-AXIS!)
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
+  const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
   const fmtSec = sec => sec >= 3600 ? `${Math.floor(sec/3600)}h${String(Math.floor((sec%3600)/60)).padStart(2,'0')}m` : sec >= 60 ? `${Math.floor(sec/60)}m${String(Math.round(sec%60)).padStart(2,'0')}s` : `${Math.round(sec)}s`;
   const fmtK = k => k >= 1000 ? `${(k/1000).toFixed(2)}M` : `${k.toFixed(1)}k`;
   const calcSessStats = turns => {
@@ -8344,7 +8520,7 @@ function render(opts = {}) {
   }
 
   syncDynamicArtSlots();
-  LAST_CTX = { t, ser, activeSeries, activeHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
+  LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
   wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, actDays, actVals, weeklySums, actDefaultReadout);
 }
 
@@ -8868,10 +9044,19 @@ async function pollVersionHeartbeat() {
   _versionPolling = true;
   if (ST.isCloud) _lastCloudPollMs = Date.now();
   try {
-    const resp = await fetch('/api/version', { cache: 'no-store' });
+    const resp = await fetch('/api/version', { cache: 'no-store', redirect: 'manual' });
+    if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
+      if (ST.isCloud || isLikelyCloudHost()) {
+        ST.authExpired = true;
+        ST.connectionError = true;
+        renderLiveBadge();
+      }
+      return;
+    }
     if (!resp.ok) return;
     const v = await resp.json();
     if (!v || !v.ok || (v.mode !== 'live' && v.mode !== 'cloud')) return;
+    ST.authExpired = false;
     const prevSyncedAt = ST.cloudSyncedAt;
     if (v.cloud && v.syncedAt) {
       ST.cloudSyncedAt = Number(v.syncedAt);
@@ -8903,7 +9088,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('focus', () => pollVersionHeartbeat());
 function restoreBootSnapshot() {
   try {
-    const raw = localStorage.getItem('confluo_boot_snap_7d_v2') || localStorage.getItem('confluo_boot_snap_v1');
+    const raw = localStorage.getItem('confluo_boot_snap_7d_v3') || localStorage.getItem('confluo_boot_snap_7d_v2') || localStorage.getItem('confluo_boot_snap_v1');
     if (!raw) return false;
     const obj = JSON.parse(raw);
     if (!obj || !obj.data || obj.rng !== ST.rng) return false;
@@ -8915,6 +9100,8 @@ function restoreBootSnapshot() {
     ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || '');
     const cachedSyncAt = Number(localStorage.getItem('confluo_cloud_synced_at_v1') || 0);
     ST.cloudSyncedAt = Number(data.meta?.cloud?.syncedAt || cachedSyncAt || 0);
+    if (data.meta?.cloud?.revision !== undefined && data.meta.cloud.revision !== '') ST.lastRev = data.meta.cloud.revision;
+    if (data.meta?.cloud?.quotaRev !== undefined) ST.lastQuotaRev = Number(data.meta.cloud.quotaRev);
     ST.snap = data;
     if (data.installed) ST.installed = { ...data.installed };
     if (data.meta?.quotaSyncTime) ST.quotaSyncTime = data.meta.quotaSyncTime;
@@ -8928,7 +9115,8 @@ function restoreBootSnapshot() {
 initArtPetInteractions();
 if (window.location.protocol !== 'file:') {
   restoreCachedExternalThemes();
-  if (!restoreBootSnapshot()) {
+  const didBootSnap = restoreBootSnapshot();
+  if (!didBootSnap) {
     const initTheme = THEMES[ST.theme];
     if (initTheme) {
       applyThemeTokens(initTheme);
@@ -8937,11 +9125,22 @@ if (window.location.protocol !== 'file:') {
     }
   }
   loadExternalThemes();
-  fetchSnapshot({ bypassCache: true }).then(() => {
-    _lastFullRenderMs = Date.now();
-    pollVersionHeartbeat();
-    setTimeout(() => prewarmThemeGroup(ST.tgrp), 1200);
-  });
+  if (didBootSnap && (ST.isCloud || isLikelyCloudHost())) {
+    _registerCloudSwIfNeeded();
+    prefetchCloudBundle(true, true).then(ok => {
+      _lastFullRenderMs = Date.now();
+      if (!ok) {
+        fetchSnapshot({ bypassCache: true }).then(() => { _lastFullRenderMs = Date.now(); });
+      }
+      setTimeout(() => prewarmThemeGroup(ST.tgrp), 1500);
+    });
+  } else {
+    fetchSnapshot({ bypassCache: true }).then(() => {
+      _lastFullRenderMs = Date.now();
+      if (!ST.isCloud || !ST.cloudSyncedAt) pollVersionHeartbeat();
+      setTimeout(() => prewarmThemeGroup(ST.tgrp), 1200);
+    });
+  }
   setInterval(() => pollVersionHeartbeat(), 3000);
 } else {
   render();

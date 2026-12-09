@@ -6,5 +6,6 @@
   "cf_access_client_secret": "YOUR_SERVICE_TOKEN_CLIENT_SECRET",
   "host_label": "My-Workstation",
   "min_interval_sec": 180,
+  "quota_sync_interval_sec": 900,
   "include_titles": true
 }

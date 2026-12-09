@@ -48,7 +48,7 @@ from .updater import load_cached_update_status
 
 _MAX_TURNS_SESSIONS = 160
 _MAX_TOP_MODELS_PER_RANGE = 6
-_RANGES = ("1h", "1d", "7d", "30d")
+_RANGES = ("1h", "today", "1d", "7d", "30d")
 
 
 def default_cloud_config_path() -> Path:
@@ -80,6 +80,7 @@ class CloudSyncConfig:
     host_label: str = "Mac"
     min_interval_sec: int = 180
     include_titles: bool = True
+    quota_sync_interval_sec: int = 900
 
     def endpoint_host(self) -> str:
         return (urlparse(self.endpoint).hostname or "").lower()
@@ -128,6 +129,11 @@ def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None
     except (TypeError, ValueError):
         min_int = 180
     include_titles = bool(raw.get("include_titles", True))
+    try:
+        raw_qint = int(raw.get("quota_sync_interval_sec", 900))
+        quota_sync_int = 0 if raw_qint <= 0 else max(300, min(86400, raw_qint))
+    except (TypeError, ValueError):
+        quota_sync_int = 900
 
     return CloudSyncConfig(
         enabled=True,
@@ -138,6 +144,7 @@ def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None
         host_label=host_label,
         min_interval_sec=min_int,
         include_titles=include_titles,
+        quota_sync_interval_sec=quota_sync_int,
     )
 
 
@@ -203,6 +210,9 @@ _VOLATILE_HASH_KEYS = frozenset(
         "quotaSyncTime",
         "quotaSyncedTs",
         "syncedTs",
+        "syncedAt",
+        "revision",
+        "quotaRev",
     }
 )
 
@@ -245,6 +255,9 @@ def build_cloud_entries(
     cloud_meta_block = {
         "enabled": True,
         "hostLabel": host_label,
+        "syncedAt": synced_at,
+        "revision": str(ver.get("revision") or ""),
+        "quotaRev": int(ver.get("quotaRev") or 0),
     }
 
     base_7d = json.loads(
@@ -401,7 +414,18 @@ def build_cloud_packs(
     meta, entries = build_cloud_entries(ctx, host_label=host_label, include_titles=include_titles)
 
     snap_items: dict[str, bytes] = {"meta": _json_bytes(meta)}
-    snap_sig_parts: list[tuple[str, str]] = [("quotaRev", str(meta.get("quotaRev") or 0))]
+    # Include a 30-min quota-sync freshness bucket so cloud quotaSyncTime stays fresh even if % didn't change,
+    # while any actual quota % change updates immediately via the slice payloads themselves.
+    quota_ts_bucket = 0
+    base_snap_raw = entries.get(make_snapshot_key("7d", "all", "all"))
+    if base_snap_raw:
+        try:
+            q_ts = float((json.loads(base_snap_raw[0].decode("utf-8")).get("meta") or {}).get("quotaSyncedTs") or 0.0)
+            if q_ts > 0:
+                quota_ts_bucket = int(q_ts // 1800)
+        except Exception:
+            quota_ts_bucket = 0
+    snap_sig_parts: list[tuple[str, str]] = [("quotaTsBucket", str(quota_ts_bucket))]
     turn_items: dict[str, bytes] = {}
     turn_sig_parts: list[tuple[str, str]] = []
 
@@ -568,9 +592,23 @@ class CloudSyncWorker(threading.Thread):
         self._pending_since: float = 0.0
         self._last_push_ts: float = 0.0
         self._backoff_until: float = 0.0
+        self._next_quota_check_ts: float = 0.0
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _maybe_refresh_quotas(self, now: float) -> None:
+        q_int = self._cfg.quota_sync_interval_sec
+        if q_int <= 0 or now < self._next_quota_check_ts or self._ctx.demo:
+            return
+        try:
+            res = self._ctx.sync_quotas(force=False, policy="open15m", min_cooldown_sec=q_int)
+            if res.get("agyMissing"):
+                self._next_quota_check_ts = now + 3600.0
+            else:
+                self._next_quota_check_ts = now + 60.0
+        except Exception:
+            self._next_quota_check_ts = now + 300.0
 
     def run(self) -> None:
         if self._stop.wait(4.0):
@@ -582,6 +620,7 @@ class CloudSyncWorker(threading.Thread):
                     if self._stop.wait(30.0):
                         break
                     continue
+                self._maybe_refresh_quotas(now)
                 ver = self._ctx.get_version_info()
                 sig = (str(ver.get("revision") or ""), int(ver.get("quotaRev") or 0))
                 need_push = self._last_sig is None or sig != self._last_sig
@@ -646,6 +685,7 @@ def run_cloud_cli(argv: list[str]) -> int:
         print(f"[Agent Confluo] Cloud sync:   enabled -> {cfg.endpoint_host()}")
         print(f"[Agent Confluo] Host label:   {cfg.host_label}")
         print(f"[Agent Confluo] Min interval: {cfg.min_interval_sec}s (change-gated)")
+        print(f"[Agent Confluo] Quota sync:   {'off' if cfg.quota_sync_interval_sec <= 0 else f'every {cfg.quota_sync_interval_sec}s'}")
         print(f"[Agent Confluo] Titles:       {'included' if cfg.include_titles else 'redacted'}")
         print(f"[Agent Confluo] Access token: {'configured' if cfg.cf_access_client_id else 'none'}")
         return 0
@@ -659,6 +699,15 @@ def run_cloud_cli(argv: list[str]) -> int:
             return 2
         server, ctx = create_server(host="127.0.0.1", port=0, demo=False)
         try:
+            if cfg.quota_sync_interval_sec > 0:
+                try:
+                    ctx.sync_quotas(
+                        force=bool(args.force),
+                        policy="open15m",
+                        min_cooldown_sec=cfg.quota_sync_interval_sec,
+                    )
+                except Exception:
+                    pass
             ok, msg = push_cloud_snapshot(cfg, ctx, force_all=bool(args.force))
         finally:
             server.server_close()

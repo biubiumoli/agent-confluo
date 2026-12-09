@@ -430,7 +430,7 @@ def build_demo_snapshot(
     """Return a pure synthetic 4-platform + T3 Demo snapshot matching the live API contract."""
     from datetime import date, datetime, timedelta
 
-    if rng not in ("1h", "1d", "7d", "30d"):
+    if rng not in ("1h", "today", "1d", "7d", "30d"):
         rng = "7d"
     valid_pfs = {h["id"] for h in _DEMO_HARNESSES}
     if pf != "all" and pf not in valid_pfs:
@@ -439,10 +439,18 @@ def build_demo_snapshot(
         client = "all"
 
     now_ts = time.time()
-    today = date.today()
-    scale_map = {"1h": 0.032, "1d": 0.16, "7d": 1.0, "30d": 3.9}
+    now_dt = datetime.fromtimestamp(now_ts).astimezone()
+    today = now_dt.date()
+    today_mid = datetime(today.year, today.month, today.day).astimezone()
+    today_elapsed_h = max(0.5, (now_ts - today_mid.timestamp()) / 3600.0)
+    today_nb = max(6, min(144, int(round(today_elapsed_h * 6.0))))
+    today_step = 1 if today_nb <= 6 else (3 if today_nb <= 18 else (6 if today_nb <= 48 else (12 if today_nb <= 96 else 24)))
+    today_bg = 1 if today_nb <= 18 else (3 if today_nb <= 48 else 6)
+    today_sp_pts = max(1, min(24, math.ceil(today_nb / 6)))
+    scale_map = {"1h": 0.032, "today": round(0.16 * max(0.18, today_nb / 144.0), 4), "1d": 0.16, "7d": 1.0, "30d": 3.9}
     adj_map = {
         "1h": {"cache": 1.1, "ttft": -0.35, "vis": 4.2, "raw": 2.8, "waste": -1.8, "spUnit": "每 5 分钟 · 12 点", "spPts": 12, "unitNote": "每分钟 · 60 点", "step": 10, "barGroup": 5, "compress": 0},
+        "today": {"cache": -0.9, "ttft": 0.22, "vis": -1.8, "raw": -1.1, "waste": 0.9, "spUnit": f"逐小时 · {today_sp_pts} 点", "spPts": today_sp_pts, "unitNote": f"每 10 分钟 · {today_nb} 点", "step": today_step, "barGroup": today_bg, "compress": 1},
         "1d": {"cache": -1.6, "ttft": 0.42, "vis": -3.4, "raw": -2.1, "waste": 1.5, "spUnit": "逐小时 · 24 点", "spPts": 24, "unitNote": "每 10 分钟 · 144 点", "step": 24, "barGroup": 6, "compress": 1},
         "7d": {"cache": 0.0, "ttft": 0.0, "vis": 0.0, "raw": 0.0, "waste": 0.0, "spUnit": "逐日 · 7 点", "spPts": 7, "unitNote": "逐日 · 7 点", "step": 1, "barGroup": 1, "compress": 4},
         "30d": {"cache": 0.6, "ttft": -0.15, "vis": 1.3, "raw": 0.9, "waste": -0.8, "spUnit": "逐日 · 30 点", "spPts": 30, "unitNote": "逐日 · 30 点", "step": 6, "barGroup": 1, "compress": 17},
@@ -658,13 +666,14 @@ def build_demo_snapshot(
                 else:
                     arr.append(max(1, round((14 if h["id"] == "Codex" else 6) * (0.7 + 0.45 * _jtr(i, hi + 1)))))
             base_calls[h["id"]] = arr
-    elif rng == "1d":
-        labels = [f"{i // 6:02d}:{(i % 6) * 10:02d}" for i in range(144)]
+    elif rng in ("today", "1d"):
+        n_10m = today_nb if rng == "today" else 144
+        labels = [f"{i // 6:02d}:{(i % 6) * 10:02d}" for i in range(n_10m)]
         h_act = [0.22, 0.18, 0.12, 0.05, 0, 0, 0, 0, 0.02, 0.09, 0.15, 0.18, 0.11, 0.14, 0.24, 0.29, 0.26, 0.21, 0.16, 0.19, 0.28, 0.34, 0.31, 0.26]
         base_calls = {}
         for hi, h in enumerate(_DEMO_HARNESSES):
             arr = []
-            for i in range(144):
+            for i in range(n_10m):
                 hr = i // 6
                 a = h_act[hr]
                 if a <= 0 or (hr == 12 and i % 6 in (2, 3)) or (hi == 3 and hr < 13):
@@ -786,7 +795,7 @@ def build_demo_snapshot(
         for h_loc, h_pt, e2e_v, p95_v, n_v in hours_raw
     ]
 
-    max_age_h = {"1h": 1, "1d": 24, "7d": 168, "30d": 720}[rng]
+    max_age_h = {"1h": 1.0, "today": today_elapsed_h, "1d": 24.0, "7d": 168.0, "30d": 720.0}[rng]
     vis_sess: list[dict[str, Any]] = []
     for s in _DEMO_SESSIONS:
         if not (

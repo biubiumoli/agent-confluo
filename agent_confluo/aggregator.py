@@ -30,6 +30,7 @@ from .parsers.common import format_relative_age
 
 RANGE_CONFIGS: dict[str, dict[str, Any]] = {
     "1h": {"buckets": 60, "bucket_sec": 60, "step": 10, "barGroup": 5, "unitNote": "每分钟 · 60 点", "spBuckets": 12, "spUnit": "每 5 分钟 · 12 点"},
+    "today": {"buckets": 144, "bucket_sec": 600, "step": 24, "barGroup": 6, "unitNote": "每 10 分钟", "spBuckets": 24, "spUnit": "逐小时"},
     "1d": {"buckets": 144, "bucket_sec": 600, "step": 24, "barGroup": 6, "unitNote": "每 10 分钟 · 144 点", "spBuckets": 24, "spUnit": "逐小时 · 24 点"},
     "7d": {"buckets": 7, "bucket_sec": 86400, "step": 1, "barGroup": 1, "unitNote": "逐日 · 7 点", "spBuckets": 7, "spUnit": "逐日 · 7 点"},
     "30d": {"buckets": 30, "bucket_sec": 86400, "step": 6, "barGroup": 1, "unitNote": "逐日 · 30 点", "spBuckets": 30, "spUnit": "逐日 · 30 点"},
@@ -78,6 +79,16 @@ def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float]
         end_ts = end_dt.timestamp()
         start_ts = end_ts - nb * 60.0
         starts = [start_ts + i * 60.0 for i in range(nb)]
+        labels = [_local_dt(s).strftime("%H:%M") for s in starts]
+        return start_ts, end_ts, starts, labels
+
+    if rng == "today":
+        start_ts = _local_midnight(now_dt.date()).timestamp()
+        floored_min = (now_dt.minute // 10) * 10
+        end_dt = now_dt.replace(minute=floored_min, second=0, microsecond=0) + timedelta(minutes=10)
+        end_ts = end_dt.timestamp()
+        today_nb = max(1, min(144, int(round((end_ts - start_ts) / 600.0))))
+        starts = [start_ts + i * 600.0 for i in range(today_nb)]
         labels = [_local_dt(s).strftime("%H:%M") for s in starts]
         return start_ts, end_ts, starts, labels
 
@@ -1176,11 +1187,24 @@ def build_live_snapshot(
             if o_est:
                 agg_raw_est_any = True
         has_any_raw_series = any(v is not None for v in agg_raw_arr)
+        if rng == "today":
+            eff_step = 1 if nb <= 6 else (3 if nb <= 18 else (6 if nb <= 48 else (12 if nb <= 96 else 24)))
+            eff_bar_group = 1 if nb <= 18 else (3 if nb <= 48 else 6)
+            eff_unit_note = f"每 10 分钟 · {nb} 点"
+            eff_sp_nb = max(1, min(24, math.ceil(nb / 6)))
+            eff_sp_unit = f"逐小时 · {eff_sp_nb} 点"
+        else:
+            eff_step = cfg["step"]
+            eff_bar_group = cfg["barGroup"]
+            eff_unit_note = cfg["unitNote"]
+            eff_sp_nb = cfg["spBuckets"]
+            eff_sp_unit = cfg["spUnit"]
+
         series_out = {
             "labels": b_labels,
-            "step": cfg["step"],
-            "unitNote": cfg["unitNote"],
-            "barGroup": cfg["barGroup"],
+            "step": eff_step,
+            "unitNote": eff_unit_note,
+            "barGroup": eff_bar_group,
             "byPf": by_pf_series,
             "agg": {
                 "rawTps": agg_raw_arr if has_any_raw_series else None,
@@ -1197,7 +1221,7 @@ def build_live_snapshot(
         for r in pf_cli_rows:
             mod_groups[(r["platform"], r["model_display"])].append(r)
 
-        sp_nb = cfg["spBuckets"]
+        sp_nb = eff_sp_nb
         sp_sec = max(1.0, (end_ts - start_ts) / sp_nb)
         models_out: list[dict[str, Any]] = []
         for (mpf, mdisp), mrows in mod_groups.items():
@@ -1291,7 +1315,7 @@ def build_live_snapshot(
                     "sp": sp_otps_arr,
                     "spEst": sp_otps_est_any,
                     "spE2e": sp_e2e_arr,
-                    "spUnit": cfg["spUnit"],
+                    "spUnit": eff_sp_unit,
                 }
             )
         models_out.sort(key=lambda m: (m["pf"].lower(), -m["totTok"]))

@@ -227,14 +227,21 @@ async function handleCloudBundle(env) {
     return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
   }
   const enc = new TextEncoder();
-  const parts = [enc.encode('{"ok":true,"slices":{')];
+  const metaSlice = sliceParsedPack(parsed, ["meta"]);
+  const parts = [enc.encode('{"ok":true,')];
+  if (metaSlice) {
+    parts.push(enc.encode('"meta":'));
+    parts.push(metaSlice);
+    parts.push(enc.encode(','));
+  }
+  parts.push(enc.encode('"slices":{'));
   let first = true;
   let count = 0;
   for (const k of Object.keys(parsed.index)) {
     if (!k.startsWith("snap:")) continue;
     const scope = k.slice(5);
     const segs = scope.split("|");
-    // Preload all 4 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
+    // Preload all 5 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
     if (segs.length !== 5 || segs[2] !== "all" || segs[3] !== "" || segs[4] !== "") continue;
     if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "30d") continue;
     const slice = sliceParsedPack(parsed, [k]);
@@ -556,17 +563,25 @@ async function handleCloudUpdateCheck(request, env, url) {
 function serveServiceWorker(env) {
   const htmlVer = String(env.HTML_ETAG || "v1").replace(/[^a-zA-Z0-9_-]/g, "");
   const themeVer = String(env.THEMES_ETAG || "t1").replace(/[^a-zA-Z0-9_-]/g, "");
-  const cacheName = `confluo-shell-${htmlVer}-${themeVer}`;
+  const cacheName = `confluo-shell-v2-${htmlVer}-${themeVer}`;
   const assetCache = `confluo-assets-v1`;
   const swCode = `const SHELL_CACHE=${JSON.stringify(cacheName)};
 const ASSET_CACHE=${JSON.stringify(assetCache)};
+async function notifyAuthExpired(){
+  try{
+    const cs=await self.clients.matchAll({type:"window",includeUncontrolled:true});
+    for(const cl of cs)cl.postMessage({type:"confluo-auth-expired"});
+  }catch(_){}
+}
 self.addEventListener("install",e=>{
   e.waitUntil(
     caches.open(SHELL_CACHE).then(async c=>{
-      try{
-        const r=await fetch(new Request("/index.html",{cache:"no-cache",credentials:"same-origin",redirect:"manual"}));
-        if(r&&r.ok&&r.type==="basic"&&!r.redirected)await c.put("/index.html",r.clone());
-      }catch(_){}
+      for(const u of ["/index.html","/api/themes"]){
+        try{
+          const r=await fetch(new Request(u,{cache:"no-cache",credentials:"same-origin",redirect:"manual"}));
+          if(r&&r.ok&&r.type==="basic"&&!r.redirected)await c.put(u,r.clone());
+        }catch(_){}
+      }
     }).then(()=>self.skipWaiting())
   );
 });
@@ -589,20 +604,48 @@ self.addEventListener("fetch",e=>{
     }));
     return;
   }
+  if(p==="/api/themes"){
+    e.respondWith(caches.open(SHELL_CACHE).then(async c=>{
+      const hit=await c.match("/api/themes");
+      if(hit){
+        const reval=fetch(new Request("/api/themes",{cache:"no-cache",credentials:"same-origin",redirect:"manual"})).then(r=>{
+          if(r&&r.ok&&r.type==="basic"&&!r.redirected){
+            c.put("/api/themes",r.clone()).catch(()=>{});
+          }else if(r&&(r.status===401||r.status===403||r.redirected||r.type==="opaqueredirect")){
+            c.delete("/api/themes").catch(()=>{});
+            notifyAuthExpired();
+          }
+        }).catch(()=>{});
+        e.waitUntil(reval);
+        return hit;
+      }
+      const net=await fetch(req);
+      if(net&&net.ok&&net.type==="basic"&&!net.redirected)c.put("/api/themes",net.clone()).catch(()=>{});
+      return net;
+    }));
+    return;
+  }
   if(p==="/"||p==="/index.html"){
     e.respondWith(caches.open(SHELL_CACHE).then(async c=>{
       const hit=await c.match("/index.html");
-      const netP=fetch(new Request("/index.html",{cache:"no-cache",credentials:"same-origin",redirect:"manual"})).then(r=>{
-        if(r&&r.ok&&r.type==="basic"&&!r.redirected){
-          c.put("/index.html",r.clone()).catch(()=>{});
-        }else if(r&&(r.status===401||r.status===403||r.redirected||r.type==="opaqueredirect")){
-          c.delete("/index.html").catch(()=>{});
-        }
-        return r;
-      }).catch(()=>null);
-      if(hit){e.waitUntil(netP);return hit;}
-      const net=await netP;
-      return net||new Response("Offline",{status:503});
+      if(hit){
+        const reval=fetch(new Request("/index.html",{cache:"no-cache",credentials:"same-origin",redirect:"manual"})).then(r=>{
+          if(r&&r.ok&&r.type==="basic"&&!r.redirected){
+            c.put("/index.html",r.clone()).catch(()=>{});
+          }else if(r&&(r.status===401||r.status===403||r.redirected||r.type==="opaqueredirect")){
+            c.delete("/index.html").catch(()=>{});
+            notifyAuthExpired();
+          }
+        }).catch(()=>{});
+        e.waitUntil(reval);
+        return hit;
+      }
+      // Cache miss: pass through the original navigation request natively so Cloudflare Access 302 login never hits ERR_FAILED
+      const net=await fetch(req);
+      if(net&&net.ok&&net.type==="basic"&&!net.redirected){
+        c.put("/index.html",net.clone()).catch(()=>{});
+      }
+      return net;
     }));
   }
 });
