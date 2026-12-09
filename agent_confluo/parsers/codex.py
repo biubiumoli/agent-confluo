@@ -1,7 +1,7 @@
 """Strictly read-only, byte-prefiltered parser for Codex local session logs.
 
 Reads ONLY:
-  - ~/.codex/sessions/**/*.jsonl (and archived_sessions/**/*.jsonl)
+  - ~/.codex/sessions/**/*.jsonl (and .jsonl.zst archives + archived_sessions/**)
   - ~/.codex/session_index.jsonl (thread titles)
   - ~/.codex/state_5.sqlite (?mode=ro: parent-child spawn edges + pruned historical activity)
 NEVER reads auth.json, credentials, cookies, or any secret file.
@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,7 +25,9 @@ from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, Sess
 from ..pricing import format_model_label
 from .common import (
     clean_title,
+    extract_json_object_after_key,
     format_reset_countdown,
+    has_zstd_decoder,
     is_safe_regular_file,
     iter_jsonl_bounded,
     open_third_party_sqlite_ro,
@@ -59,6 +62,9 @@ _NEEDLES = (
 )
 
 
+_DEFAULT_CODEX_ZST_DAYS = 45.0
+
+
 def default_codex_home() -> Path:
     env_dir = os.environ.get("CODEX_HOME")
     if env_dir:
@@ -66,9 +72,34 @@ def default_codex_home() -> Path:
     return Path.home() / ".codex"
 
 
-def discover_codex_files(root: Path | None = None) -> list[Path]:
+def _codex_zst_max_age_days(override: float | None = None) -> float:
+    if override is not None:
+        return float(override)
+    raw = os.environ.get("AGENT_CONFLUO_CODEX_ZST_DAYS")
+    if raw is not None and raw.strip():
+        try:
+            v = float(raw.strip())
+            if math.isfinite(v):
+                return v
+        except ValueError:
+            pass
+    return _DEFAULT_CODEX_ZST_DAYS
+
+
+def discover_codex_files(
+    root: Path | None = None,
+    *,
+    include_zst: bool | None = None,
+    zst_max_age_days: float | None = None,
+) -> list[Path]:
+    """Discover Codex rollout JSONL files (plus recent `.jsonl.zst` archives when a zstd decoder is available)."""
     base = root or default_codex_home()
+    want_zst = has_zstd_decoder() if include_zst is None else bool(include_zst)
+    max_days = _codex_zst_max_age_days(zst_max_age_days)
+    cutoff_ts = (time.time() - max_days * 86400.0) if max_days > 0 else 0.0
+
     files: list[Path] = []
+    plain_paths: set[str] = set()
     for sub in ("sessions", "archived_sessions"):
         d = base / sub
         if not d.is_dir() or d.is_symlink():
@@ -77,9 +108,63 @@ def discover_codex_files(root: Path | None = None) -> list[Path]:
             for p in d.rglob("*.jsonl"):
                 if is_safe_regular_file(p, root=d):
                     files.append(p)
+                    plain_paths.add(str(p))
         except OSError:
             continue
+        if want_zst:
+            try:
+                for p in d.rglob("*.jsonl.zst"):
+                    if not is_safe_regular_file(p, root=d):
+                        continue
+                    # Prefer uncompressed sibling if both exist simultaneously during rotation
+                    sibling = str(p)[:-4]
+                    if sibling in plain_paths:
+                        continue
+                    if cutoff_ts > 0.0:
+                        try:
+                            if p.stat().st_mtime < cutoff_ts:
+                                continue
+                        except OSError:
+                            continue
+                    files.append(p)
+            except OSError:
+                continue
     return sorted(files)
+
+
+def count_recent_codex_zst_files(
+    root: Path | None = None,
+    *,
+    exclude_jsonl_paths: set[str] | None = None,
+    zst_max_age_days: float | None = None,
+) -> int:
+    """Count recent `.jsonl.zst` archives lacking an uncompressed sibling or preserved cache entry."""
+    base = root or default_codex_home()
+    max_days = _codex_zst_max_age_days(zst_max_age_days)
+    cutoff_ts = (time.time() - max_days * 86400.0) if max_days > 0 else 0.0
+    excluded = exclude_jsonl_paths or set()
+    cnt = 0
+    for sub in ("sessions", "archived_sessions"):
+        d = base / sub
+        if not d.is_dir() or d.is_symlink():
+            continue
+        try:
+            for p in d.rglob("*.jsonl.zst"):
+                if not is_safe_regular_file(p, root=d):
+                    continue
+                sib = str(p)[:-4]
+                if sib in excluded or Path(sib).exists():
+                    continue
+                if cutoff_ts > 0.0:
+                    try:
+                        if p.stat().st_mtime < cutoff_ts:
+                            continue
+                    except OSError:
+                        continue
+                cnt += 1
+        except OSError:
+            continue
+    return cnt
 
 
 def load_codex_titles(root: Path | None = None) -> dict[str, str]:
@@ -166,8 +251,13 @@ def load_codex_historical_daily_tokens(
     known_resolved: set[str] = set()
     for kp in known_paths:
         known_resolved.add(kp)
+        if kp.endswith(".jsonl.zst"):
+            known_resolved.add(kp[:-4])
         try:
-            known_resolved.add(str(Path(kp).resolve()))
+            rk = str(Path(kp).resolve())
+            known_resolved.add(rk)
+            if rk.endswith(".jsonl.zst"):
+                known_resolved.add(rk[:-4])
         except OSError:
             pass
 
@@ -267,13 +357,22 @@ def parse_codex_file(
             size_bytes=0,
             io_error=True,
         )
+    if file_path.name.endswith(".zst") and not has_zstd_decoder():
+        return ParsedFileResult(
+            platform="Codex",
+            file_path=str(file_path),
+            mtime_ns=st.st_mtime_ns,
+            size_bytes=st.st_size,
+            io_error=True,
+        )
     import re as _re
 
+    base_stem = file_path.name[:-10] if file_path.name.endswith(".jsonl.zst") else file_path.stem
     _m_uuid = _re.search(
         r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
-        file_path.stem,
+        base_stem,
     )
-    session_id = _m_uuid.group(1).lower() if _m_uuid else file_path.stem
+    session_id = _m_uuid.group(1).lower() if _m_uuid else base_stem
     parent_session_id = ""
     seen_first_meta = False
     thread_source = "user"
@@ -785,4 +884,446 @@ def build_codex_quota_column(
         can_sync=False,
         live_local=True,
         synced_ts=synced_ts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Ephemeral `codex-bridge` usage recovery (strictly read-only fallback)
+# ---------------------------------------------------------------------------
+# When `codex-bridge` runs `codex exec --ephemeral` (e.g. one-off `codex_review`
+# with `show_in_codex_app=false`), Codex CLI discards the rollout JSONL without
+# writing to `~/.codex/sessions/` or `state_5.sqlite`. The only surviving token
+# accounting lives in `~/.codex/antigravity_bridge_sessions.json` (or an optional
+# `antigravity_bridge_usage.jsonl` ledger) and Antigravity's own tool-response
+# transcripts. Real `~/.codex/sessions/` rollouts ALWAYS take precedence by
+# `thread_id` so zero calls are ever double-counted.
+
+_BRIDGE_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_BRIDGE_MODES = frozenset(
+    {"review", "discuss", "execute", "reply:discuss", "reply:execute", "reply:review_feedback"}
+)
+_BRIDGE_COMPLETED_RE = re.compile(r"^Completed At:\s*(\S+)", re.M)
+_BRIDGE_DIRECT_JSON_RE = re.compile(r'(?:^|\n)\{\s*\n\s*"ok"\s*:')
+_BRIDGE_NUMBERED_JSON_RE = re.compile(r'(?:^|\n)1:\s*\{\s*\n2:\s+"ok"\s*:')
+_BRIDGE_LINENUM_RE = re.compile(r"(?m)^\s*\d+:\s?")
+_BRIDGE_HEADER_STR_RE = {
+    k: re.compile(rf'"{k}"\s*:\s*"([^"]*)"')
+    for k in ("mode", "transport", "thread_id", "model", "reasoning_effort", "working_dir")
+}
+_BRIDGE_SHOW_BOOL_RE = re.compile(r'"show_in_codex_app"\s*:\s*(true|false)')
+_BRIDGE_DUR_RE = re.compile(r'"duration_seconds"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+
+
+def _parse_bridge_usage_dict(usage_obj: Any) -> tuple[int, int, int, int, int] | None:
+    """Normalize codex-bridge CLI or app-server usage dicts into `(uncached, c_read, c_write, out, reas)`."""
+    if not isinstance(usage_obj, dict):
+        return None
+    src: dict[str, Any]
+    if isinstance(usage_obj.get("total"), dict):
+        src = usage_obj["total"]
+    else:
+        src = usage_obj
+
+    in_tok = safe_int(src.get("input_tokens") if "input_tokens" in src else src.get("inputTokens"))
+    c_read = min(
+        in_tok,
+        safe_int(src.get("cached_input_tokens") if "cached_input_tokens" in src else src.get("cachedInputTokens")),
+    )
+    c_write = min(
+        max(0, in_tok - c_read),
+        safe_int(
+            src.get("cache_write_input_tokens")
+            if "cache_write_input_tokens" in src
+            else src.get("cacheWriteInputTokens")
+        ),
+    )
+    out_tok = safe_int(src.get("output_tokens") if "output_tokens" in src else src.get("outputTokens"))
+    reas_tok = min(
+        out_tok,
+        safe_int(
+            src.get("reasoning_output_tokens")
+            if "reasoning_output_tokens" in src
+            else src.get("reasoningOutputTokens")
+        ),
+    )
+    if in_tok == 0 and out_tok == 0:
+        return None
+    uncached = max(0, in_tok - c_read - c_write)
+    return uncached, c_read, c_write, out_tok, reas_tok
+
+
+def _extract_bridge_payload_from_content(content: str) -> dict[str, Any] | None:
+    """Strictly parse a genuine codex-bridge MCP tool result embedded in Antigravity `GENERIC` content.
+
+    Rejects `run_command` stdout, planner prose, and arbitrary text to eliminate false positives.
+    """
+    if not content.startswith("Created At:"):
+        return None
+    prefix = content[:512]
+    if "Command exited with code" in prefix:
+        return None
+    if '"show_in_codex_app"' not in content and '"thread_id"' not in content:
+        return None
+
+    m_dir = _BRIDGE_DIRECT_JSON_RE.search(content, 0, min(len(content), 1024))
+    json_text = ""
+    if m_dir is not None:
+        brace_pos = content.find("{", m_dir.start())
+        if brace_pos >= 0:
+            json_text = content[brace_pos:]
+    else:
+        m_num = _BRIDGE_NUMBERED_JSON_RE.search(content, 0, min(len(content), 1024))
+        if m_num is not None:
+            start_pos = m_num.start()
+            if content[start_pos] == "\n":
+                start_pos += 1
+            stripped = _BRIDGE_LINENUM_RE.sub("", content[start_pos:])
+            brace_pos = stripped.find("{")
+            if brace_pos >= 0:
+                json_text = stripped[brace_pos:]
+
+    if not json_text:
+        return None
+
+    parsed: dict[str, Any] | None = None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(json_text)
+        if isinstance(obj, dict):
+            parsed = obj
+    except (json.JSONDecodeError, ValueError):
+        # Oversized line truncated past head_keep: recover the small top header fields cleanly.
+        head = json_text[:4096]
+        show_m = _BRIDGE_SHOW_BOOL_RE.search(head)
+        usage_d = extract_json_object_after_key(head.encode("utf-8", "ignore"), b"usage", from_end=False)
+        if show_m and usage_d:
+            hdr: dict[str, Any] = {
+                "show_in_codex_app": show_m.group(1) == "true",
+                "usage": usage_d,
+            }
+            for k, rx in _BRIDGE_HEADER_STR_RE.items():
+                mm = rx.search(head)
+                if mm:
+                    hdr[k] = mm.group(1)
+            dm = _BRIDGE_DUR_RE.search(head)
+            if dm:
+                try:
+                    hdr["duration_seconds"] = float(dm.group(1))
+                except ValueError:
+                    pass
+            parsed = hdr
+
+    if not isinstance(parsed, dict):
+        return None
+    if not isinstance(parsed.get("show_in_codex_app"), bool):
+        return None
+    if parsed.get("transport") not in ("cli", "app_server"):
+        return None
+    mode = str(parsed.get("mode") or "").strip()
+    if mode not in _BRIDGE_MODES:
+        return None
+    tid = str(parsed.get("thread_id") or "").strip()
+    if not _BRIDGE_UUID_RE.fullmatch(tid):
+        return None
+    return parsed
+
+
+def discover_codex_bridge_files(
+    codex_root: Path | None = None,
+    agy_root: Path | None = None,
+) -> list[tuple[str, Path]]:
+    """Discover read-only codex-bridge ledger files and Antigravity transcripts for ephemeral Codex recovery."""
+    from .antigravity import default_agy_root
+
+    out: list[tuple[str, Path]] = []
+    cdx_base = codex_root or default_codex_home()
+    for kind, fname in (
+        ("bridge_ledger", "antigravity_bridge_sessions.json"),
+        ("bridge_usage", "antigravity_bridge_usage.jsonl"),
+    ):
+        p = cdx_base / fname
+        if is_safe_regular_file(p, root=cdx_base):
+            out.append((kind, p))
+
+    agy_base = agy_root or default_agy_root()
+    brain_dir = agy_base / "brain"
+    if brain_dir.is_dir() and not brain_dir.is_symlink():
+        try:
+            for conv in sorted(brain_dir.iterdir()):
+                if not conv.is_dir() or conv.is_symlink():
+                    continue
+                logs_dir = conv / ".system_generated" / "logs"
+                if not logs_dir.is_dir() or logs_dir.is_symlink():
+                    continue
+                full_p = logs_dir / "transcript_full.jsonl"
+                comp_p = logs_dir / "transcript.jsonl"
+                if is_safe_regular_file(full_p, root=brain_dir):
+                    out.append(("agy_transcript", full_p))
+                elif is_safe_regular_file(comp_p, root=brain_dir):
+                    out.append(("agy_transcript", comp_p))
+        except OSError:
+            pass
+    return out
+
+
+def parse_codex_bridge_file(
+    kind: str,
+    file_path: Path,
+    *,
+    virtual_file_path: str | None = None,
+    skip_session_ids: set[str] | None = None,
+) -> ParsedFileResult:
+    """Parse ephemeral codex-bridge usage records strictly read-only, skipping any real rollout `thread_id`."""
+    vpath = virtual_file_path or f"codex-bridge:{file_path}"
+    try:
+        st = file_path.stat()
+    except OSError:
+        return ParsedFileResult(
+            platform="Codex",
+            file_path=vpath,
+            mtime_ns=0,
+            size_bytes=0,
+            io_error=True,
+        )
+
+    skip_lower = {s.lower() for s in (skip_session_ids or set())}
+    sessions_by_id: dict[str, SessionMeta] = {}
+    calls: list[CallEvent] = []
+    seen_sig: set[tuple[str, int, int]] = set()
+    turn_counts: dict[str, int] = defaultdict(int)
+
+    def _add_record(
+        *,
+        tid: str,
+        ts_val: float,
+        mode: str,
+        model_raw: str,
+        effort: str,
+        cwd: str,
+        dur_wall: float,
+        usage_tuple: tuple[int, int, int, int, int],
+        raw_title: str,
+    ) -> None:
+        tid_l = tid.lower()
+        if tid_l in skip_lower:
+            return
+        uncached, c_read, c_write, out_tok, reas_tok = usage_tuple
+        in_tot = uncached + c_read + c_write
+        sig = (tid_l, in_tot, out_tok)
+        if sig in seen_sig:
+            return
+        seen_sig.add(sig)
+
+        turn_counts[tid_l] += 1
+        t_idx = turn_counts[tid_l]
+        clean_model = model_raw.strip() or "gpt-6.2-sol"
+        mdisp, msub = format_model_label(clean_model, "Codex", effort.strip())
+        mode_base = mode.split(":", 1)[0].strip().lower() or "bridge"
+        mode_lbl = {"review": "Review", "discuss": "Discuss", "execute": "Execute"}.get(mode_base, "Bridge")
+        tag = f"Bridge · {mode_lbl}" if mode_lbl != "Bridge" else "Bridge"
+        wall_sec = round(min(3600.0, max(0.0, dur_wall)), 2) if math.isfinite(dur_wall) and dur_wall > 0 else 0.0
+
+        calls.append(
+            CallEvent(
+                platform="Codex",
+                session_id=tid,
+                call_id=f"{tid}:bridge:{t_idx}",
+                ts=ts_val if ts_val > 0 else st.st_mtime,
+                model_raw=clean_model,
+                model_display=mdisp,
+                model_sub=msub,
+                client="native",
+                uncached_input=uncached,
+                cache_read_tokens=c_read,
+                cache_write_tokens=c_write,
+                output_tokens=out_tok,
+                reasoning_tokens=reas_tok,
+                # Wall-clock includes unknown local shell/diff execution across multiple steps:
+                # keep duration_sec=None so per-step OTPS/TTFT stays unpolluted, and preserve wall time in tool_sec.
+                duration_sec=None,
+                ttft_sec=None,
+                tool_sec=wall_sec,
+                gap_sec=0.0,
+                cmd=mode_base[:24],
+                has_native_timing=False,
+                turn_index=t_idx,
+            )
+        )
+        prev = sessions_by_id.get(tid_l)
+        eff_ts = ts_val if ts_val > 0 else st.st_mtime
+        if prev is None:
+            proj = Path(cwd).name if cwd else ""
+            fallback_t = f"[Bridge {mode_lbl}] {proj}" if proj else f"Codex Bridge {tid[:8]}"
+            sessions_by_id[tid_l] = SessionMeta(
+                platform="Codex",
+                session_id=tid,
+                title=clean_title(raw_title or fallback_t, fallback=fallback_t),
+                client="native",
+                source_path=vpath,
+                cwd=cwd,
+                originator="codex-bridge",
+                updated_ts=eff_ts,
+                extra_tag=tag,
+            )
+        elif eff_ts > prev.updated_ts:
+            prev.updated_ts = eff_ts
+
+    try:
+        if kind == "bridge_ledger":
+            raw_obj = json.loads(file_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_obj, dict):
+                for key_tid, entry in raw_obj.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    tid = str(entry.get("thread_id") or key_tid or "").strip()
+                    if not _BRIDGE_UUID_RE.fullmatch(tid):
+                        continue
+                    u = _parse_bridge_usage_dict(entry.get("last_usage") or entry.get("usage"))
+                    if u is None:
+                        continue
+                    ts_val = parse_ts(entry.get("updated_at") or entry.get("created_at")) or st.st_mtime
+                    mode = str(entry.get("mode") or "discuss").strip()
+                    model_raw = str(entry.get("model") or "gpt-6.2-sol")
+                    effort = str(entry.get("reasoning_effort") or "")
+                    cwd = str(entry.get("working_dir") or "")
+                    label = str(entry.get("label") or "").strip()
+                    summary = str(entry.get("last_summary") or "").strip()
+                    raw_title = label or summary
+                    dur_val = float(entry.get("duration_seconds") or 0.0) if isinstance(entry.get("duration_seconds"), (int, float)) else 0.0
+                    _add_record(
+                        tid=tid,
+                        ts_val=ts_val,
+                        mode=mode,
+                        model_raw=model_raw,
+                        effort=effort,
+                        cwd=cwd,
+                        dur_wall=dur_val,
+                        usage_tuple=u,
+                        raw_title=raw_title,
+                    )
+        elif kind == "bridge_usage":
+            for raw_line, _tail, is_oversized in iter_jsonl_bounded(file_path, max_line_bytes=_LARGE_LINE_BYTES):
+                if is_oversized or b"thread_id" not in raw_line:
+                    continue
+                try:
+                    entry = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                tid = str(entry.get("thread_id") or "").strip()
+                if not _BRIDGE_UUID_RE.fullmatch(tid):
+                    continue
+                u = _parse_bridge_usage_dict(entry.get("usage") or entry.get("last_usage"))
+                if u is None:
+                    continue
+                ts_val = parse_ts(entry.get("ts") or entry.get("updated_at") or entry.get("timestamp")) or st.st_mtime
+                dur_raw = entry.get("duration_seconds")
+                dur_val = float(dur_raw) if isinstance(dur_raw, (int, float)) else 0.0
+                _add_record(
+                    tid=tid,
+                    ts_val=ts_val,
+                    mode=str(entry.get("mode") or "bridge"),
+                    model_raw=str(entry.get("model") or "gpt-6.2-sol"),
+                    effort=str(entry.get("reasoning_effort") or ""),
+                    cwd=str(entry.get("working_dir") or ""),
+                    dur_wall=dur_val,
+                    usage_tuple=u,
+                    raw_title=str(entry.get("label") or entry.get("summary") or "").strip(),
+                )
+        elif kind == "agy_transcript":
+            for raw_line, _tail, is_oversized in iter_jsonl_bounded(
+                file_path,
+                max_line_bytes=_LARGE_LINE_BYTES,
+                head_keep=8192,
+                tail_keep=256,
+            ):
+                if b"show_in_codex_app" not in raw_line or b"thread_id" not in raw_line:
+                    continue
+                if b"input_tokens" not in raw_line and b"inputTokens" not in raw_line:
+                    continue
+
+                content = ""
+                created_ts = 0.0
+                if not is_oversized:
+                    try:
+                        obj = json.loads(raw_line)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") != "GENERIC" or obj.get("status") != "DONE":
+                        continue
+                    content = str(obj.get("content") or "")
+                    created_ts = parse_ts(obj.get("created_at"))
+                else:
+                    if b'"type":"GENERIC"' not in raw_line[:512] and b'"type": "GENERIC"' not in raw_line[:512]:
+                        continue
+                    if b'"status":"DONE"' not in raw_line[:512] and b'"status": "DONE"' not in raw_line[:512]:
+                        continue
+                    # Extract the JSON-escaped `"content": "..."` string prefix safely via raw_decode
+                    head_txt = raw_line.decode("utf-8", errors="ignore")
+                    c_m = re.search(r'"created_at"\s*:\s*"([^"]+)"', head_txt[:512])
+                    if c_m:
+                        created_ts = parse_ts(c_m.group(1))
+                    cm = re.search(r'"content"\s*:\s*"', head_txt[:512])
+                    if not cm:
+                        continue
+                    # Reconstruct truncated JSON string safely
+                    frag = head_txt[cm.end() - 1 :]
+                    try:
+                        content, _ = json.JSONDecoder().raw_decode(frag)
+                    except json.JSONDecodeError:
+                        # Unterminated due to head_keep truncation: unescape up to last safe char
+                        raw_body = frag[1:]
+                        if raw_body.endswith("\\"):
+                            raw_body = raw_body[:-1]
+                        try:
+                            content = json.loads(f'"{raw_body}"')
+                        except json.JSONDecodeError:
+                            continue
+
+                payload = _extract_bridge_payload_from_content(content)
+                if payload is None:
+                    continue
+                u = _parse_bridge_usage_dict(payload.get("usage"))
+                if u is None:
+                    continue
+                tid = str(payload["thread_id"]).strip()
+                comp_m = _BRIDGE_COMPLETED_RE.search(content[:256])
+                ts_val = (parse_ts(comp_m.group(1)) if comp_m else 0.0) or created_ts or st.st_mtime
+                dur_raw = payload.get("duration_seconds")
+                dur_val = float(dur_raw) if isinstance(dur_raw, (int, float)) else 0.0
+                mode = str(payload.get("mode") or "review")
+                cwd = str(payload.get("working_dir") or "")
+                _add_record(
+                    tid=tid,
+                    ts_val=ts_val,
+                    mode=mode,
+                    model_raw=str(payload.get("model") or "gpt-6.2-sol"),
+                    effort=str(payload.get("reasoning_effort") or ""),
+                    cwd=cwd,
+                    dur_wall=dur_val,
+                    usage_tuple=u,
+                    raw_title="",
+                )
+    except (OSError, json.JSONDecodeError):
+        return ParsedFileResult(
+            platform="Codex",
+            file_path=vpath,
+            mtime_ns=st.st_mtime_ns,
+            size_bytes=st.st_size,
+            io_error=True,
+        )
+
+    sessions_list = list(sessions_by_id.values())
+    return ParsedFileResult(
+        platform="Codex",
+        file_path=vpath,
+        mtime_ns=st.st_mtime_ns,
+        size_bytes=st.st_size,
+        session=sessions_list[0] if sessions_list else None,
+        extra_sessions=sessions_list[1:],
+        calls=calls,
     )

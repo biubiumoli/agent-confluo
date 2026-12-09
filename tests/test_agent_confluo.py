@@ -2570,6 +2570,425 @@ class TestParsersAndReconciliation(unittest.TestCase):
             # 260 tok / 3.25s = 80.0 t/s exact measured E2E!
             self.assertAlmostEqual(otel_sess["turns"][0]["e2e"], 80.0, delta=0.2)
 
+    def test_codex_jsonl_zst_streaming_and_rotation_cache_preservation(self) -> None:
+        """Codex 7d+ `.jsonl.zst` archives stream via available zstd backend & preserve cache without zstd."""
+        import os
+        import sys
+        import zlib
+        from unittest import mock
+        from agent_confluo.parsers.codex import discover_codex_files, load_codex_historical_daily_tokens
+
+        now = float(int(time.time()))
+        t_recent = now - 10 * 86400  # 10 days ago (inside 30d window, rotated to .zst)
+        t_ancient = now - 60 * 86400  # 60 days ago (outside 45d default zst window)
+        u_zst = "aaaaaaaa-bbbb-cccc-dddd-111111111111"
+        u_rot = "aaaaaaaa-bbbb-cccc-dddd-222222222222"
+        u_old = "aaaaaaaa-bbbb-cccc-dddd-333333333333"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12" / "01"
+            sess_dir.mkdir(parents=True)
+
+            # Synthetic fake zstd CLI backed by zlib so tests verify real subprocess pipe streaming everywhere
+            fake_zstd = root / "fake_zstd.py"
+            fake_zstd.write_text(
+                "import sys, zlib\n"
+                "p = sys.argv[-1]\n"
+                "raw = open(p, 'rb').read()\n"
+                "if raw == b'CORRUPT':\n"
+                "    sys.exit(39)\n"
+                "sys.stdout.buffer.write(zlib.decompress(raw))\n",
+                encoding="utf-8",
+            )
+
+            def _make_codex_jsonl(sid: str, ts: float, out_tok: int) -> bytes:
+                lines = [
+                    {"timestamp": _iso(ts), "type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/zst-proj", "originator": "Codex Desktop"}},
+                    {"timestamp": _iso(ts + 0.5), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                    {"timestamp": _iso(ts + 1.0), "type": "event_msg", "payload": {"type": "task_started"}},
+                    {
+                        "timestamp": _iso(ts + 5.0),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "item_completed",
+                            "started_at_ms": int((ts + 2.0) * 1000),
+                            "completed_at_ms": int((ts + 5.0) * 1000),
+                            "item": {"type": "AgentMessage", "id": "m1"},
+                        },
+                    },
+                    {
+                        "timestamp": _iso(ts + 5.0),
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": f"resp_{sid}",
+                            "usage": {
+                                "input_tokens": 50000,
+                                "cached_input_tokens": 45000,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": out_tok,
+                                "reasoning_output_tokens": 50,
+                            },
+                        },
+                    },
+                ]
+                return ("\n".join(json.dumps(x) for x in lines) + "\n").encode("utf-8")
+
+            # 1. Recent compressed `.jsonl.zst` + ancient compressed `.jsonl.zst` + corrupt `.jsonl.zst`
+            p_zst = sess_dir / f"rollout-2026-12-01T01-00-00-{u_zst}.jsonl.zst"
+            p_zst.write_bytes(zlib.compress(_make_codex_jsonl(u_zst, t_recent, 300)))
+            os.utime(p_zst, (t_recent, t_recent))
+
+            p_old = sess_dir / f"rollout-2026-10-01T01-00-00-{u_old}.jsonl.zst"
+            p_old.write_bytes(zlib.compress(_make_codex_jsonl(u_old, t_ancient, 200)))
+            os.utime(p_old, (t_ancient, t_ancient))
+
+            p_corrupt = sess_dir / "rollout-2026-12-01T02-00-00-bbbbbbbb-bbbb-bbbb-bbbb-444444444444.jsonl.zst"
+            p_corrupt.write_bytes(b"CORRUPT")
+            os.utime(p_corrupt, (t_recent, t_recent))
+
+            # 2. Rotation-safe cache preservation test: first index as plain `.jsonl`, then rotate to `.jsonl.zst`
+            p_rot_plain = sess_dir / f"rollout-2026-12-01T03-00-00-{u_rot}.jsonl"
+            rot_bytes = _make_codex_jsonl(u_rot, t_recent + 60, 450)
+            p_rot_plain.write_bytes(rot_bytes)
+            os.utime(p_rot_plain, (t_recent + 60, t_recent + 60))
+
+            # Create state_5.sqlite containing both u_zst (should NOT double-count when decoded) and u_old (heatmap fallback)
+            state_db = cdx_root / "state_5.sqlite"
+            con = sqlite3.connect(str(state_db))
+            con.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, tokens_used INTEGER, thread_source TEXT)"
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                (u_zst, str(p_zst)[:-4], int(t_recent), int(t_recent + 5), 50300, "user"),
+            )
+            con.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                (u_old, str(p_old)[:-4], int(t_ancient), int(t_ancient + 5), 90000, "user"),
+            )
+            con.commit()
+            con.close()
+
+            cache_dir = root / "cache"
+            store = TelemetryStore(
+                cache_dir=cache_dir,
+                agy_root=root / "empty_agy",
+                codex_root=cdx_root,
+                claude_root=root / "empty_cl",
+                pi_root=root / "empty_pi",
+                t3_db_paths=[],
+            )
+
+            # Phase A: No zstd decoder installed -> sync indexes plain p_rot_plain, reports unindexed .zst count
+            with mock.patch("agent_confluo.parsers.common._find_zstd_cli", return_value=None), mock.patch(
+                "agent_confluo.parsers.common.zstd_decoder_name", return_value=None
+            ):
+                store.sync()
+                snap_no_zst = build_live_snapshot(store, rng="30d", pf="Codex", now_ts=now)
+                self.assertEqual([s["rawId"] for s in snap_no_zst["sessions"]], [u_rot])
+                _inst, srcs = store.get_source_summary()
+                cdx_src = next(s for s in srcs if s["id"] == "Codex")
+                self.assertIn(".zst 归档", cdx_src["status"])
+
+                # Simulate Codex rotating p_rot_plain -> p_rot_plain.zst while NO zstd decoder is installed!
+                p_rot_zst = Path(str(p_rot_plain) + ".zst")
+                p_rot_zst.write_bytes(zlib.compress(rot_bytes))
+                os.utime(p_rot_zst, (t_recent + 60, t_recent + 60))
+                p_rot_plain.unlink()
+
+                store.sync()
+                snap_preserved = build_live_snapshot(store, rng="30d", pf="Codex", now_ts=now)
+                # Previously cached session MUST be preserved instead of purged!
+                self.assertEqual([s["rawId"] for s in snap_preserved["sessions"]], [u_rot])
+                self.assertEqual(snap_preserved["kpi"]["calls"], 1)
+
+            # Phase B: Test CLI subprocess pipe path (hiding any installed python zstd package so Tier 4 is exercised)
+            fake_cli = (sys.executable, [str(fake_zstd)])
+            with mock.patch.dict(
+                sys.modules,
+                {"compression.zstd": None, "zstandard": None, "pyzstd": None},
+            ), mock.patch("agent_confluo.parsers.common._find_zstd_cli", return_value=fake_cli), mock.patch(
+                "agent_confluo.parsers.common.zstd_decoder_name", return_value="zstd-cli"
+            ):
+                disc = discover_codex_files(cdx_root)
+                disc_names = {p.name for p in disc}
+                self.assertIn(p_zst.name, disc_names)
+                self.assertIn(p_rot_zst.name, disc_names)
+                self.assertNotIn(p_old.name, disc_names)  # >45 days skipped from 30d parse
+
+                # Corrupt archive must fail with io_error=True
+                corrupt_res = parse_codex_file(p_corrupt)
+                self.assertTrue(corrupt_res.io_error)
+
+                # Valid archive extracts exact UUID session_id, tokens, and native TTFT (1.0s)
+                zst_res = parse_codex_file(p_zst)
+                self.assertFalse(zst_res.io_error)
+                self.assertIsNotNone(zst_res.session)
+                self.assertEqual(zst_res.session.session_id, u_zst)
+                self.assertEqual(len(zst_res.calls), 1)
+                self.assertEqual(zst_res.calls[0].output_tokens, 300)
+                self.assertTrue(zst_res.calls[0].has_native_timing)
+                self.assertAlmostEqual(zst_res.calls[0].ttft_sec or 0.0, 1.0, places=2)
+
+                # Full sync transitions cleanly from preserved .jsonl -> decoded .jsonl.zst + decodes u_zst!
+                store.sync()
+                snap_zst = build_live_snapshot(store, rng="30d", pf="Codex", now_ts=now)
+                sids = {s["rawId"] for s in snap_zst["sessions"]}
+                self.assertEqual(sids, {u_zst, u_rot})
+                self.assertEqual(snap_zst["kpi"]["calls"], 2)
+
+                # state_5.sqlite fallback MUST skip u_zst (already decoded from .zst) and KEEP u_old (60d ago)!
+                hist = load_codex_historical_daily_tokens(
+                    existing_session_ids=sids,
+                    root=cdx_root,
+                    discovered_paths={str(p) for p in disc},
+                )
+                self.assertEqual(sum(hist.values()), 90000)
+
+            # Phase C: If real `zstandard` package is installed in this environment, verify real Zstd stream decode too!
+            try:
+                import zstandard as _real_zstd  # type: ignore[import-not-found]
+            except Exception:
+                _real_zstd = None
+            if _real_zstd is not None:
+                p_real_zst = sess_dir / f"rollout-2026-12-01T04-00-00-{u_zst}.jsonl.zst"
+                p_real_zst.write_bytes(_real_zstd.ZstdCompressor().compress(_make_codex_jsonl(u_zst, t_recent + 120, 333)))
+                real_res = parse_codex_file(p_real_zst)
+                self.assertFalse(real_res.io_error)
+                self.assertEqual(len(real_res.calls), 1)
+                self.assertEqual(real_res.calls[0].output_tokens, 333)
+
+    def test_ephemeral_codex_bridge_recovery_dedup_and_anti_false_positive(self) -> None:
+        """Recover ephemeral codex-bridge GPT usage without double-counting real rollouts or run_command stdout."""
+        now = float(int(time.time()))
+        t_call = now - 600.0
+        u_direct = "11111111-aaaa-bbbb-cccc-000000000001"
+        u_spilled = "11111111-aaaa-bbbb-cccc-000000000002"
+        u_ledger = "11111111-aaaa-bbbb-cccc-000000000003"
+        u_real = "11111111-aaaa-bbbb-cccc-000000000004"
+        u_fake_cmd = "11111111-aaaa-bbbb-cccc-000000000005"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdx_root = root / "codex"
+            agy_root = root / "agy"
+            sess_dir = cdx_root / "sessions" / "2026" / "12" / "10"
+            sess_dir.mkdir(parents=True)
+
+            # 1. Real Codex rollout for u_real (MUST win over both ledger & transcript!)
+            p_real = sess_dir / f"rollout-2026-12-10T01-00-00-{u_real}.jsonl"
+            p_real.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(t_call), "type": "session_meta", "payload": {"id": u_real, "cwd": "/tmp/proj", "originator": "codex-bridge"}},
+                        {"timestamp": _iso(t_call + 0.5), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(t_call + 4.0),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "resp_real_1",
+                                "usage": {"input_tokens": 100000, "cached_input_tokens": 80000, "cache_write_input_tokens": 0, "output_tokens": 1000, "reasoning_output_tokens": 100},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. antigravity_bridge_sessions.json containing BOTH u_ledger (ephemeral) and u_real (already in rollout)
+            (cdx_root / "antigravity_bridge_sessions.json").write_text(
+                json.dumps(
+                    {
+                        u_ledger: {
+                            "thread_id": u_ledger,
+                            "label": "ephemeral-cli-discuss",
+                            "mode": "discuss",
+                            "model": "gpt-6.2-sol",
+                            "reasoning_effort": "low",
+                            "working_dir": "/tmp/proj",
+                            "show_in_codex_app": False,
+                            "transport": "cli",
+                            "updated_at": int(t_call + 10),
+                            "last_usage": {
+                                "input_tokens": 20000,
+                                "cached_input_tokens": 10000,
+                                "cache_write_input_tokens": 0,
+                                "output_tokens": 500,
+                                "reasoning_output_tokens": 0,
+                            },
+                        },
+                        u_real: {
+                            "thread_id": u_real,
+                            "label": "real-rollout-dup",
+                            "mode": "discuss",
+                            "model": "gpt-6.2-astra",
+                            "reasoning_effort": "high",
+                            "working_dir": "/tmp/proj",
+                            "show_in_codex_app": True,
+                            "transport": "app_server",
+                            "updated_at": int(t_call + 4),
+                            "last_usage": {
+                                "total": {"inputTokens": 100000, "cachedInputTokens": 80000, "cacheWriteInputTokens": 0, "outputTokens": 1000, "reasoningOutputTokens": 100}
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Antigravity transcript_full.jsonl with:
+            #    - direct MCP codex_review response (u_direct)
+            #    - spilled line-numbered read_file response (u_spilled) + duplicate read of u_spilled
+            #    - u_ledger duplicate (must skip since ledger already indexed it)
+            #    - fake run_command stdout containing codex-bridge JSON (u_fake_cmd -> MUST be rejected!)
+            tr_path = agy_root / "brain" / "conv-bridge-test" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            tr_path.parent.mkdir(parents=True)
+
+            direct_json = json.dumps(
+                {
+                    "ok": True,
+                    "mode": "review",
+                    "transport": "cli",
+                    "thread_id": u_direct,
+                    "model": "gpt-6.2-astra",
+                    "reasoning_effort": "low",
+                    "sandbox": "read-only",
+                    "working_dir": "/tmp/demo-app",
+                    "show_in_codex_app": False,
+                    "duration_seconds": 41.2,
+                    "usage": {"input_tokens": 180000, "cached_input_tokens": 150000, "cache_write_input_tokens": 0, "output_tokens": 1200, "reasoning_output_tokens": 20},
+                    "codex_response": "LGTM",
+                },
+                indent=2,
+            )
+            spilled_json_lines = json.dumps(
+                {
+                    "ok": True,
+                    "mode": "review",
+                    "transport": "cli",
+                    "thread_id": u_spilled,
+                    "model": "gpt-6.2-sol",
+                    "reasoning_effort": "medium",
+                    "sandbox": "read-only",
+                    "working_dir": "/tmp/demo-app",
+                    "show_in_codex_app": False,
+                    "duration_seconds": 88.5,
+                    "usage": {"input_tokens": 250000, "cached_input_tokens": 200000, "cache_write_input_tokens": 0, "output_tokens": 2000, "reasoning_output_tokens": 50},
+                    "codex_response": "Spilled review findings",
+                },
+                indent=2,
+            ).splitlines()
+            spilled_numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(spilled_json_lines, start=1))
+
+            fake_cmd_json = json.dumps(
+                {
+                    "ok": True,
+                    "mode": "review",
+                    "transport": "cli",
+                    "thread_id": u_fake_cmd,
+                    "model": "gpt-6.2-sol",
+                    "working_dir": "/tmp/fake",
+                    "show_in_codex_app": False,
+                    "duration_seconds": 10.0,
+                    "usage": {"input_tokens": 999999, "cached_input_tokens": 0, "output_tokens": 999},
+                },
+                indent=2,
+            )
+
+            tr_rows = [
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": _iso(t_call + 20),
+                    "content": f"Created At: {_iso(t_call + 20)}\nCompleted At: {_iso(t_call + 61)}\nDuration: 41s\n{direct_json}",
+                },
+                {
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": _iso(t_call + 100),
+                    "content": f"Created At: {_iso(t_call + 100)}\nCompleted At: {_iso(t_call + 100)}\nShowing lines 1-{len(spilled_json_lines)} of {len(spilled_json_lines)}\n{spilled_numbered}",
+                },
+                # Duplicate read of the exact same spilled output must NOT double-count!
+                {
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": _iso(t_call + 105),
+                    "content": f"Created At: {_iso(t_call + 105)}\nCompleted At: {_iso(t_call + 105)}\nShowing lines 1-{len(spilled_json_lines)} of {len(spilled_json_lines)}\n{spilled_numbered}",
+                },
+                # run_command stdout containing JSON MUST be rejected!
+                {
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": _iso(t_call + 120),
+                    "content": f"Created At: {_iso(t_call + 120)}\nCompleted At: {_iso(t_call + 121)}\nCommand exited with code 0.\n\nCommand output:\n{fake_cmd_json}",
+                },
+            ]
+            tr_path.write_text("\n".join(json.dumps(x) for x in tr_rows) + "\n", encoding="utf-8")
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=agy_root,
+                codex_root=cdx_root,
+                claude_root=root / "empty_cl",
+                pi_root=root / "empty_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="1h", pf="Codex", now_ts=now)
+            sids = {s["rawId"] for s in snap["sessions"]}
+            self.assertEqual(sids, {u_real, u_ledger, u_direct, u_spilled})
+            self.assertNotIn(u_fake_cmd, sids)
+            self.assertEqual(snap["kpi"]["calls"], 4)
+            # Exact total tokens: 101,000 (u_real) + 20,500 (u_ledger) + 181,200 (u_direct) + 252,000 (u_spilled) = 554,700
+            self.assertAlmostEqual(snap["kpi"]["totTokM"], 0.555, places=3)
+            self.assertAlmostEqual(sum(m["totTok"] for m in snap["models"]), 0.555, places=3)
+            # Ephemeral calls keep wall-clock in tool_sec (`t`) and duration_sec=None so speed is NOT distorted
+            dir_sess = next(s for s in snap["sessions"] if s["rawId"] == u_direct)
+            self.assertEqual(dir_sess["pf"], "Codex")
+            self.assertIn("Bridge", dir_sess["tag"])
+            self.assertIsNone(dir_sess["turns"][0]["durSec"])
+            self.assertAlmostEqual(dir_sess["turns"][0]["t"], 41.2, places=1)
+
+            # Now simulate a real Codex rollout arriving for u_direct -> bridge fallback MUST be pruned automatically!
+            p_direct_real = sess_dir / f"rollout-2026-12-10T01-05-00-{u_direct}.jsonl"
+            p_direct_real.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(t_call + 20), "type": "session_meta", "payload": {"id": u_direct, "cwd": "/tmp/demo-app", "originator": "codex-bridge"}},
+                        {"timestamp": _iso(t_call + 21), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "low"}},
+                        {
+                            "timestamp": _iso(t_call + 25),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "resp_direct_real",
+                                "usage": {"input_tokens": 180000, "cached_input_tokens": 150000, "cache_write_input_tokens": 0, "output_tokens": 1200, "reasoning_output_tokens": 20},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store.sync()
+            snap2 = build_live_snapshot(store, rng="1h", pf="Codex", now_ts=now)
+            # Still 4 calls and exact same 554,700 tokens — zero double-counting!
+            self.assertEqual(snap2["kpi"]["calls"], 4)
+            self.assertAlmostEqual(snap2["kpi"]["totTokM"], 0.555, places=3)
+            self.assertAlmostEqual(sum(m["totTok"] for m in snap2["models"]), 0.555, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

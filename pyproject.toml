@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-confluo"
-version = "0.2.0"
-description = "Local-first, read-only, zero-dependency usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi, and T3 Code)."
+version = "0.2.1"
+description = "Local-first, read-only usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi, and T3 Code)."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
@@ -26,9 +26,13 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Quality Assurance",
 ]
-dependencies = []
+dependencies = [
+  "zstandard>=0.22; python_version < '3.14'",
+]
 
 [project.scripts]
 agent-confluo = "agent_confluo.cli:main"

@@ -23,6 +23,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import site
 import socket
 import subprocess
 import sys
@@ -52,6 +53,7 @@ SERVICE_PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "AGENT_CONFLUO_CACHE_DIR",
     "AGENT_CONFLUO_THEMES_DIR",
     "AGENT_CONFLUO_CLOUD_CONFIG",
+    "AGENT_CONFLUO_CODEX_ZST_DAYS",
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
 )
@@ -202,6 +204,19 @@ def macos_launcher_dir(home_dir: Path | None = None) -> Path:
     return home / "Library" / "Application Support" / MACOS_PROCESS_NAME
 
 
+def build_macos_launcher_pythonpath(pkg_root: str) -> str:
+    """Build PYTHONPATH combining `pkg_root` and active venv site-packages (e.g. for `zstandard`)."""
+    py_paths: list[str] = [pkg_root]
+    try:
+        for sp in site.getsitepackages():
+            sp_res = str(Path(sp).resolve())
+            if sp_res not in py_paths and os.path.isdir(sp_res):
+                py_paths.append(sp_res)
+    except Exception:
+        pass
+    return os.pathsep.join(py_paths)
+
+
 def prepare_macos_named_launcher(
     *,
     python_exe: str | None = None,
@@ -215,6 +230,7 @@ def prepare_macos_named_launcher(
     if not real_py.is_file():
         return None
     pkg_root = str(Path(pkg_parent).resolve() if pkg_parent else Path(__file__).resolve().parent.parent)
+    pythonpath_val = build_macos_launcher_pythonpath(pkg_root)
     home = home_dir if home_dir is not None else Path.home()
     launcher_dir = macos_launcher_dir(home)
     bin_dir = launcher_dir / "bin"
@@ -238,7 +254,7 @@ def prepare_macos_named_launcher(
         )
         probe_env = dict(os.environ)
         probe_env["HOME"] = str(home)
-        probe_env["PYTHONPATH"] = pkg_root
+        probe_env["PYTHONPATH"] = pythonpath_val
         if env_path:
             probe_env["PATH"] = env_path
         probe = subprocess.run(
@@ -596,7 +612,7 @@ def install_service(
                 tail.extend(["--themes-dir", clean_themes])
             argv = [str(launcher_bin), "-m", "agent_confluo", *tail]
             wd = pkg_root
-            pythonpath = pkg_root
+            pythonpath = build_macos_launcher_pythonpath(pkg_root)
         content = render_macos_plist(
             argv,
             working_dir=wd,

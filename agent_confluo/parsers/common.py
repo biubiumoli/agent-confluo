@@ -10,11 +10,12 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -49,6 +50,153 @@ def safe_int(val: object, default: int = 0, *, non_negative: bool = True) -> int
     return res
 
 
+def _find_zstd_cli() -> tuple[str, list[str]] | None:
+    """Locate an official zstd decompression CLI if installed (zero required dependencies)."""
+    candidates: list[tuple[str, list[str]]] = [
+        ("zstd", ["-dc", "--"]),
+        ("unzstd", ["-c", "--"]),
+        ("zstdcat", ["--"]),
+    ]
+    for name, args in candidates:
+        found = shutil.which(name)
+        if found:
+            return found, args
+    if os.name != "nt":
+        for static_bin in ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"):
+            if os.path.isfile(static_bin) and os.access(static_bin, os.X_OK):
+                return static_bin, ["-dc", "--"]
+    return None
+
+
+def zstd_decoder_name() -> str | None:
+    """Return the active Zstandard decoder backend name, or None if unavailable."""
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+
+        if hasattr(_stdlib_zstd, "open"):
+            return "compression.zstd"
+    except Exception:
+        pass
+    try:
+        import zstandard as _zstandard  # type: ignore[import-not-found]
+
+        if hasattr(_zstandard, "ZstdDecompressor"):
+            return "zstandard"
+    except Exception:
+        pass
+    try:
+        import pyzstd as _pyzstd  # type: ignore[import-not-found]
+
+        if hasattr(_pyzstd, "open"):
+            return "pyzstd"
+    except Exception:
+        pass
+    if _find_zstd_cli() is not None:
+        return "zstd-cli"
+    return None
+
+
+def has_zstd_decoder() -> bool:
+    """Return True if local Python stdlib (3.14+), optional zstd pkg, or zstd CLI can stream .zst."""
+    return zstd_decoder_name() is not None
+
+
+@contextmanager
+def open_jsonl_stream(path: Path) -> Iterator[BinaryIO]:
+    """Open a plain `.jsonl` or Zstandard-compressed `.jsonl.zst` file as a streaming binary reader."""
+    if not path.name.endswith(".zst"):
+        with path.open("rb") as f:
+            yield f
+        return
+
+    # Tier 1: Python 3.14+ stdlib compression.zstd
+    try:
+        from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+    except Exception:
+        _stdlib_zstd = None
+    if _stdlib_zstd is not None and hasattr(_stdlib_zstd, "open"):
+        try:
+            with _stdlib_zstd.open(path, "rb") as f:
+                yield f
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(f"compression.zstd failed reading {path.name}: {exc}") from exc
+        return
+
+    # Tier 2: Optional python-zstandard
+    try:
+        import zstandard as _zstandard  # type: ignore[import-not-found]
+    except Exception:
+        _zstandard = None
+    if _zstandard is not None and hasattr(_zstandard, "ZstdDecompressor"):
+        dctx = _zstandard.ZstdDecompressor()
+        try:
+            with path.open("rb") as raw_f:
+                with dctx.stream_reader(raw_f, closefd=False) as reader:
+                    yield reader
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(f"zstandard failed reading {path.name}: {exc}") from exc
+        return
+
+    # Tier 3: Optional pyzstd
+    try:
+        import pyzstd as _pyzstd  # type: ignore[import-not-found]
+    except Exception:
+        _pyzstd = None
+    if _pyzstd is not None and hasattr(_pyzstd, "open"):
+        try:
+            with _pyzstd.open(path, "rb") as f:
+                yield f
+        except OSError:
+            raise
+        except Exception as exc:
+            raise OSError(f"pyzstd failed reading {path.name}: {exc}") from exc
+        return
+
+    # Tier 4: System zstd / unzstd / zstdcat CLI (O(1) RAM pipe)
+    cli = _find_zstd_cli()
+    if cli is None:
+        raise OSError(f"No Zstandard decoder available to read {path.name}")
+    bin_path, flags = cli
+    proc = subprocess.Popen(
+        [bin_path, *flags, str(path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    completed_cleanly = False
+    try:
+        yield proc.stdout
+        completed_cleanly = True
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if completed_cleanly:
+            try:
+                rc = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                rc = -1
+        else:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            rc = 0
+    if completed_cleanly and rc != 0:
+        raise OSError(f"zstd exited with status {rc} while reading {path.name}")
+
+
 def iter_jsonl_bounded(
     path: Path,
     *,
@@ -57,7 +205,7 @@ def iter_jsonl_bounded(
     tail_keep: int = 2048,
     chunk_size: int = 65_536,
 ) -> Iterator[tuple[bytes, bytes, bool]]:
-    """Stream JSONL lines in O(1) memory even if a single line is 100+ MB.
+    """Stream JSONL (or `.jsonl.zst`) lines in O(1) memory even if a single line is 100+ MB.
 
     Yields `(line_or_head, tail_bytes, is_oversized)`:
       - Normal line (`<= max_line_bytes`): `(full_line, b"", False)`
@@ -69,7 +217,7 @@ def iter_jsonl_bounded(
     head_buf = b""
     tail_buf = bytearray()
 
-    with path.open("rb") as f:
+    with open_jsonl_stream(path) as f:
         while True:
             chunk = f.read(chunk_size)
             if not chunk:

@@ -9,7 +9,7 @@
 *Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 等 Agent 平台的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
-[![零第三方依赖](https://img.shields.io/badge/运行时依赖-仅标准库-16a34a?style=flat-square)](#快速开始)
+[![轻量依赖](https://img.shields.io/badge/运行时依赖-Py3.14%2B纯标准库%20%7C%20%3C3.14仅zstandard-16a34a?style=flat-square)](#快速开始)
 [![纯本地隔离](https://img.shields.io/badge/隐私安全-纯本地零外网-0ea5e9?style=flat-square)](#隐私与只读安全设计)
 [![开源协议 MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
 
@@ -40,7 +40,7 @@
 启动后自动扫描本机已安装的各 Agent 平台日志目录，未安装的平台会在界面中自动隐藏，不展示空白占位卡片。
 
 - **Antigravity**：解析会话日志与元数据摘要，原生提取首字延迟（TTFT）、输出速率、思考内容与工具调用轨迹。
-- **Codex**：支持大体积会话滚动日志的高效扫描，自动读取本地磁盘记录的订阅额度快照（无需联网请求）。
+- **Codex**：支持大体积会话滚动日志及 7 天以上 `.jsonl.zst` 压缩归档的流式扫描，兼容找回 `codex-bridge` 临时调用的 GPT 用量（以官方滚动日志优先去重），并直接从本地磁盘读取实时订阅额度（无需联网请求）。
 - **Claude Code**：按消息标识对流式分片精确去重，自动区分主会话与子 Agent 支线，并兼容被动状态栏额度记录。
 - **Pi**：解析本地会话日志，直接沿用原生的自带密钥费用字段。
 - **T3 Code**：通过只读会话映射表精准识别通过 T3 入口发起的会话，按原生与 T3 分流标注，绝不重复计数。
@@ -60,7 +60,7 @@
 
 ### 零外网依赖与外置主题扩展
 
-- **零第三方运行时依赖**：直接运行在 Python 3.10 及以上版本标准库之上，无需安装第三方 Python 包，也无需 Node 构建环境。
+- **极简运行时依赖**：Python 3.14+ 零第三方依赖（直接使用内置 `compression.zstd`）；Python 3.10–3.13 安装时仅自动附带轻量 `zstandard` 预编译轮子用于流式解码 Codex 7 天+ `.jsonl.zst` 压缩归档（源码直跑且无 `zstandard` 时也能优雅回退至系统 `zstd` 命令或缓存保留，无需 Node 构建环境）。
 - **纯本地静态资源**：前端页面不加载任何外部 CDN、字体或远程脚本，静态样式全部本地内联，并配合服务端动态计算的 SHA-256 内容安全策略（CSP）。
 - **无侵入自定义主题**：无需修改源码或执行打包脚本，将壁纸图片与配置文件放入本机主题目录即可扩展个人或团队专属风格，详见 [自定义主题指南](docs/CUSTOM_THEMES.md)。
 
@@ -78,7 +78,7 @@ Agent Confluo 严格遵循「只读观察、绝不干扰运行中 Agent 平台�
 ### 环境要求
 
 - 操作系统：macOS、Linux 或 Windows
-- Python 3.10 或更高版本（零外部第三方包依赖）
+- Python 3.10 或更高版本（Python 3.14+ 纯标准库零依赖；Python 3.10–3.13 自动附带轻量 `zstandard` 用于解码 Codex `.jsonl.zst` 归档）
 - 现代桌面浏览器（Chrome、Safari、Edge 或 Firefox）
 - （可选）官方 `agy` 命令行工具：仅在需要同步 Antigravity 订阅剩余额度时使用（需位于 `PATH` 中；未安装不影响本地日志与全部图表分析）
 

@@ -183,7 +183,7 @@ def detect_install_info(
     elif method == "pipx":
         raw_cmd = f"pipx install --force {GITHUB_GIT_INSTALL_URL}"
     else:
-        raw_cmd = f"pip install --upgrade --force-reinstall --no-deps {GITHUB_GIT_INSTALL_URL}"
+        raw_cmd = f"pip install --upgrade --force-reinstall {GITHUB_GIT_INSTALL_URL}"
 
     return {
         "method": method,
@@ -517,7 +517,6 @@ def run_self_update(*, check_only: bool = False, force: bool = False, no_restart
             "install",
             "--upgrade",
             "--force-reinstall",
-            "--no-deps",
             GITHUB_GIT_INSTALL_URL,
         ]
 

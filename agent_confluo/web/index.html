@@ -5389,7 +5389,7 @@ function _applyCloudMetaEnvelope(metaObj) {
       checked: Boolean(u.checked),
       checkedAt: Number(u.checkedAt || 0),
       status: u.checked ? 'cached' : 'never_checked',
-      currentVersion: String(u.currentVersion || metaObj.version || '0.2.0'),
+      currentVersion: String(u.currentVersion || metaObj.version || '0.2.1'),
       currentCommit: String(u.currentCommit || ''),
       latestVersion: String(u.latestVersion || ''),
       latestCommit: String(u.latestCommit || ''),
@@ -5809,7 +5809,7 @@ function renderUpdateBadge() {
     return;
   }
   const info = ST.updateInfo;
-  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.0';
+  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.1';
   const hasUpd = Boolean(info && info.hasUpdate);
   btn.classList.remove('hidden');
   if (hasUpd) {
@@ -5910,7 +5910,7 @@ function openUpdateModal() {
   ST.activeModal = { kind: 'update', gen };
   const info = ST.updateInfo || {
     ok: true, checked: false, checkedAt: 0, status: 'never_checked',
-    currentVersion: '0.2.0', currentCommit: '', latestVersion: '', latestCommit: '',
+    currentVersion: '0.2.1', currentCommit: '', latestVersion: '', latestCommit: '',
     hasUpdate: false, source: '', summary: '', releaseUrl: 'https://github.com/biubiumoli/agent-confluo',
     installMethod: 'pip', upgradeCommand: 'confluo update', rawCommand: 'confluo update'
   };
@@ -5925,7 +5925,7 @@ function openUpdateModal() {
   const checkedTxt = info.checkedAt > 0
     ? new Date(info.checkedAt * 1000).toLocaleString(isEn() ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
     : L('尚未检查', 'Never checked');
-  const curLabel = `v${escHtml(info.currentVersion || '0.2.0')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
+  const curLabel = `v${escHtml(info.currentVersion || '0.2.1')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
   const safeUrl = _safeGhUrl(info.releaseUrl);
   const upgCmd = String(info.upgradeCommand || 'confluo update');
   const hostSuffix = (ST.isCloud && (info.hostLabel || ST.cloudHostLabel)) ? ` · ${escHtml(info.hostLabel || ST.cloudHostLabel)}` : '';

@@ -6,10 +6,10 @@
 
 [简体中文](README.md) | English
 
-*Confluo* (Latin: "flowing together") unifies local execution logs from Agent platforms—**Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code**—into a single strictly read-only, zero-dependency, zero-external-network analytics dashboard.
+*Confluo* (Latin: "flowing together") unifies local execution logs from Agent platforms—**Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code**—into a single strictly read-only, ultra-lightweight, zero-external-network analytics dashboard.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
-[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Stdlib%20Only-16a34a?style=flat-square)](#quick-start)
+[![Minimal Dependencies](https://img.shields.io/badge/Dependencies-Py3.14%2B%20Stdlib%20%7C%20%3C3.14%20zstandard-16a34a?style=flat-square)](#quick-start)
 [![Local Only](https://img.shields.io/badge/Privacy-127.0.0.1%20Air--Gapped-0ea5e9?style=flat-square)](#privacy-and-read-only-architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square)](LICENSE)
 
@@ -40,7 +40,7 @@ Each art and Chinese theme features layered, non-intrusive visual craftsmanship:
 Automatically detects installed Agent platforms on startup and cleanly hides uninstalled platforms so the dashboard never displays empty placeholder cards.
 
 - **Antigravity**: Parses session transcripts and summary metadata to surface native Time to First Token (TTFT), generation speed, reasoning output, and tool execution traces.
-- **Codex**: Streams large rollout logs efficiently and reads subscription quota snapshots directly from local disk logs without making network calls.
+- **Codex**: Streams large rollout logs and 7d+ `.jsonl.zst` compressed archives efficiently, recovers ephemeral `codex-bridge` GPT calls with strict real-rollout deduplication, and reads subscription quota snapshots directly from local disk logs without making network calls.
 - **Claude Code**: Deduplicates streaming chunks by message identifier, isolates sidechain subagents from main sessions, and supports passive status-line quota snapshots.
 - **Pi**: Parses local session logs and preserves native bring-your-own-key cost figures.
 - **T3 Code**: Maps sessions initiated through T3 via a read-only attribution table, tagging Native versus T3 usage cleanly without ever double-counting.
@@ -60,7 +60,7 @@ Automatically detects installed Agent platforms on startup and cleanly hides uni
 
 ### Air-Gapped Frontend and External Custom Themes
 
-- **Zero Runtime Dependencies**: Runs directly on Python 3.10+ standard library with zero third-party Python packages and zero Node.js build steps.
+- **Minimal Runtime Dependencies**: Zero external dependencies on Python 3.14+ (uses stdlib `compression.zstd`); on Python 3.10–3.13 installs only the lightweight prebuilt `zstandard` wheel to stream Codex `.jsonl.zst` archives (still degrades gracefully to system `zstd` CLI or rotation-safe cache preservation when run directly from source, with zero Node.js build steps).
 - **100% Local Static Assets**: Loads zero external CDNs, fonts, or remote scripts; static CSS is inlined locally and protected by a dynamically hashed SHA-256 Content Security Policy (CSP).
 - **Non-Invasive Custom Themes**: Drop personal wallpapers, palettes, or private theme packs into your local themes directory without modifying source code or running build scripts. See the [Custom Local Themes Guide](docs/CUSTOM_THEMES.en.md).
 
@@ -78,7 +78,7 @@ Agent Confluo observes local Agent platform logs strictly read-only without inte
 ### Requirements
 
 - OS: macOS, Linux, or Windows
-- Python 3.10 or higher (zero third-party package dependencies)
+- Python 3.10 or higher (stdlib-only on Python 3.14+; auto-installs lightweight `zstandard` on Python 3.10–3.13 for Codex `.jsonl.zst` archives)
 - A modern desktop browser (Chrome, Safari, Edge, or Firefox)
 - (Optional) Official `agy` CLI on `PATH`: only needed if you want to sync live Antigravity subscription quotas (all local log analytics and charts work without it)
 

@@ -21,6 +21,7 @@ from .parsers import (
     claude_config_roots,
     discover_agy_files,
     discover_claude_files,
+    discover_codex_bridge_files,
     discover_codex_files,
     discover_pi_files,
     load_agy_titles,
@@ -32,6 +33,7 @@ from .parsers import (
     load_t3_session_map,
     parse_agy_file,
     parse_claude_file,
+    parse_codex_bridge_file,
     parse_codex_file,
     parse_pi_file,
     pi_session_dirs,
@@ -39,8 +41,8 @@ from .parsers import (
 )
 from .parsers.antigravity import default_agy_root
 from .parsers.claude_code import default_claude_root
-from .parsers.codex import default_codex_home
-from .parsers.common import clean_title
+from .parsers.codex import count_recent_codex_zst_files, default_codex_home
+from .parsers.common import clean_title, has_zstd_decoder, is_safe_regular_file
 from .parsers.pi_agent import default_pi_sessions_dir
 from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
@@ -119,6 +121,7 @@ class TelemetryStore:
         self._codex_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._claude_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._discovered_codex_paths: set[str] = set()
+        self._unindexed_codex_zst_count: int = 0
         self._init_db()
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
@@ -302,12 +305,14 @@ class TelemetryStore:
                 discovered.append(("Antigravity", p))
             for p in discover_claude_files(self.claude_root):
                 discovered.append(("Claude Code", p))
-            cdx_files = discover_codex_files(self.codex_root)
+            zstd_avail = has_zstd_decoder()
+            cdx_files = discover_codex_files(self.codex_root, include_zst=zstd_avail)
             for p in cdx_files:
                 discovered.append(("Codex", p))
             self._discovered_codex_paths = {str(p) for p in cdx_files}
             for p in discover_pi_files(self.pi_root):
                 discovered.append(("Pi", p))
+            bridge_sources = discover_codex_bridge_files(self.codex_root, self.agy_root)
 
             con = self._connect()
             try:
@@ -364,11 +369,44 @@ class TelemetryStore:
                     if prev is None or prev[1] != cur_mtime_ns or prev[2] != cur_size:
                         to_parse.append((pf, path, cur_mtime_ns, cur_size))
 
-                removed = [
-                    fp
-                    for fp, (pf_old, _m, _s) in existing.items()
-                    if fp not in current_paths and pf_old not in unreadable_pfs
-                ]
+                bridge_to_parse: list[tuple[str, Path, str, int, int]] = []
+                for bkind, bpath in bridge_sources:
+                    vpath = f"codex-bridge:{bpath}"
+                    try:
+                        bst = bpath.stat()
+                    except OSError:
+                        continue
+                    current_paths.add(vpath)
+                    prev = existing.get(vpath)
+                    if prev is None or prev[1] != bst.st_mtime_ns or prev[2] != bst.st_size:
+                        bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size))
+
+                removed: list[str] = []
+                preserved_codex_jsonl: set[str] = set()
+                for fp, (pf_old, _m, _s) in existing.items():
+                    if fp in current_paths or pf_old in unreadable_pfs:
+                        continue
+                    if fp.startswith("codex-bridge:") and "Antigravity" in unreadable_pfs:
+                        continue
+                    # Rotation-safe cache preservation: when Codex compresses a 7d+ rollout
+                    # `.jsonl` -> `.jsonl.zst` and no local zstd decoder is installed, retain
+                    # the already-parsed exact calls/session instead of dropping them!
+                    if pf_old == "Codex" and not zstd_avail and fp.endswith(".jsonl"):
+                        zst_sibling = Path(fp + ".zst")
+                        if is_safe_regular_file(zst_sibling, root=codex_root):
+                            preserved_codex_jsonl.add(fp)
+                            continue
+                    removed.append(fp)
+                if preserved_codex_jsonl:
+                    self._discovered_codex_paths.update(preserved_codex_jsonl)
+                self._unindexed_codex_zst_count = (
+                    0
+                    if zstd_avail
+                    else count_recent_codex_zst_files(
+                        self.codex_root,
+                        exclude_jsonl_paths=preserved_codex_jsonl,
+                    )
+                )
                 if removed:
                     for fp in removed:
                         con.execute("DELETE FROM calls WHERE file_path = ?", (fp,))
@@ -438,17 +476,91 @@ class TelemetryStore:
                         # Isolate single corrupt/rotated file so other harnesses still sync cleanly
                         continue
 
-                meta_updated = 0
+                # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
+                # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
+                real_codex_sids = {
+                    str(r[0]).lower()
+                    for r in con.execute(
+                        "SELECT session_id FROM sessions WHERE platform = 'Codex' AND file_path NOT LIKE 'codex-bridge:%'"
+                    ).fetchall()
+                }
+                bridge_pruned = 0
+                if real_codex_sids:
+                    existing_bridge_sids = [
+                        str(r[0])
+                        for r in con.execute(
+                            """
+                            SELECT DISTINCT session_id FROM calls
+                            WHERE platform = 'Codex' AND file_path LIKE 'codex-bridge:%'
+                            UNION
+                            SELECT DISTINCT session_id FROM sessions
+                            WHERE platform = 'Codex' AND file_path LIKE 'codex-bridge:%'
+                            """
+                        ).fetchall()
+                    ]
+                    stale_bridge_sids = [s for s in existing_bridge_sids if s.lower() in real_codex_sids]
+                    for stale_sid in stale_bridge_sids:
+                        c1 = con.execute(
+                            "DELETE FROM calls WHERE platform = 'Codex' AND session_id = ? AND file_path LIKE 'codex-bridge:%'",
+                            (stale_sid,),
+                        )
+                        c2 = con.execute(
+                            "DELETE FROM sessions WHERE platform = 'Codex' AND session_id = ? AND file_path LIKE 'codex-bridge:%'",
+                            (stale_sid,),
+                        )
+                        bridge_pruned += c1.rowcount + c2.rowcount
+
+                if bridge_to_parse:
+                    reparsing_vpaths = {vp for _, _, vp, _, _ in bridge_to_parse}
+                    covered_sids = set(real_codex_sids)
+                    for row_b in con.execute(
+                        "SELECT session_id, file_path FROM sessions WHERE platform = 'Codex' AND file_path LIKE 'codex-bridge:%'"
+                    ).fetchall():
+                        if str(row_b["file_path"]) not in reparsing_vpaths:
+                            covered_sids.add(str(row_b["session_id"]).lower())
+
+                    # Process ledger/usage files before transcripts so rich bridge labels win on ties
+                    kind_order = {"bridge_ledger": 0, "bridge_usage": 1, "agy_transcript": 2}
+                    bridge_to_parse.sort(key=lambda item: (kind_order.get(item[0], 9), item[2]))
+                    for bkind, bpath, vpath, _bm, _bs in bridge_to_parse:
+                        try:
+                            bres = parse_codex_bridge_file(
+                                bkind,
+                                bpath,
+                                virtual_file_path=vpath,
+                                skip_session_ids=covered_sids,
+                            )
+                            if bres.io_error:
+                                continue
+                            con.execute("SAVEPOINT sp_bridge")
+                            try:
+                                self._upsert_file_result(con, bres)
+                            except Exception:
+                                con.execute("ROLLBACK TO SAVEPOINT sp_bridge")
+                                con.execute("RELEASE SAVEPOINT sp_bridge")
+                                continue
+                            else:
+                                con.execute("RELEASE SAVEPOINT sp_bridge")
+                            if bres.session is not None:
+                                covered_sids.add(bres.session.session_id.lower())
+                            for xs in bres.extra_sessions:
+                                covered_sids.add(xs.session_id.lower())
+                            parsed_count += 1
+                        except Exception:
+                            continue
+
+                meta_updated = bridge_pruned
                 if aux_changed:
                     for sid, info in agy_titles.items():
-                        t_txt = info.get("title") or ""
+                        t_txt = clean_title(info.get("title") or "", fallback="")
                         if t_txt:
                             cur = con.execute(
                                 "UPDATE sessions SET title = ? WHERE platform = 'Antigravity' AND session_id = ? AND title != ?",
                                 (t_txt, sid, t_txt),
                             )
                             meta_updated += cur.rowcount
-                    for sid, t_txt in codex_titles.items():
+                    for sid, raw_t_txt in codex_titles.items():
+                        t_txt = clean_title(raw_t_txt, fallback="")
                         if t_txt:
                             cur = con.execute(
                                 "UPDATE sessions SET title = ? WHERE platform = 'Codex' AND session_id = ? AND title != ?",
@@ -570,8 +682,8 @@ class TelemetryStore:
                 res.rate_limit_ts,
             ),
         )
-        if res.session is not None:
-            s = res.session
+        all_sessions = ([res.session] if res.session is not None else []) + list(res.extra_sessions)
+        for s in all_sessions:
             con.execute(
                 """
                 INSERT OR REPLACE INTO sessions
@@ -728,7 +840,14 @@ class TelemetryStore:
         def _query(c: sqlite3.Connection) -> tuple[dict[str, int], dict[str, int], int]:
             f_counts = {
                 r["platform"]: int(r["cnt"])
-                for r in c.execute("SELECT platform, COUNT(*) AS cnt FROM indexed_files GROUP BY platform")
+                for r in c.execute(
+                    """
+                    SELECT platform, COUNT(*) AS cnt FROM indexed_files
+                    WHERE file_path NOT LIKE 'codex-bridge:%'
+                       OR file_path IN (SELECT DISTINCT file_path FROM calls WHERE platform = 'Codex')
+                    GROUP BY platform
+                    """
+                )
             }
             c_counts = {
                 r["platform"]: int(r["cnt"])
@@ -767,6 +886,12 @@ class TelemetryStore:
                 status_txt = f"已发现 {fc} 文件 · 0 次有效调用"
             else:
                 status_txt = "本机未检测到日志"
+            if pid == "Codex" and self._unindexed_codex_zst_count > 0 and not has_zstd_decoder():
+                det = True
+                if cc > 0 or fc > 0:
+                    status_txt += f" · 另有 {self._unindexed_codex_zst_count} 个 .zst 归档（装 zstd 或 Python 3.14+ 可解）"
+                else:
+                    status_txt = f"已发现 {self._unindexed_codex_zst_count} 个 .zst 归档（装 zstd 或 Python 3.14+ 可解）"
             sources.append(
                 {
                     "id": pid,

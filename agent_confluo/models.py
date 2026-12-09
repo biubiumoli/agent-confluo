@@ -168,6 +168,7 @@ class ParsedFileResult:
     mtime_ns: int
     size_bytes: int
     session: SessionMeta | None = None
+    extra_sessions: list[SessionMeta] = field(default_factory=list)
     calls: list[CallEvent] = field(default_factory=list)
     rate_limit_json: str | None = None
     rate_limit_ts: float = 0.0
