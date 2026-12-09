@@ -29,8 +29,10 @@ const BASE_SECURITY_HEADERS = {
 };
 
 const JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+const PACK_MEM_TTL_MS = 20_000;
 
 let jwksCache = { fetchedAt: 0, keys: new Map() };
+const packMemCache = new Map();
 
 function b64UrlToBytes(input) {
   const norm = input.replace(/-/g, "+").replace(/_/g, "/");
@@ -169,21 +171,26 @@ function isValidPack(bytes) {
   return headerLen >= 2 && 8 + headerLen <= bytes.byteLength;
 }
 
-function sliceFromPack(buf, candidateKeys) {
+function parsePackHeader(buf) {
   if (!buf || buf.byteLength < 12) return null;
   const u8 = new Uint8Array(buf);
   if (u8[0] !== 0x43 || u8[1] !== 0x46 || u8[2] !== 0x50 || u8[3] !== 0x31) return null;
   const headerLen = new DataView(buf).getUint32(4, false);
   const bodyStart = 8 + headerLen;
   if (headerLen < 2 || bodyStart > buf.byteLength) return null;
-  let index;
   try {
-    index = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)));
+    const index = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)));
+    return index && typeof index === "object" ? { buf, bodyStart, index } : null;
   } catch {
     return null;
   }
+}
+
+function sliceParsedPack(parsed, candidateKeys) {
+  if (!parsed) return null;
+  const { buf, bodyStart, index } = parsed;
   for (const k of candidateKeys) {
-    const span = index && index[k];
+    const span = index[k];
     if (Array.isArray(span) && span.length === 2) {
       const [off, len] = span;
       if (off >= 0 && len > 0 && bodyStart + off + len <= buf.byteLength) {
@@ -194,10 +201,59 @@ function sliceFromPack(buf, candidateKeys) {
   return null;
 }
 
-async function readFromPack(env, packKey, candidateKeys) {
-  const buf = await env.CONFLUO_KV.get(packKey, "arrayBuffer");
+async function getParsedPack(env, packKey) {
+  const now = Date.now();
+  const hit = packMemCache.get(packKey);
+  if (hit && now - hit.fetchedAt < PACK_MEM_TTL_MS) {
+    return hit.parsed;
+  }
+  const buf = await env.CONFLUO_KV.get(packKey, { type: "arrayBuffer", cacheTtl: 60 });
   if (!buf) return null;
-  return sliceFromPack(buf, candidateKeys);
+  const parsed = parsePackHeader(buf);
+  if (parsed) {
+    packMemCache.set(packKey, { fetchedAt: now, parsed });
+  }
+  return parsed;
+}
+
+async function readFromPack(env, packKey, candidateKeys) {
+  const parsed = await getParsedPack(env, packKey);
+  return sliceParsedPack(parsed, candidateKeys);
+}
+
+async function handleCloudBundle(env) {
+  const parsed = await getParsedPack(env, "pack:snaps");
+  if (!parsed) {
+    return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
+  }
+  const enc = new TextEncoder();
+  const parts = [enc.encode('{"ok":true,"slices":{')];
+  let first = true;
+  let count = 0;
+  for (const k of Object.keys(parsed.index)) {
+    if (!k.startsWith("snap:")) continue;
+    const scope = k.slice(5);
+    const segs = scope.split("|");
+    // Preload all 4 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
+    if (segs.length !== 5 || segs[2] !== "all" || segs[3] !== "" || segs[4] !== "") continue;
+    if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "30d") continue;
+    const slice = sliceParsedPack(parsed, [k]);
+    if (!slice) continue;
+    parts.push(enc.encode(`${first ? "" : ","}${JSON.stringify(scope)}:`));
+    parts.push(slice);
+    first = false;
+    count += 1;
+  }
+  parts.push(enc.encode(`},"count":${count}}`));
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.byteLength;
+  }
+  return streamJsonResp(out, "no-store");
 }
 
 async function readBoundedBytes(stream, maxBytes) {
@@ -281,6 +337,9 @@ async function handleCloudPush(request, env, url, jwtPayload) {
 
   try {
     await env.CONFLUO_KV.put(key, plainBytes.buffer);
+    if (key.startsWith("pack:")) {
+      packMemCache.delete(key);
+    }
   } catch (err) {
     const msg = String(err?.message || err);
     const status = msg.toLowerCase().includes("limit") ? 429 : 500;
@@ -584,6 +643,10 @@ export default {
         return jsonResp({ ok: true, mode: "cloud", cloud: true, revision: "0", quotaRev: 0, syncedAt: 0 });
       }
       return streamJsonResp(metaStream, "no-store");
+    }
+
+    if (path === "/api/cloud/bundle") {
+      return handleCloudBundle(env);
     }
 
     if (path === "/api/snapshot") {

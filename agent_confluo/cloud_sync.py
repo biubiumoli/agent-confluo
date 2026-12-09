@@ -46,7 +46,7 @@ from .server import ConfluoContext, create_server
 from .updater import load_cached_update_status
 
 
-_MAX_TURNS_SESSIONS = 60
+_MAX_TURNS_SESSIONS = 160
 _MAX_TOP_MODELS_PER_RANGE = 6
 _RANGES = ("1h", "1d", "7d", "30d")
 
@@ -154,6 +154,25 @@ def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
                         ch["cwd"] = ""
 
 
+def _strip_embedded_turns_for_cloud(snap: dict[str, Any]) -> None:
+    """Strip bulky embedded turn arrays from cloud list snapshots (full turns live in `pack:turns`).
+
+    Collapsed session rows render strictly from `rollup` and per-child summary stats, while
+    expanding any session lazily fetches full turns from `/api/session/turns`. Stripping
+    duplicated embedded turns shrinks `pack:snaps` by ~6-9x for fast mobile/cross-border loads.
+    """
+    for s in snap.get("sessions") or []:
+        if not isinstance(s, dict):
+            continue
+        if isinstance(s.get("turns"), list) and s["turns"]:
+            s["turns"] = []
+            s["truncated"] = True
+        for ch in s.get("children") or []:
+            if isinstance(ch, dict) and isinstance(ch.get("turns"), list) and ch["turns"]:
+                ch["turns"] = []
+                ch["truncated"] = True
+
+
 def make_snapshot_key(rng: str, pf: str, client: str, mod: str | None = None, mod_pf: str | None = None) -> str:
     return f"snap:{rng}|{pf}|{client}|{mod or ''}|{mod_pf or ''}"
 
@@ -249,6 +268,8 @@ def build_cloud_entries(
         )
         if not include_titles:
             _redact_snapshot_titles(raw)
+        if not ctx.demo:
+            _strip_embedded_turns_for_cloud(raw)
         if isinstance(raw.get("meta"), dict):
             raw["meta"]["cloud"] = cloud_meta_block
         if key not in entries:

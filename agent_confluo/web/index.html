@@ -759,6 +759,7 @@
       object-fit: cover;
       object-position: center bottom;
       opacity: 1;
+      transition: opacity 0.2s ease;
       user-select: none;
     }
     .art-bg-overlays {
@@ -1389,7 +1390,7 @@
   <!-- AMBIENT SUPPORTING-ROLE BACKDROP LAYER (z-0, pointer-events-none, ZERO layout impact!) -->
   <div id="ambient-layer" class="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
     <div id="ambient-bg-stage" class="art-bg-stage">
-      <img id="ambient-bg-img" class="art-bg-img hidden" alt="" decoding="async" />
+      <img id="ambient-bg-img" class="art-bg-img hidden" alt="" decoding="async" fetchpriority="high" />
       <div id="ambient-bg-overlays" class="art-bg-overlays hidden"></div>
     </div>
     <div id="ambient-fx" class="absolute inset-0 pointer-events-none"></div>
@@ -2946,15 +2947,37 @@ function prewarmThemeAssets(themeId, highPriority = false) {
 function prewarmThemeGroup(grp) {
   if (!grp || _prewarmedGroups.has(grp)) return;
   const ids = GROUPS[grp] || [];
-  const artIds = ids.filter(id => THEMES[id] && THEMES[id].art);
+  const artIds = ids.filter(id => id !== ST.theme && THEMES[id] && THEMES[id].art);
   if (!artIds.length) return;
   _prewarmedGroups.add(grp);
-  artIds.forEach((id, idx) => {
-    setTimeout(() => {
-      if (document.visibilityState === 'hidden') return;
-      prewarmThemeAssets(id, false);
-    }, 120 * idx + 180);
-  });
+  // Prewarm wallpapers strictly sequentially (1-by-1) so mobile/cloud links are never saturated
+  let idx = 0;
+  const loadNext = () => {
+    if (idx >= artIds.length) return;
+    if (document.visibilityState === 'hidden') {
+      setTimeout(loadNext, 2000);
+      return;
+    }
+    const id = artIds[idx++];
+    const src = getThemeBgSrc(THEMES[id]);
+    if (!src || _bgDecodeCache.has(src)) {
+      setTimeout(loadNext, 40);
+      return;
+    }
+    const img = prewarmImageSrc(src, false);
+    let done = false;
+    const finish = () => { if (!done) { done = true; setTimeout(loadNext, 160); } };
+    if (img && img.complete) {
+      finish();
+    } else if (img) {
+      img.addEventListener('load', finish, { once: true });
+      img.addEventListener('error', finish, { once: true });
+      setTimeout(finish, 4500);
+    } else {
+      finish();
+    }
+  };
+  setTimeout(loadNext, 250);
 }
 function syncAmbientBgOverlays() {
   const ovWrap = document.getElementById('ambient-bg-overlays');
@@ -3015,6 +3038,7 @@ function setAmbientBackdrop(src, overlays = null) {
   }
   const seq = ++_bgSwapSeq;
   if (!src) {
+    bgEl.style.opacity = '';
     bgEl.classList.add('hidden');
     if (bgEl.hasAttribute('src')) bgEl.removeAttribute('src');
     setAmbientBgOverlays(null);
@@ -3025,16 +3049,24 @@ function setAmbientBackdrop(src, overlays = null) {
     if (seq !== _bgSwapSeq) return;
     if (bgEl.getAttribute('src') !== src) bgEl.src = src;
     bgEl.classList.remove('hidden');
+    bgEl.style.opacity = '1';
     setAmbientBgOverlays(overlays);
     if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
   };
-  if (bgEl.classList.contains('hidden') || (pre && pre.complete && pre.naturalWidth > 0)) {
+  if (pre && pre.complete && pre.naturalWidth > 0) {
     applyNow();
     return;
   }
-  // Keep previous frame steady while fetching/decoding cold network image, then swap cleanly
+  // Cold uncached image: reveal the new theme's harmonious base palette immediately instead of freezing the old wallpaper
+  if (!bgEl.classList.contains('hidden') && bgEl.getAttribute('src') !== src) {
+    bgEl.style.opacity = '0';
+    setAmbientBgOverlays(null);
+  }
   if (pre && pre.decode) {
     pre.decode().then(applyNow, applyNow);
+  } else if (pre) {
+    pre.addEventListener('load', applyNow, { once: true });
+    pre.addEventListener('error', applyNow, { once: true });
   } else {
     applyNow();
   }
@@ -3064,7 +3096,7 @@ function midStickerImg(src, h, pet, extraStyle = '') {
   if (!src) return '';
   const petCls = pet ? ' art-pet' : '';
   const petAttr = pet ? ` data-pet="${pet}"` : '';
-  return `<img src="${src}" alt="" class="w-auto object-contain${petCls}"${petAttr} style="height:${h}px;max-height:${h}px;${extraStyle}" />`;
+  return `<img src="${src}" alt="" loading="lazy" decoding="async" fetchpriority="low" class="w-auto object-contain${petCls}"${petAttr} style="height:${h}px;max-height:${h}px;${extraStyle}" />`;
 }
 
 function fitArtMidSlots() {
@@ -3530,7 +3562,7 @@ function renderCardImmersiveArt(t) {
   };
   const [stA, stB] = (String(motif).startsWith('cn') ? cnStampsById[t.id] : stampByMotif[motif]) || [customSt[0], customSt[1]];
   const ghostImg = (src, posCss, h) => src
-    ? `<img src="${src}" alt="" class="absolute w-auto object-contain" style="${posCss};height:${h}px;opacity:${imgOp};filter:saturate(0.75);" />`
+    ? `<img src="${src}" alt="" loading="lazy" decoding="async" fetchpriority="low" class="absolute w-auto object-contain" style="${posCss};height:${h}px;opacity:${imgOp};filter:saturate(0.75);" />`
     : '';
 
   // 1. Bespoke chapter divider ornaments flanking #scope-label
@@ -4272,10 +4304,15 @@ function renderSupportingArt(t) {
   [ambFx, ambBack, ambInt, drape, qo, ac, ov, pl, mo, dg, se, actMid, ovMid, modMid, sessMid].forEach(el => { if (el) el.innerHTML = ''; });
   [qCard, actCard, ovCard, plCard, diagCard, seCard].forEach(c => { if (c) { c.style.marginTop = ''; c.style.marginBottom = ''; } });
   _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
+  // Dispatch high-priority wallpaper fetch FIRST before creating any decorative watermarks or stickers
+  if (t.art) {
+    setAmbientBackdrop(t.bgUrl || BG[t.art] || '', t.bgOverlays || null);
+  } else {
+    setAmbientBackdrop('');
+  }
   renderCardImmersiveArt(t);
 
   if (!t.art) {
-    setAmbientBackdrop('');
     syncDynamicArtSlots();
     return;
   }
@@ -4713,7 +4750,6 @@ function renderSupportingArt(t) {
   };
 
   if (t.custom) {
-    setAmbientBackdrop(t.bgUrl || '', t.bgOverlays || null);
     if (t.effect === 'snow') {
       const flakes = Array.from({length: 36}, (_, idx) => {
         const x = (idx * 2.8 + (idx % 5) * 1.1) % 98 + 1;
@@ -4777,6 +4813,9 @@ function renderSupportingArt(t) {
         const img = document.createElement('img');
         img.src = item.src;
         img.alt = '';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        if ('fetchPriority' in img) img.fetchPriority = 'low';
         if (item.pet) img.dataset.pet = item.pet;
         if (inlineSlots.has(slotKey)) {
           img.className = `w-auto object-contain${item.pet ? ' art-pet' : ''}`;
@@ -4817,9 +4856,6 @@ function renderSupportingArt(t) {
     renderCardEdgeTrims(t);
     return;
   }
-
-  // Full-bleed scenic painting backdrop matched to this Art/Chinese Theme (lazy WebP URL or inlined BG + decode cache!)
-  setAmbientBackdrop(t.bgUrl || BG[t.art] || '', t.bgOverlays || null);
 
   if (t.art === 'cat') {
     // A1 Sketchbook Cat: breathable layout + 3 living cat heroes + gliding margin feathers + interactive top-left cat wand
@@ -5275,8 +5311,116 @@ function getAgyQuotaAgeSec(data) {
   return Math.max(0, Date.now() / 1000 - oldest);
 }
 
+const _snapMemCache = new Map();
+let _cloudBundlePromise = null;
+let _cloudBundleRev = null;
+
+function _currentScopeKey() {
+  return `${ST.rng}|${ST.pf}|${ST.client}|${ST.mod || ''}|${ST.modPf || ''}`;
+}
+
+function invalidateSnapshotMemCache() {
+  _snapMemCache.clear();
+  _cloudBundleRev = null;
+}
+
+async function prefetchCloudBundle(force = false) {
+  if (!ST.isCloud || window.location.protocol === 'file:') return;
+  const revTag = `${ST.lastRev || ''}|${ST.cloudSyncedAt || 0}`;
+  if (!force && _cloudBundleRev === revTag) return;
+  if (_cloudBundlePromise) return _cloudBundlePromise;
+  _cloudBundlePromise = (async () => {
+    try {
+      const resp = await fetch('/api/cloud/bundle', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const payload = await resp.json();
+      if (payload && payload.ok && payload.slices && typeof payload.slices === 'object') {
+        for (const [k, snap] of Object.entries(payload.slices)) {
+          if (snap && typeof snap === 'object') _snapMemCache.set(k, snap);
+        }
+        _cloudBundleRev = revTag;
+      }
+    } catch (_) {
+      // non-fatal background optimization
+    } finally {
+      _cloudBundlePromise = null;
+    }
+  })();
+  return _cloudBundlePromise;
+}
+
+function _applySnapshotData(data, opts = {}) {
+  ST.serverConnected = true;
+  ST.connectionError = false;
+  ST.serverMode = data.meta?.mode || 'live';
+  ST.isCloud = Boolean(data.meta?.cloud?.enabled);
+  if (data.meta?.cloud?.syncedAt) ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
+  ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
+  ST.snap = data;
+  if (ST.rng === '7d' && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
+    try {
+      const slimSessions = Array.isArray(data.sessions)
+        ? data.sessions.slice(0, 8).map(s => ({ ...s, turns: [], children: [] }))
+        : [];
+      const slimBoot = { ...data, sessions: slimSessions };
+      localStorage.setItem('confluo_boot_snap_7d_v2', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
+    } catch (_) {}
+  }
+  const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
+  const curAgyCalls = agyH ? Number(agyH.calls || 0) : 0;
+  if (data.installed) {
+    if (ST.serverMode === 'live' || !opts.keepDemoInstalled) {
+      ST.installed = { ...data.installed };
+    }
+  }
+  if (data.meta?.quotaSyncTime) ST.quotaSyncTime = data.meta.quotaSyncTime;
+  if (data.meta?.pf && data.meta.pf !== ST.pf) ST.pf = data.meta.pf;
+  if (data.meta?.mod !== undefined && data.meta.mod !== ST.mod) ST.mod = data.meta.mod;
+  if (data.meta?.modPf !== undefined) ST.modPf = data.meta.modPf;
+  if (!ST.mod) ST.modPf = null;
+  render();
+
+  const agyAge = getAgyQuotaAgeSec(data);
+  const policyCooldownSec = ST.quotaPolicy === 'active10m' ? 600 : 900;
+  if (!_didAutoQuotaCheck && ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy !== 'manual') {
+    _didAutoQuotaCheck = true;
+    ST.lastAgyCalls = curAgyCalls;
+    if (agyAge !== null && agyAge >= policyCooldownSec) {
+      syncQuotas(false);
+    }
+  } else if (ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy === 'active10m' && document.visibilityState === 'visible') {
+    const hasNewAgy = curAgyCalls > ST.lastAgyCalls;
+    if (hasNewAgy) ST.lastAgyCalls = curAgyCalls;
+    if (hasNewAgy && agyAge !== null && agyAge >= 600 && (Date.now() - ST.lastActiveQuotaMs) >= 600000) {
+      syncQuotas(false);
+    }
+  }
+  if (!_didInitUpdateCheck && (ST.serverMode === 'live' || ST.isCloud)) {
+    _didInitUpdateCheck = true;
+    loadCachedUpdateInfo().then(() => {
+      if (ST.updatePolicy !== 'daily') return;
+      const lastChk = Number(ST.updateInfo?.checkedAt || 0);
+      if (!ST.isCloud || !lastChk || (Date.now() / 1000 - lastChk) >= 86400) {
+        triggerUpdateCheck(false);
+      }
+    });
+  }
+  if (ST.isCloud) {
+    setTimeout(() => prefetchCloudBundle(false), 120);
+  }
+}
+
 async function fetchSnapshot(opts = {}) {
   if (window.location.protocol === 'file:') return { ok: false, applied: false };
+  const scopeKey = _currentScopeKey();
+  if (!opts.bypassCache && _snapMemCache.has(scopeKey)) {
+    const cached = _snapMemCache.get(scopeKey);
+    if (opts.skipIfModalOpen && document.getElementById('modal-mask')?.classList.contains('open')) {
+      return { ok: true, applied: false };
+    }
+    _applySnapshotData(cached, opts);
+    return { ok: true, applied: true, fromCache: true };
+  }
   const seq = ++_fetchSeq;
   const params = new URLSearchParams({
     rng: ST.rng,
@@ -5293,62 +5437,8 @@ async function fetchSnapshot(opts = {}) {
     if (opts.skipIfModalOpen && document.getElementById('modal-mask')?.classList.contains('open')) {
       return { ok: true, applied: false };
     }
-    ST.serverConnected = true;
-    ST.connectionError = false;
-    ST.serverMode = data.meta?.mode || 'live';
-    ST.isCloud = Boolean(data.meta?.cloud?.enabled);
-    if (data.meta?.cloud?.syncedAt) ST.cloudSyncedAt = Number(data.meta.cloud.syncedAt);
-    ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
-    ST.snap = data;
-    if (ST.rng === '7d' && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
-      try {
-        const slimSessions = Array.isArray(data.sessions)
-          ? data.sessions.slice(0, 8).map(s => ({ ...s, turns: [], children: [] }))
-          : [];
-        const slimBoot = { ...data, sessions: slimSessions };
-        localStorage.setItem('confluo_boot_snap_7d_v2', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
-      } catch (_) {}
-    }
-    const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
-    const curAgyCalls = agyH ? Number(agyH.calls || 0) : 0;
-    if (data.installed) {
-      if (ST.serverMode === 'live' || !opts.keepDemoInstalled) {
-        ST.installed = { ...data.installed };
-      }
-    }
-    if (data.meta?.quotaSyncTime) ST.quotaSyncTime = data.meta.quotaSyncTime;
-    if (data.meta?.pf && data.meta.pf !== ST.pf) ST.pf = data.meta.pf;
-    if (data.meta?.mod !== undefined && data.meta.mod !== ST.mod) ST.mod = data.meta.mod;
-    if (data.meta?.modPf !== undefined) ST.modPf = data.meta.modPf;
-    if (!ST.mod) ST.modPf = null;
-    render();
-
-    // Safe on-open / active10m quota check using exact syncedTs age (respects server cooldown; ZERO background polling!)
-    const agyAge = getAgyQuotaAgeSec(data);
-    const policyCooldownSec = ST.quotaPolicy === 'active10m' ? 600 : 900;
-    if (!_didAutoQuotaCheck && ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy !== 'manual') {
-      _didAutoQuotaCheck = true;
-      ST.lastAgyCalls = curAgyCalls;
-      if (agyAge !== null && agyAge >= policyCooldownSec) {
-        syncQuotas(false);
-      }
-    } else if (ST.serverMode === 'live' && !ST.isCloud && ST.quotaPolicy === 'active10m' && document.visibilityState === 'visible') {
-      const hasNewAgy = curAgyCalls > ST.lastAgyCalls;
-      if (hasNewAgy) ST.lastAgyCalls = curAgyCalls;
-      if (hasNewAgy && agyAge !== null && agyAge >= 600 && (Date.now() - ST.lastActiveQuotaMs) >= 600000) {
-        syncQuotas(false);
-      }
-    }
-    if (!_didInitUpdateCheck && (ST.serverMode === 'live' || ST.isCloud)) {
-      _didInitUpdateCheck = true;
-      loadCachedUpdateInfo().then(() => {
-        if (ST.updatePolicy !== 'daily') return;
-        const lastChk = Number(ST.updateInfo?.checkedAt || 0);
-        if (!ST.isCloud || !lastChk || (Date.now() / 1000 - lastChk) >= 86400) {
-          triggerUpdateCheck(false);
-        }
-      });
-    }
+    _snapMemCache.set(scopeKey, data);
+    _applySnapshotData(data, opts);
     return { ok: true, applied: true };
   } catch (err) {
     ST.connectionError = true;
@@ -5366,12 +5456,13 @@ async function refreshLiveLogs() {
   ST.turnsEpoch++;
   ST.fullTurnsCache = {};
   ST.fullTurnsOrder = [];
+  invalidateSnapshotMemCache();
   renderLiveBadge();
   try {
     if (!ST.isCloud) {
       await fetch('/api/refresh', { method: 'POST', headers: { 'X-Confluo-Request': '1' } });
     }
-    await fetchSnapshot();
+    await fetchSnapshot({ bypassCache: true });
     for (const s of (ST.snap?.sessions || [])) {
       if (ST.openSids.has(s.id) && s.rawId) ensureFullTurns(s.pf, s.rawId, s.id);
       for (const ch of (s.children || [])) {
@@ -7803,16 +7894,16 @@ function render(opts = {}) {
     const fullSt = calcSessStats(baseTurns);
     const calcSt = isPartial && scopeMode === 'win' ? calcSessStats(winTurns) : fullSt;
     const hasKids = Array.isArray(s.children) && s.children.length > 0;
-    const rowSt = (hasKids && s.rollup) ? {
+    const rowSt = (s.rollup && (hasKids || !baseTurns.length)) ? {
       totStr: fmtK(s.rollup.totK),
       outStr: fmtK(s.rollup.outK),
       cache: s.rollup.cache,
-      avgTtft: calcSt.avgTtft,
+      avgTtft: baseTurns.length ? calcSt.avgTtft : (s.rollup.ttft ?? s.ttft ?? null),
       e2eTps: s.rollup.e2eTps ?? s.rollup.visTps,
       visTps: s.rollup.visTps,
       rawTps: s.rollup.rawTps,
       durStr: fmtSec(s.rollup.durSec),
-      idleStr: calcSt.idleStr,
+      idleStr: baseTurns.length ? calcSt.idleStr : '—',
       wallStr: fmtSec(s.rollup.durSec),
       cost: s.rollup.cost
     } : calcSt;
@@ -7971,7 +8062,9 @@ function render(opts = {}) {
                   ? `<strong>${L('子会话起止时间','Sub-session Time Span')}</strong><div>${L('开始时间：','Started: ')}<strong style="color:var(--ink)">${escHtml(ch.startedFull || ch.startedAt || '—')}</strong></div><div>${L('最近活跃：','Last Active: ')}<strong style="color:var(--ink)">${escHtml(ch.lastActiveFull || ch.lastActiveAt || '—')}</strong> (${escHtml(trDyn(ch.when))})</div>`
                   : '';
                 let cTurnsHtml = '';
-                if (cOpen && cTurns.length) {
+                if (cOpen && !cTurns.length) {
+                  cTurnsHtml = `<div class="px-2.5 pb-2 pt-1 p-lbl" style="color:var(--c-tx)">${cLoading ? L('↻ 正在加载该子会话轮次明细…','↻ Loading sub-session turns…') : L('该子会话暂无轮次明细（云端仅保留最近 160 条会话明细）','No turn details cached for this sub-session.')}</div>`;
+                } else if (cOpen && cTurns.length) {
                   const ctPageSize = 15;
                   const ctTotPages = Math.max(1, Math.ceil(cTurns.length / ctPageSize));
                   const curCTPage = ST.childTurnPage[ch.id] ? Math.max(1, Math.min(ctTotPages, ST.childTurnPage[ch.id])) : ctTotPages;
@@ -8166,6 +8259,10 @@ function render(opts = {}) {
           </div>
           ${childPanel}
         </div>`;
+    } else if (open) {
+      exp = `<div class="sess-exp-panel px-3 pb-3 pt-2 mt-1" style="border-top:1px solid var(--edge);">
+        <div class="p-lbl" style="color:var(--c-tx)">${loadingFull ? L('↻ 正在按需加载该会话全部轮次明细…', '↻ Loading full turn breakdown for this session…') : L('该会话暂无轮次明细（云端仅保留最近 160 条活跃会话明细）', 'No turn breakdown cached for this session.')}</div>
+      </div>`;
     }
     const sRowTtft = (s.ttft !== undefined) ? s.ttft : rowSt.avgTtft;
     const sRowTtftEst = !!s.ttftEst;
@@ -8306,7 +8403,15 @@ function hideFixedTip(el) { if (el) el.classList.remove('show'); }
 
 async function updateScopeAndRender(prevState = null) {
   if (ST.serverConnected) {
+    // Immediate visual highlight on clicked scope pill so switches feel instant even on cold cache miss
+    document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
+    document.querySelectorAll('.pf-b').forEach(x => x.classList.toggle('active', x.dataset.pf === ST.pf));
+    document.querySelectorAll('.cl-b').forEach(x => x.classList.toggle('active', x.dataset.cl === ST.client));
+    const isHit = _snapMemCache.has(_currentScopeKey());
+    const activeRngEl = document.querySelector(`.rng-b[data-rng="${ST.rng}"]`);
+    if (!isHit && activeRngEl) activeRngEl.style.opacity = '0.68';
     const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo' });
+    if (activeRngEl) activeRngEl.style.opacity = '';
     if (!res.ok && prevState) {
       ST.rng = prevState.rng;
       ST.pf = prevState.pf;
@@ -8724,7 +8829,7 @@ async function autoSyncLocalLogs(minGapMs = 1500) {
   const nowMs = Date.now();
   if (nowMs - _lastAutoSyncMs < minGapMs) return;
   _lastAutoSyncMs = nowMs;
-  const res = await fetchSnapshot({ skipIfModalOpen: true });
+  const res = await fetchSnapshot({ skipIfModalOpen: true, bypassCache: true });
   if (!res.applied || ST.serverMode !== 'live') return;
   _lastFullRenderMs = Date.now();
   // Keep expanded main & child sessions fresh and evict stale collapsed caches
@@ -8761,6 +8866,7 @@ async function pollVersionHeartbeat() {
     if (!resp.ok) return;
     const v = await resp.json();
     if (!v || !v.ok || (v.mode !== 'live' && v.mode !== 'cloud')) return;
+    const prevSyncedAt = ST.cloudSyncedAt;
     if (v.cloud && v.syncedAt) {
       ST.cloudSyncedAt = Number(v.syncedAt);
       try { localStorage.setItem('confluo_cloud_synced_at_v1', String(ST.cloudSyncedAt)); } catch (_) {}
@@ -8768,10 +8874,13 @@ async function pollVersionHeartbeat() {
     if (v.cloud && v.hostLabel) ST.cloudHostLabel = String(v.hostLabel);
     if (v.lastScanTs) ST.lastCheckTs = v.lastScanTs;
     if (v.scanMs !== undefined) ST.lastCheckScanMs = v.scanMs;
-    const changed = ST.lastRev !== null && (v.revision !== ST.lastRev || v.quotaRev !== ST.lastQuotaRev);
+    const changed = ST.lastRev !== null && (v.revision !== ST.lastRev || v.quotaRev !== ST.lastQuotaRev || (v.cloud && prevSyncedAt > 0 && ST.cloudSyncedAt !== prevSyncedAt));
     ST.lastRev = v.revision;
     ST.lastQuotaRev = v.quotaRev;
-    if (changed || (Date.now() - _lastFullRenderMs) >= 60000) {
+    if (changed) {
+      invalidateSnapshotMemCache();
+      await autoSyncLocalLogs(0);
+    } else if (!ST.isCloud && (Date.now() - _lastFullRenderMs) >= 60000) {
       await autoSyncLocalLogs(0);
     } else {
       renderLiveBadge();
@@ -8822,7 +8931,11 @@ if (window.location.protocol !== 'file:') {
     }
   }
   loadExternalThemes();
-  fetchSnapshot().then(() => { _lastFullRenderMs = Date.now(); pollVersionHeartbeat(); });
+  fetchSnapshot({ bypassCache: true }).then(() => {
+    _lastFullRenderMs = Date.now();
+    pollVersionHeartbeat();
+    setTimeout(() => prewarmThemeGroup(ST.tgrp), 1200);
+  });
   setInterval(() => pollVersionHeartbeat(), 3000);
 } else {
   render();
