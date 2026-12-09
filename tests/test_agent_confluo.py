@@ -2394,6 +2394,182 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertAlmostEqual(agy_sess2["turns"][0]["ttft"], 5.0, places=2)
             self.assertEqual(agy_sess2["turns"][0]["reas"], 210)
 
+    def test_rolling_regression_pi_sidecars_and_local_claude_otlp(self) -> None:
+        """Verify dynamic rolling Theil-Sen regression, Pi pi-tps/confluo-timing sidecars, and local Claude OTLP."""
+        import gzip
+        import http.client
+        import os
+        import threading
+        from agent_confluo.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+
+            # 1. Dynamic Rolling Theil-Sen Regression: slow early regime (40 t/s, days -5..-4) vs fast recent regime (120 t/s, last 12h)
+            cl_root = root / "claude"
+            cl_proj = cl_root / "projects" / "rolling-proj"
+            cl_proj.mkdir(parents=True)
+            roll_lines: list[str] = []
+            # 24 early calls (5 days ago & 4 days ago, 12/day): dur = 4.0 + out / 40.0
+            for idx in range(24):
+                day_off = 5 if idx < 12 else 4
+                out_tok = 80 + (idx % 12) * 100
+                dur_s = 4.0 + out_tok / 40.0
+                t_call = now - day_off * 86400 + (idx % 12) * 300
+                roll_lines.append(json.dumps({"type": "user", "sessionId": "cl-roll-1", "timestamp": _iso(t_call - dur_s), "message": {"role": "user", "content": f"early {idx}"}}))
+                roll_lines.append(json.dumps({"type": "assistant", "sessionId": "cl-roll-1", "requestId": f"req_e_{idx}", "timestamp": _iso(t_call), "message": {"id": f"me_{idx}", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 500, "cache_read_input_tokens": 8000, "output_tokens": out_tok}, "content": [{"type": "text", "text": "ok"}]}}))
+            # 24 recent calls (within last 6 hours): dur = 1.0 + out / 120.0
+            for idx in range(24):
+                out_tok = 80 + (idx % 12) * 120
+                dur_s = 1.0 + out_tok / 120.0
+                t_call = now - (6 * 3600) + idx * 700
+                roll_lines.append(json.dumps({"type": "user", "sessionId": "cl-roll-2", "timestamp": _iso(t_call - dur_s), "message": {"role": "user", "content": f"recent {idx}"}}))
+                roll_lines.append(json.dumps({"type": "assistant", "sessionId": "cl-roll-2", "requestId": f"req_r_{idx}", "timestamp": _iso(t_call), "message": {"id": f"mr_{idx}", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 500, "cache_read_input_tokens": 8000, "output_tokens": out_tok}, "content": [{"type": "text", "text": "ok"}]}}))
+            (cl_proj / "cl-rolling.jsonl").write_text("\n".join(roll_lines) + "\n", encoding="utf-8")
+            # Separate Claude Code session file with no trigger timestamp -> tests OTLP duration_ms join!
+            t_otel = now - 300.0
+            (cl_proj / "cl-otel-sess.jsonl").write_text(
+                json.dumps({"type": "assistant", "sessionId": "cl-otel-sess", "requestId": "req_otel_exact", "timestamp": _iso(t_otel), "message": {"id": "motel_1", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 400, "cache_read_input_tokens": 9000, "output_tokens": 260}, "content": [{"type": "text", "text": "otel reply"}]}}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 2. Pi: inline pi-tps `customType: "tps"` + external `confluo-timing.jsonl` sidecar
+            pi_root = root / "pi"
+            pi_sess = pi_root / "sessions" / "proj-tps"
+            pi_sess.mkdir(parents=True)
+            t_pi = now - 400.0
+            pi_file = pi_sess / "pi-sidecar.jsonl"
+            pi_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "session", "id": "pi-sc-1", "cwd": "/tmp/proj-tps"}),
+                        json.dumps({"type": "message", "id": "pm1", "timestamp": _iso(t_pi), "message": {"role": "assistant", "provider": "anthropic", "model": "claude-sonnet-4-6", "usage": {"input": 400, "cacheRead": 5000, "output": 200, "cost": {"total": 0.01}}}}),
+                        # Inline pi-tps custom entry linked via parentId
+                        json.dumps({"type": "custom", "customType": "tps", "parentId": "pm1", "timestamp": _iso(t_pi + 0.1), "data": {"timing": {"ttftMs": 900, "streamMs": 2000, "totalMs": 2900}, "tokens": {"output": 200}}}),
+                        # Second assistant call without inline tps (will be enriched by confluo-timing.jsonl!)
+                        json.dumps({"type": "message", "id": "pm2", "timestamp": _iso(t_pi + 30), "message": {"role": "assistant", "provider": "anthropic", "model": "claude-sonnet-4-6", "usage": {"input": 300, "cacheRead": 5200, "output": 300, "cost": {"total": 0.012}}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / ".agy",
+                codex_root=root / ".codex",
+                claude_root=cl_root,
+                pi_root=pi_root,
+                t3_db_paths=[],
+            )
+            store.sync()
+
+            # Verify 7d rolling regression differentiates slow early days (~40 t/s) vs fast recent days (~120 t/s)!
+            snap_7d = build_live_snapshot(store, rng="7d", pf="Claude Code", now_ts=now)
+            cl_otps_7d = [v for v in snap_7d["series"]["byPf"]["Claude Code"]["otps"] if v is not None]
+            self.assertGreaterEqual(len(cl_otps_7d), 2)
+            self.assertLess(cl_otps_7d[0], 65.0)
+            self.assertGreater(cl_otps_7d[-1], 95.0)
+
+            # Verify 1h short-window recency cascade picks fresh 24h (~120 t/s) regime, NOT 30d flat average!
+            snap_1h = build_live_snapshot(store, rng="1h", pf="Claude Code", now_ts=now)
+            cl_mod_1h = next(m for m in snap_1h["models"] if m["pf"] == "Claude Code")
+            self.assertGreater(cl_mod_1h["raw"] or 0.0, 95.0)
+            self.assertLess(cl_mod_1h["ttft"] or 99.0, 2.0)
+
+            # Verify Pi inline pi-tps Call 1 is native (200 / 2.0s = 100.0 t/s, ttft=0.9s), Call 2 not yet native
+            snap_pi_1 = build_live_snapshot(store, rng="1h", pf="Pi", now_ts=now)
+            pi_sess_1 = next(s for s in snap_pi_1["sessions"] if s["pf"] == "Pi")
+            self.assertFalse(pi_sess_1["turns"][0]["ttftEst"])
+            self.assertAlmostEqual(pi_sess_1["turns"][0]["ttft"], 0.9, places=2)
+            self.assertAlmostEqual(pi_sess_1["turns"][0]["raw"], 100.0, delta=0.5)
+            self.assertEqual(pi_sess_1["turns"][1]["ttft"], "-")
+
+            # Write confluo-timing.jsonl sidecar for Call 2 (WITHOUT touching pi_file!) -> sync picks it up automatically!
+            sidecar_p = pi_root / "confluo-timing.jsonl"
+            sidecar_p.write_text(
+                json.dumps({"ts": t_pi + 30, "sessionId": "pi-sc-1", "entryId": "pm2", "model": "claude-sonnet-4-6", "outputTokens": 300, "ttftMs": 1500, "streamMs": 3000, "durationMs": 4500}) + "\n",
+                encoding="utf-8",
+            )
+            cur_st = sidecar_p.stat()
+            os.utime(sidecar_p, ns=(cur_st.st_atime_ns, cur_st.st_mtime_ns + 5_000_000_000))
+            sync_pi2 = store.sync()
+            self.assertGreaterEqual(sync_pi2["parsedFiles"], 1)
+            snap_pi_2 = build_live_snapshot(store, rng="1h", pf="Pi", now_ts=now)
+            pi_sess_2 = next(s for s in snap_pi_2["sessions"] if s["pf"] == "Pi")
+            self.assertFalse(pi_sess_2["turns"][1]["ttftEst"])
+            self.assertAlmostEqual(pi_sess_2["turns"][1]["ttft"], 1.5, places=2)
+            self.assertAlmostEqual(pi_sess_2["turns"][1]["raw"], 100.0, delta=0.5)
+
+            # 3. Local loopback Claude Code OTLP receiver (`POST /v1/logs`, security guards + gzip + exact duration_ms join)
+            srv, _ctx = create_server(host="127.0.0.1", port=0, store=store, demo=False)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                def _post(path: str, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    hdrs = {"Host": f"127.0.0.1:{port}", **headers}
+                    conn.request("POST", path, body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    conn.close()
+                    return resp.status, data
+
+                otlp_payload = {
+                    "resourceLogs": [
+                        {
+                            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+                            "scopeLogs": [
+                                {
+                                    "logRecords": [
+                                        {
+                                            "timeUnixNano": str(int(t_otel * 1_000_000_000)),
+                                            "body": {"stringValue": "claude_code.api_request"},
+                                            "attributes": [
+                                                {"key": "event.name", "value": {"stringValue": "claude_code.api_request"}},
+                                                {"key": "session.id", "value": {"stringValue": "cl-otel-sess"}},
+                                                {"key": "request_id", "value": {"stringValue": "req_otel_exact"}},
+                                                {"key": "model", "value": {"stringValue": "claude-sonnet-4-6"}},
+                                                {"key": "duration_ms", "value": {"doubleValue": 3250.0}},
+                                                {"key": "output_tokens", "value": {"intValue": "260"}},
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    ]
+                }
+                raw_json = json.dumps(otlp_payload).encode("utf-8")
+
+                # Browser CSRF guards: Origin / Sec-Fetch-Site -> 403; wrong Content-Type -> 415
+                self.assertEqual(_post("/v1/logs", raw_json, {"Content-Type": "application/json", "Origin": "http://evil.com"})[0], 403)
+                self.assertEqual(_post("/v1/logs", raw_json, {"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"})[0], 403)
+                self.assertEqual(_post("/v1/logs", raw_json, {"Content-Type": "application/x-protobuf"})[0], 415)
+
+                # Valid gzip OTLP/HTTP JSON log POST + metrics ack -> 200
+                gz_body = gzip.compress(raw_json)
+                st_log, b_log = _post("/v1/logs", gz_body, {"Content-Type": "application/json", "Content-Encoding": "gzip"})
+                self.assertEqual(st_log, 200)
+                self.assertEqual(json.loads(b_log), {"partialSuccess": {}})
+                self.assertEqual(_post("/v1/metrics", b"{}", {"Content-Type": "application/json"})[0], 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Sync automatically picks up claude_otel_timings.jsonl and upgrades duration_sec to exact 3.25s!
+            ost = store.claude_otel_path.stat()
+            os.utime(store.claude_otel_path, ns=(ost.st_atime_ns, ost.st_mtime_ns + 5_000_000_000))
+            sync_cl = store.sync()
+            self.assertGreaterEqual(sync_cl["parsedFiles"], 1)
+            snap_otel = build_live_snapshot(store, rng="1h", pf="Claude Code", now_ts=now)
+            otel_sess = next(s for s in snap_otel["sessions"] if s["rawId"] == "cl-otel-sess")
+            self.assertAlmostEqual(otel_sess["turns"][0]["durSec"], 3.25, places=2)
+            # 260 tok / 3.25s = 80.0 t/s exact measured E2E!
+            self.assertAlmostEqual(otel_sess["turns"][0]["e2e"], 80.0, delta=0.2)
+
 
 if __name__ == "__main__":
     unittest.main()

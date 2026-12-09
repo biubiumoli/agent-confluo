@@ -32,8 +32,10 @@ from .pi_agent import (
     default_pi_root,
     default_pi_sessions_dir,
     discover_pi_files,
+    load_pi_sidecar_timings,
     parse_pi_file,
     pi_session_dirs,
+    pi_sidecar_paths,
 )
 from .t3_code import default_t3_db_paths, load_t3_session_map
 
@@ -60,11 +62,13 @@ __all__ = [
     "load_codex_historical_daily_tokens",
     "load_codex_parent_edges",
     "load_codex_titles",
+    "load_pi_sidecar_timings",
     "load_t3_session_map",
     "parse_agy_file",
     "parse_claude_file",
     "parse_codex_file",
     "parse_pi_file",
     "pi_session_dirs",
+    "pi_sidecar_paths",
     "sync_agy_quota",
 ]

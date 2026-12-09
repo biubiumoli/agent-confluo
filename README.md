@@ -168,6 +168,26 @@ confluo update --check
 confluo update
 ```
 
+### 可选：Pi 原生实测计时扩展 & Claude Code 本地 OTLP（零代理、零风控）
+
+Antigravity（原生读取未加密 `conversations/*.db`）、Codex（新版 `item_completed`）与 Oh My Pi（`~/.omp/agent/sessions/`）开箱即得原盘实测 TTFT 与 OTPS。对于原版 Pi 与 Claude Code，在不配置任何插件时会自动展示实测 E2E 速率并采用动态滚动 Theil-Sen 回归（标 `估`）；如果你希望进一步提升实测精度，可选开启以下零代理能力：
+
+- **官方原版 Pi（升级为 100% 实测 TTFT + OTPS）**：
+  - 方式 1：安装仓库附带的轻量扩展 [extras/pi-extension/confluo-timing.ts](extras/pi-extension/confluo-timing.ts)（仅在本地 `~/.pi/agent/confluo-timing.jsonl` 记录数字耗时，不碰对话内容与网络）：
+    ```bash
+    mkdir -p ~/.pi/agent/extensions
+    cp extras/pi-extension/confluo-timing.ts ~/.pi/agent/extensions/
+    ```
+  - 方式 2：若你已安装社区扩展 `pi-tps`，Agent Confluo 会自动读取会话内的 `customType: "tps"` 记录及 `~/.cache/pi-telemetry/` 导出文件，无需额外配置。
+- **Claude Code（可选本地回环 OTLP 接收端，提升单轮 `duration_ms` 精度）**：
+  - 在保持 Agent Confluo 本地服务运行（默认 `127.0.0.1:7890`）的前提下，按需在终端设置 Claude Code 官方导出变量（仅在本地回环接收 `claude_code.api_request` 耗时数字，绝不做流量代理，绝不存储提示词）：
+    ```bash
+    export CLAUDE_CODE_ENABLE_TELEMETRY=1
+    export OTEL_LOGS_EXPORTER=otlp
+    export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+    export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:7890
+    ```
+
 ### 可选：手机与跨设备远端访问部署（默认关闭）
 
 Agent Confluo 默认严格仅监听本机回环地址，**零公网暴露**。如果希望在手机或其它电脑上也能查看这台机器的看板数据，我们推荐按是否有自备域名与离线查看需求，选择以下两套自托管方案：
@@ -220,10 +240,10 @@ tailscale serve --bg 7890
 
 | 项目 | 默认路径 | 自定义环境变量 / 参数 |
 | :--- | :--- | :--- |
-| Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl` 与元数据摘要库 | `ANTIGRAVITY_HOME` |
+| Antigravity 日志 | `~/.gemini/antigravity/brain/<会话编号>/.system_generated/logs/transcript.jsonl`、`conversations/*.db`（含 `antigravity-cli`）与元数据摘要库 | `ANTIGRAVITY_HOME`、`GEMINI_CLI_HOME` |
 | Codex 日志 | `~/.codex/sessions/` 下的 JSONL 会话文件、`session_index.jsonl` 与 `state_5.sqlite` | `CODEX_HOME` |
-| Claude Code 日志 | `~/.claude/projects/` 下的 JSONL 会话与子 Agent 文件 | `CLAUDE_CONFIG_DIR` |
-| Pi 日志 | `~/.pi/agent/sessions/` 下的 JSONL 会话文件 | `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR` |
+| Claude Code 日志 | `~/.claude/{projects,transcripts}/`、`~/.config/claude/projects/` 与 `stats-cache.json` | `CLAUDE_CONFIG_DIR`（支持逗号多路径） |
+| Pi / Oh My Pi 日志 | `~/.pi/agent/sessions/`、`~/.omp/agent/sessions/` 与可选 `confluo-timing.jsonl` | `PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`、`OMP_HOME` |
 | T3 Code 归因库 | `~/.t3/userdata/statev2.sqlite` 或桌面端应用数据目录（兼容旧版 `state.sqlite`） | `T3CODE_HOME`、`T3_HOME` |
 | 本地增量索引缓存 | macOS 与 Linux：`${XDG_CACHE_HOME:-~/.cache}/agent-confluo/index.sqlite`<br>Windows：`%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` | `--cache-dir` 或 `AGENT_CONFLUO_CACHE_DIR` |
 | 外置主题默认目录 | macOS 与 Linux：`${XDG_CONFIG_HOME:-~/.config}/agent-confluo/themes/`<br>Windows：`%APPDATA%\agent-confluo\themes\` | `--themes-dir` 或 `AGENT_CONFLUO_THEMES_DIR` |

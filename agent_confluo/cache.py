@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import HARNESS_REGISTRY, ParsedFileResult
+from .otlp_receiver import load_claude_otel_timings
 from .parsers import (
     agy_file_stat_sig,
     claude_config_roots,
@@ -27,12 +28,14 @@ from .parsers import (
     load_codex_historical_daily_tokens,
     load_codex_parent_edges,
     load_codex_titles,
+    load_pi_sidecar_timings,
     load_t3_session_map,
     parse_agy_file,
     parse_claude_file,
     parse_codex_file,
     parse_pi_file,
     pi_session_dirs,
+    pi_sidecar_paths,
 )
 from .parsers.antigravity import default_agy_root
 from .parsers.claude_code import default_claude_root
@@ -99,6 +102,7 @@ class TelemetryStore:
         if self.db_path.is_symlink():
             raise RuntimeError(f"Refusing to open symlinked cache database: {self.db_path}")
         self.quota_cache_path = self.cache_dir / "quota_cache.json"
+        self.claude_otel_path = self.cache_dir / "claude_otel_timings.jsonl"
 
         self.agy_root = agy_root
         self.codex_root = codex_root
@@ -312,8 +316,30 @@ class TelemetryStore:
                     for row in con.execute("SELECT file_path, platform, mtime_ns, size_bytes FROM indexed_files")
                 }
 
+                # Compute crash/restart-safe sidecar timing signatures once per sync
+                claude_otel_mtime_ns = 0
+                claude_otel_size = 0
+                try:
+                    if self.claude_otel_path.is_file() and not self.claude_otel_path.is_symlink():
+                        ost = self.claude_otel_path.stat()
+                        claude_otel_mtime_ns = ost.st_mtime_ns
+                        claude_otel_size = ost.st_size
+                except OSError:
+                    pass
+
+                pi_sc_mtime_ns = 0
+                pi_sc_size = 0
+                for psc in pi_sidecar_paths(self.pi_root):
+                    try:
+                        pst = psc.stat()
+                        if pst.st_mtime_ns > pi_sc_mtime_ns:
+                            pi_sc_mtime_ns = pst.st_mtime_ns
+                        pi_sc_size += pst.st_size
+                    except OSError:
+                        continue
+
                 current_paths: set[str] = set()
-                to_parse: list[tuple[str, Path]] = []
+                to_parse: list[tuple[str, Path, int, int]] = []
                 for pf, path in discovered:
                     sp = str(path)
                     if pf == "Antigravity":
@@ -327,10 +353,16 @@ class TelemetryStore:
                         except OSError:
                             continue
                         cur_mtime_ns, cur_size = st.st_mtime_ns, st.st_size
+                        if pf == "Claude Code" and claude_otel_size > 0:
+                            cur_mtime_ns = max(cur_mtime_ns, claude_otel_mtime_ns)
+                            cur_size += claude_otel_size
+                        elif pf == "Pi" and pi_sc_size > 0:
+                            cur_mtime_ns = max(cur_mtime_ns, pi_sc_mtime_ns)
+                            cur_size += pi_sc_size
                     current_paths.add(sp)
                     prev = existing.get(sp)
                     if prev is None or prev[1] != cur_mtime_ns or prev[2] != cur_size:
-                        to_parse.append((pf, path))
+                        to_parse.append((pf, path, cur_mtime_ns, cur_size))
 
                 removed = [
                     fp
@@ -345,22 +377,32 @@ class TelemetryStore:
 
                 agy_titles = (
                     load_agy_titles(self.agy_root)
-                    if (aux_changed or any(pf == "Antigravity" for pf, _ in to_parse))
+                    if (aux_changed or any(pf == "Antigravity" for pf, _, _, _ in to_parse))
                     else {}
                 )
                 codex_titles = (
                     load_codex_titles(self.codex_root)
-                    if (aux_changed or any(pf == "Codex" for pf, _ in to_parse))
+                    if (aux_changed or any(pf == "Codex" for pf, _, _, _ in to_parse))
                     else {}
                 )
                 codex_parents = (
                     load_codex_parent_edges(self.codex_root)
-                    if (aux_changed or any(pf == "Codex" for pf, _ in to_parse))
+                    if (aux_changed or any(pf == "Codex" for pf, _, _, _ in to_parse))
                     else {}
+                )
+                claude_otel = (
+                    load_claude_otel_timings(self.claude_otel_path)
+                    if (claude_otel_size > 0 and any(pf == "Claude Code" for pf, _, _, _ in to_parse))
+                    else None
+                )
+                pi_sidecars = (
+                    load_pi_sidecar_timings(self.pi_root)
+                    if (pi_sc_size > 0 and any(pf == "Pi" for pf, _, _, _ in to_parse))
+                    else None
                 )
 
                 parsed_count = 0
-                for pf, path in to_parse:
+                for pf, path, eff_mtime_ns, eff_size in to_parse:
                     try:
                         res: ParsedFileResult
                         if pf == "Antigravity":
@@ -373,9 +415,13 @@ class TelemetryStore:
                                 parent_edges=codex_parents,
                             )
                         elif pf == "Claude Code":
-                            res = parse_claude_file(path, t3_sessions=t3_map)
+                            res = parse_claude_file(path, t3_sessions=t3_map, otel_timings=claude_otel)
+                            res.mtime_ns = eff_mtime_ns
+                            res.size_bytes = eff_size
                         else:
-                            res = parse_pi_file(path, t3_sessions=t3_map)
+                            res = parse_pi_file(path, t3_sessions=t3_map, sidecar_timings=pi_sidecars)
+                            res.mtime_ns = eff_mtime_ns
+                            res.size_bytes = eff_size
                         if res.io_error:
                             continue
                         con.execute("SAVEPOINT sp_file")

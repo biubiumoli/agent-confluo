@@ -11,7 +11,7 @@ import math
 import sqlite3
 import statistics
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -368,13 +368,52 @@ def _aggregate_tps(rows: list[dict[str, Any]]) -> tuple[float, float, float | No
     return vis_tps, e2e_tps, raw_tps
 
 
+def _rolling_window_fit(
+    key: tuple[str, str],
+    rolling_pool: dict[tuple[str, str], tuple[list[float], list[dict[str, Any]]]],
+    center_ts: float,
+    half_window_sec: float,
+    memo: dict[tuple[tuple[str, str], int, int], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Compute a memoized sliding-window Theil-Sen fit around `center_ts` in O(log N)."""
+    entry = rolling_pool.get(key)
+    if not entry:
+        return None
+    ts_arr, rows_arr = entry
+    n = len(ts_arr)
+    if n < 20:
+        return None
+    lo = bisect_left(ts_arr, center_ts - half_window_sec)
+    hi = bisect_right(ts_arr, center_ts + half_window_sec)
+    if (hi - lo) < 20:
+        # Expand symmetrically up to 3x window (capped at 7d) to capture nearby temporal regime
+        wide = min(7 * 86400.0, max(half_window_sec * 3.0, 6 * 3600.0))
+        lo = bisect_left(ts_arr, center_ts - wide)
+        hi = bisect_right(ts_arr, center_ts + wide)
+    if (hi - lo) < 20:
+        return None
+    mkey = (key, lo, hi)
+    if mkey in memo:
+        return memo[mkey]
+    fit = estimate_ttft_otps(rows_arr[lo:hi])
+    if fit is not None:
+        fit["horizon"] = "rolling"
+    memo[mkey] = fit
+    return fit
+
+
 def _compute_bucket_otps(
     brows: list[dict[str, Any]],
     fit_map: dict[tuple[str, str], dict[str, Any] | None],
     *,
     allow_local_fit: bool = True,
+    rolling_pool: dict[tuple[str, str], tuple[list[float], list[dict[str, Any]]]] | None = None,
+    center_ts: float | None = None,
+    half_window_sec: float = 0.0,
+    rolling_memo: dict[tuple[tuple[str, str], int, int], dict[str, Any] | None] | None = None,
+    neighbor_rows_by_key: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
 ) -> tuple[float | None, bool]:
-    """Compute time-weighted OTPS for a bucket (native first, else honest regression estimate).
+    """Compute time-weighted OTPS for a bucket (native first, else dynamic rolling/recency regression).
 
     Guarantees `OTPS >= E2E` whenever both are defined in the bucket.
     Returns `(otps_or_none, is_estimated)`.
@@ -396,6 +435,7 @@ def _compute_bucket_otps(
     tot_tok = 0.0
     tot_dec = 0.0
     est_tok = 0.0
+    memo = rolling_memo if rolling_memo is not None else {}
     for key, items in bm.items():
         nat = [(to, rd) for _, to, _, rd in items if rd is not None and rd > 0]
         if nat:
@@ -409,7 +449,15 @@ def _compute_bucket_otps(
             est_tok += m_tok
             tot_dec += m_tok / float(bfit["otps"])
             continue
-        wfit = fit_map.get(key)
+        # Dynamic sliding-window / neighbor-slot regression before falling back to window baseline
+        rfit: dict[str, Any] | None = None
+        if allow_local_fit and neighbor_rows_by_key is not None:
+            nrows = neighbor_rows_by_key.get(key)
+            if nrows and len(nrows) >= 20:
+                rfit = estimate_ttft_otps(nrows)
+        if rfit is None and allow_local_fit and rolling_pool is not None and center_ts is not None and half_window_sec > 0:
+            rfit = _rolling_window_fit(key, rolling_pool, center_ts, half_window_sec, memo)
+        wfit = rfit if rfit is not None else fit_map.get(key)
         if wfit is not None:
             f_otps = float(wfit["otps"])
             f_ttft = float(wfit["ttft"])
@@ -724,17 +772,28 @@ def get_session_all_turns(
         ).fetchall()
         rows = [dict(r) for r in rows_raw]
         models_in_sess = {str(r["model_display"]) for r in rows}
-        cut30 = now - 30 * 86400
+        ref_end_ts = float(rows[-1]["ts"]) + 60.0 if rows else now
+        cut30 = ref_end_ts - 30 * 86400
         for md in models_in_sess:
             m_sess_rows = [r for r in rows if r["model_display"] == md]
             mfit = estimate_ttft_otps(m_sess_rows)
             if mfit is None:
                 ref_raw = con.execute(
-                    "SELECT output_tokens, duration_sec FROM calls "
-                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL",
-                    (platform, md, cut30, now),
+                    "SELECT ts, output_tokens, duration_sec FROM calls "
+                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL "
+                    "ORDER BY ts ASC",
+                    (platform, md, cut30, ref_end_ts),
                 ).fetchall()
-                mfit = estimate_ttft_otps([dict(x) for x in ref_raw])
+                ref_list = [dict(x) for x in ref_raw]
+                # Dynamic recency cascade relative to session end: 24h -> 7d -> 30d
+                for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
+                    h_cut = ref_end_ts - horizon_sec
+                    sub = [x for x in ref_list if float(x["ts"]) >= h_cut]
+                    cand = estimate_ttft_otps(sub)
+                    if cand is not None:
+                        cand["horizon"] = h_lbl
+                        mfit = cand
+                        break
             if mfit is not None:
                 fit_map[(platform, md)] = mfit
     finally:
@@ -874,32 +933,52 @@ def build_live_snapshot(
         warm_cache_pct = round((warm_cr / warm_in) * 100.0, 1) if warm_in > 0 else cache_pct
         reas_pct = round((reas_tot / out_tot) * 100.0, 1) if (out_tot > 0 and reas_tot > 0) else None
 
-        # Pre-compute per-model robust linear regression estimates (dur = TTFT + out/OTPS)
+        # Pre-compute per-model dynamic rolling Theil-Sen regression estimates (dur = TTFT + out/OTPS)
         # when native TTFT/decode timestamps are absent from local logs.
-        # For short windows (1h/1d) where a model has <20 calls, fall back to its 30d regression baseline.
+        # Cascades recency horizons (active window -> 24h -> 7d -> 30d) so estimates dynamically adapt!
         mod_fit_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+        rolling_fit_pool: dict[tuple[str, str], tuple[list[float], list[dict[str, Any]]]] = {}
         all_mod_groups_for_fit: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         for r in cli_rows:
             all_mod_groups_for_fit[(r["platform"], r["model_display"])].append(r)
         missing_fit_keys: list[tuple[str, str]] = []
         for key, mrows in all_mod_groups_for_fit.items():
+            # Keep sorted timed rows for O(log N) sliding-window rolling regression
+            timed_m = [r for r in mrows if r.get("duration_sec") is not None]
+            if timed_m:
+                rolling_fit_pool[key] = ([float(r["ts"]) for r in timed_m], timed_m)
             fit = estimate_ttft_otps(mrows)
+            if fit is not None:
+                fit["horizon"] = rng
             mod_fit_cache[key] = fit
-            if fit is None and rng in ("1h", "today", "1d"):
+            if fit is None and rng in ("1h", "today", "1d", "7d"):
                 missing_fit_keys.append(key)
         if missing_fit_keys:
             cut30 = now - 30 * 86400
             for mpf, mdisp in missing_fit_keys:
                 ref_sql = (
-                    "SELECT output_tokens, duration_sec FROM calls "
+                    "SELECT ts, output_tokens, duration_sec FROM calls "
                     "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL"
                 )
                 ref_params: list[Any] = [mpf, mdisp, cut30, end_ts]
                 if client in ("native", "t3"):
                     ref_sql += " AND client = ?"
                     ref_params.append(client)
+                ref_sql += " ORDER BY ts ASC"
                 ref_raw = con.execute(ref_sql, ref_params).fetchall()
-                mod_fit_cache[(mpf, mdisp)] = estimate_ttft_otps([dict(x) for x in ref_raw])
+                ref_list = [dict(x) for x in ref_raw]
+                if ref_list:
+                    rolling_fit_pool[(mpf, mdisp)] = ([float(x["ts"]) for x in ref_list], ref_list)
+                casc_fit: dict[str, Any] | None = None
+                for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
+                    h_cut = now - horizon_sec
+                    sub = [x for x in ref_list if float(x["ts"]) >= h_cut]
+                    cand = estimate_ttft_otps(sub)
+                    if cand is not None:
+                        cand["horizon"] = h_lbl
+                        casc_fit = cand
+                        break
+                mod_fit_cache[(mpf, mdisp)] = casc_fit
 
         vis_avg, e2e_avg, raw_avg = _aggregate_tps(scoped_rows)
         ttft_vals = [float(r["ttft_sec"]) for r in scoped_rows if r["ttft_sec"] is not None]
@@ -1168,12 +1247,30 @@ def build_live_snapshot(
                 ab["dur"] += d
                 agg_bucket_rows[bi].append(r)
 
+        roll_half_sec = {
+            "1h": 1800.0,
+            "today": 3 * 3600.0,
+            "1d": 3 * 3600.0,
+            "7d": 1.5 * 86400.0,
+            "30d": 3.0 * 86400.0,
+        }.get(rng, 86400.0)
+        b_dur_sec = float(cfg["bucket_sec"])
+        rolling_memo: dict[tuple[tuple[str, str], int, int], dict[str, Any] | None] = {}
+
         by_pf_series: dict[str, dict[str, Any]] = {}
         for skey, blist in pf_buckets.items():
             pf_otps_arr: list[float | None] = []
             pf_otps_est_any = False
             for bi in range(nb):
-                ov, o_est = _compute_bucket_otps(pf_bucket_rows[skey][bi], mod_fit_cache, allow_local_fit=True)
+                ov, o_est = _compute_bucket_otps(
+                    pf_bucket_rows[skey][bi],
+                    mod_fit_cache,
+                    allow_local_fit=True,
+                    rolling_pool=rolling_fit_pool,
+                    center_ts=b_starts[bi] + b_dur_sec * 0.5,
+                    half_window_sec=roll_half_sec,
+                    rolling_memo=rolling_memo,
+                )
                 pf_otps_arr.append(ov)
                 if o_est:
                     pf_otps_est_any = True
@@ -1194,7 +1291,15 @@ def build_live_snapshot(
         agg_raw_arr: list[float | None] = []
         agg_raw_est_any = False
         for bi in range(nb):
-            ov, o_est = _compute_bucket_otps(agg_bucket_rows[bi], mod_fit_cache, allow_local_fit=True)
+            ov, o_est = _compute_bucket_otps(
+                agg_bucket_rows[bi],
+                mod_fit_cache,
+                allow_local_fit=True,
+                rolling_pool=rolling_fit_pool,
+                center_ts=b_starts[bi] + b_dur_sec * 0.5,
+                half_window_sec=roll_half_sec,
+                rolling_memo=rolling_memo,
+            )
             agg_raw_arr.append(ov)
             if o_est:
                 agg_raw_est_any = True
@@ -1282,7 +1387,16 @@ def build_live_snapshot(
             sp_otps_arr: list[float | None] = []
             sp_otps_est_any = False
             for si in range(sp_nb):
-                ov, o_est = _compute_bucket_otps(sp_row_bins[si], mod_fit_cache, allow_local_fit=True)
+                sp_center = (b_starts[si] + b_dur_sec * 0.5) if sp_nb == nb else (start_ts + (si + 0.5) * sp_sec)
+                ov, o_est = _compute_bucket_otps(
+                    sp_row_bins[si],
+                    mod_fit_cache,
+                    allow_local_fit=True,
+                    rolling_pool=rolling_fit_pool,
+                    center_ts=sp_center,
+                    half_window_sec=roll_half_sec,
+                    rolling_memo=rolling_memo,
+                )
                 sp_otps_arr.append(ov)
                 if o_est:
                     sp_otps_est_any = True
@@ -1439,7 +1553,16 @@ def build_live_snapshot(
             if vals and hr_dur[slot] > 0:
                 avg_vis = round(hr_vis_tok[slot] / hr_dur[slot], 1)
                 avg_e2e = round(hr_e2e_tok[slot] / hr_dur[slot], 1)
-                slot_otps, slot_otps_est = _compute_bucket_otps(hr_rows[slot], mod_fit_cache, allow_local_fit=True)
+                nbr_by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for nslot in ((slot - 1) % 12, slot, (slot + 1) % 12):
+                    for nr in hr_rows[nslot]:
+                        nbr_by_key[(str(nr["platform"]), str(nr["model_display"]))].append(nr)
+                slot_otps, slot_otps_est = _compute_bucket_otps(
+                    hr_rows[slot],
+                    mod_fit_cache,
+                    allow_local_fit=True,
+                    neighbor_rows_by_key=nbr_by_key,
+                )
                 p50 = round(_percentile(vals, 0.5), 1)
                 p95 = round(_percentile(vals, 0.95), 1)
                 hours_out.append([f"{h_loc:02d}h", f"{h_pt:02d}:00 {pt_abbr}", avg_e2e, p95, len(vals), p50, avg_vis, slot_otps, slot_otps_est])

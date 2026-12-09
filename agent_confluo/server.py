@@ -21,6 +21,12 @@ from . import __version__
 from .aggregator import build_live_snapshot, get_session_all_turns
 from .cache import TelemetryStore
 from .demo_data import build_demo_snapshot
+from .otlp_receiver import (
+    MAX_OTLP_RAW_BYTES,
+    append_claude_otlp_records,
+    decode_otlp_body,
+    extract_claude_otlp_timing_records,
+)
 from .parsers import sync_agy_quota
 from .parsers.common import is_safe_regular_file
 from .themes import default_themes_dir, load_external_themes, read_theme_asset
@@ -630,12 +636,67 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             except Exception as exc:
                 self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
+        def _handle_otlp_post(self, path: str) -> None:
+            """Accept pure-local loopback OTLP/HTTP JSON telemetry (strictly blocks browser CSRF)."""
+            # Reject any browser-originated request (Origin / Sec-Fetch-* headers)
+            if (
+                self.headers.get("Origin")
+                or self.headers.get("Sec-Fetch-Site")
+                or self.headers.get("Sec-Fetch-Mode")
+            ):
+                self._send_json({"error": "forbidden_browser_otlp"}, status=HTTPStatus.FORBIDDEN)
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    {
+                        "error": "unsupported_media_type",
+                        "hint": "Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json for Agent Confluo local OTLP receiver",
+                    },
+                    status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return
+            raw_clen = self.headers.get("Content-Length")
+            try:
+                clen = int(raw_clen) if raw_clen is not None else 0
+            except ValueError:
+                self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if clen < 0 or clen > MAX_OTLP_RAW_BYTES:
+                self._send_json({"error": "payload_too_large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
+            raw_bytes = self.rfile.read(clen) if clen > 0 else b"{}"
+            if path in ("/v1/metrics", "/v1/traces"):
+                self._send_json({"partialSuccess": {}})
+                return
+            try:
+                payload = decode_otlp_body(raw_bytes, self.headers.get("Content-Encoding") or "")
+            except ValueError as exc:
+                st = HTTPStatus.REQUEST_ENTITY_TOO_LARGE if "too_large" in str(exc) else HTTPStatus.BAD_REQUEST
+                self._send_json({"error": str(exc)}, status=st)
+                return
+            except Exception:
+                self._send_json({"error": "invalid_otlp_json"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if ctx.demo or ctx.store is None:
+                self._send_json({"partialSuccess": {}})
+                return
+            recs = extract_claude_otlp_timing_records(payload)
+            if recs:
+                append_claude_otlp_records(ctx.store.claude_otel_path, recs)
+            self._send_json({"partialSuccess": {}})
+
         def do_POST(self) -> None:  # noqa: N802
             try:
-                if not self._check_host() or not self._check_csrf():
+                if not self._check_host():
                     return
                 parsed = urlparse(self.path)
                 path = parsed.path
+                if path in ("/v1/logs", "/v1/metrics", "/v1/traces"):
+                    self._handle_otlp_post(path)
+                    return
+                if not self._check_csrf():
+                    return
 
                 raw_clen = self.headers.get("Content-Length")
                 clen = 0

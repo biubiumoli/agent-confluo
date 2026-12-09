@@ -203,6 +203,7 @@ def _extract_claude_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
 def parse_claude_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
+    otel_timings: dict[str, Any] | None = None,
 ) -> ParsedFileResult:
     """Parse one Claude Code session JSONL file (zero synthetic durations, safe sidechain scoping).
 
@@ -275,6 +276,7 @@ def parse_claude_file(
     def _record_assistant(
         *,
         raw_mid: str,
+        req_id: str = "",
         ev_ts: float,
         model_raw: str,
         in_tok: int,
@@ -304,9 +306,12 @@ def parse_claude_file(
             turn_mids.append(raw_mid)
             msg_map[raw_mid] = {
                 "raw_mid": raw_mid,
+                "req_id": req_id,
                 "ts": ts,
                 "trig_ts": trig_ts,
                 "dur": meas_dur,
+                "ttft": None,
+                "has_native": False,
                 "tool_sec": 0.0,
                 "model_raw": model_raw or "claude-sonnet-4-6",
                 "uncached": in_tok,
@@ -321,6 +326,8 @@ def parse_claude_file(
             pending_compaction = False
         else:
             prev = msg_map[raw_mid]
+            if req_id and not prev.get("req_id"):
+                prev["req_id"] = req_id
             prev["uncached"] = max(prev["uncached"], in_tok)
             prev["c_read"] = max(prev["c_read"], c_read)
             prev["c_write"] = max(prev["c_write"], c_write)
@@ -404,6 +411,8 @@ def parse_claude_file(
                                 or _CL_REQ_ID_RE.search(head)
                             )
                             ov_mid = mm_id.group(1).decode("utf-8", "ignore") if mm_id else ""
+                            rq_m = _CL_REQ_ID_RE.search(tail_bytes) or _CL_REQ_ID_RE.search(head)
+                            ov_req_id = rq_m.group(1).decode("utf-8", "ignore") if rq_m else ""
                             mm_mod = _CL_MODEL_RE.search(head) or _CL_MODEL_RE.search(tail_bytes)
                             ov_mod = mm_mod.group(1).decode("utf-8", "ignore") if mm_mod else "claude-sonnet-4-6"
                             tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
@@ -412,6 +421,7 @@ def parse_claude_file(
                             ov_cmd = tm_tool.group(1).decode("utf-8", "ignore")[:64] if tm_tool else "final"
                             _record_assistant(
                                 raw_mid=ov_mid,
+                                req_id=ov_req_id,
                                 ev_ts=ov_ts,
                                 model_raw=ov_mod,
                                 in_tok=in_tok,
@@ -511,6 +521,7 @@ def parse_claude_file(
                 continue
 
             raw_mid = str(msg.get("id") or obj.get("requestId") or "")
+            req_id_val = str(obj.get("requestId") or "")
             cmd = "final"
             thinking_chars = 0
             content = msg.get("content")
@@ -527,6 +538,7 @@ def parse_claude_file(
             reas_est = min(int(thinking_chars / 3.6), int(out_tok * 0.78)) if thinking_chars else 0
             _record_assistant(
                 raw_mid=raw_mid,
+                req_id=req_id_val,
                 ev_ts=ev_ts,
                 model_raw=str(msg.get("model") or "claude-sonnet-4-6"),
                 in_tok=in_tok,
@@ -546,6 +558,38 @@ def parse_claude_file(
             io_error=True,
         )
 
+    # Enrich with optional local loopback OTLP `claude_code.api_request` exact duration_ms (and future ttft_ms)
+    if msg_order and otel_timings:
+        by_req = otel_timings.get("by_req") or {}
+        sess_otel = list((otel_timings.get("by_sess") or {}).get(session_id, []))
+        used_otel: set[int] = set()
+        for raw_mid in msg_order:
+            rec = msg_map[raw_mid]
+            rq = str(rec.get("req_id") or "")
+            matched = by_req.get(rq) if rq else None
+            if matched is None and sess_otel:
+                best = None
+                best_dt = 15.1
+                for cand in sess_otel:
+                    if id(cand) in used_otel:
+                        continue
+                    if cand["out"] > 0 and rec["out"] > 0 and cand["out"] != rec["out"]:
+                        continue
+                    dt = abs(cand["ts"] - rec["ts"]) if (cand["ts"] > 0 and rec["ts"] > 0) else 0.0
+                    if dt < best_dt:
+                        best_dt = dt
+                        best = cand
+                matched = best
+            if matched is not None and id(matched) not in used_otel:
+                used_otel.add(id(matched))
+                odur = float(matched["dur_sec"])
+                if 0.05 <= odur <= 600.0:
+                    rec["dur"] = round(odur, 3)
+                    ottft = matched.get("ttft_sec")
+                    if ottft is not None and 0.01 <= float(ottft) < odur - 0.15:
+                        rec["ttft"] = round(float(ottft), 3)
+                        rec["has_native"] = True
+
     client = "t3" if (session_id.lower() in t3_map or (parent_session_id and parent_session_id.lower() in t3_map)) else "native"
     calls: list[CallEvent] = []
     prev_ts = 0.0
@@ -556,7 +600,7 @@ def parse_claude_file(
         gap_sec = 0.0
         if prev_ts > 0 and ts > prev_ts:
             gap_sec = min(604800.0, ts - prev_ts)
-        # Strictly measured duration from preceding user/tool_result -> assistant; NEVER fabricate synthetic durations!
+        # Strictly measured duration from OTLP / turn_duration / preceding user->assistant; NEVER fabricate synthetic!
         dur_sec = rec["dur"]
         calls.append(
             CallEvent(
@@ -574,14 +618,14 @@ def parse_claude_file(
                 output_tokens=rec["out"],
                 reasoning_tokens=rec["reas"],
                 duration_sec=round(dur_sec, 3) if dur_sec is not None else None,
-                ttft_sec=None,
+                ttft_sec=rec.get("ttft"),
                 tool_sec=round(float(rec.get("tool_sec") or 0.0), 2),
                 gap_sec=round(gap_sec, 1),
                 cmd=rec["cmd"],
                 is_error=rec["is_err"],
                 is_retry=rec["is_err"],
                 is_compaction=bool(rec["is_comp"]),
-                has_native_timing=False,
+                has_native_timing=bool(rec.get("has_native")),
                 turn_index=idx,
             )
         )

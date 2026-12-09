@@ -168,6 +168,26 @@ confluo update --check
 confluo update
 ```
 
+### Optional: Native Timing Add-ons for Pi & Claude Code (Zero Proxy)
+
+Antigravity (`conversations/*.db`), Codex (`item_completed`), and Oh My Pi (`~/.omp/agent/sessions/`) report native hardware-measured TTFT & OTPS out of the box. For official Pi and Claude Code, Agent Confluo works zero-config with measured E2E speed plus dynamic rolling Theil-Sen regression (`~`), and also supports two optional zero-proxy upgrades:
+
+- **Official Pi (upgrade to 100% measured TTFT + OTPS)**:
+  - Option 1: Install the lightweight extension [extras/pi-extension/confluo-timing.ts](extras/pi-extension/confluo-timing.ts) (appends numeric timing metadata only to `~/.pi/agent/confluo-timing.jsonl`; zero prompts, zero network):
+    ```bash
+    mkdir -p ~/.pi/agent/extensions
+    cp extras/pi-extension/confluo-timing.ts ~/.pi/agent/extensions/
+    ```
+  - Option 2: If you already use `pi-tps`, Agent Confluo automatically parses inline `customType: "tps"` session entries and `~/.cache/pi-telemetry/` exports.
+- **Claude Code (optional local loopback OTLP receiver for exact `duration_ms`)**:
+  - While Agent Confluo is running on `127.0.0.1:7890`, point Claude Code's official OTLP JSON exporter to loopback (stores only numeric `claude_code.api_request` timings; zero proxying, zero prompt capture):
+    ```bash
+    export CLAUDE_CODE_ENABLE_TELEMETRY=1
+    export OTEL_LOGS_EXPORTER=otlp
+    export OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+    export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:7890
+    ```
+
 ### Optional: Remote & Mobile Access (Off by Default)
 
 By default, Agent Confluo strictly binds to loopback with **zero external exposure**. If you want to view your workstation's dashboard from your phone or another computer, we recommend choosing between two self-hosted architectures depending on whether you need offline viewing or a custom domain:
@@ -220,10 +240,10 @@ All platform log roots, cache paths, custom theme directories, and cloud config 
 
 | Component | Default Path | Override Env Var / Flag |
 | :--- | :--- | :--- |
-| Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` and summary database | `ANTIGRAVITY_HOME` |
+| Antigravity logs | `~/.gemini/antigravity/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`, `conversations/*.db` (incl. `antigravity-cli`), and summary database | `ANTIGRAVITY_HOME`, `GEMINI_CLI_HOME` |
 | Codex logs | JSONL session files under `~/.codex/sessions/`, `session_index.jsonl`, and `state_5.sqlite` | `CODEX_HOME` |
-| Claude Code logs | JSONL session and subagent files under `~/.claude/projects/` | `CLAUDE_CONFIG_DIR` |
-| Pi logs | JSONL session files under `~/.pi/agent/sessions/` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` |
+| Claude Code logs | JSONL files under `~/.claude/{projects,transcripts}/`, `~/.config/claude/projects/`, and `stats-cache.json` | `CLAUDE_CONFIG_DIR` (comma-separated supported) |
+| Pi / Oh My Pi logs | JSONL session files under `~/.pi/agent/sessions/`, `~/.omp/agent/sessions/`, and optional `confluo-timing.jsonl` | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `OMP_HOME` |
 | T3 Code attribution | `~/.t3/userdata/statev2.sqlite` or desktop userdata dir (falls back to legacy `state.sqlite`) | `T3CODE_HOME`, `T3_HOME` |
 | Incremental SQLite cache | macOS & Linux: `${XDG_CACHE_HOME:-~/.cache}/agent-confluo/index.sqlite`<br>Windows: `%LOCALAPPDATA%\agent-confluo\cache\index.sqlite` | `--cache-dir` or `AGENT_CONFLUO_CACHE_DIR` |
 | External themes directory | macOS & Linux: `${XDG_CONFIG_HOME:-~/.config}/agent-confluo/themes/`<br>Windows: `%APPDATA%\agent-confluo\themes\` | `--themes-dir` or `AGENT_CONFLUO_THEMES_DIR` |

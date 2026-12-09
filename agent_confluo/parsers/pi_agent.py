@@ -3,10 +3,12 @@
 Reads ONLY:
   - ~/.pi/agent/sessions/**/*.jsonl (respects $PI_CODING_AGENT_SESSION_DIR and $PI_CODING_AGENT_DIR)
   - ~/.omp/agent/sessions/**/*.jsonl (Oh My Pi fork; respects $OMP_HOME)
+  - Optional ~/.pi/agent/confluo-timing.jsonl & ~/.cache/pi-telemetry/pi-telemetry-*.jsonl sidecars
 Respects:
   - Native BYOK `usage.cost.total`
   - Official pi-mono `message.durationMs`, `responseModel`, and non-assistant billable
     entries (`usage`, `compaction.usage`, `branch_summary.usage`, `toolResult.usage`)
+  - Inline `pi-tps` (`type: "custom", customType: "tps"`) & `confluo-timing.ts` sidecar native TTFT/OTPS
   - Oh My Pi native `message.ttft` (ms), `message.duration` (ms), `completedAt`, and `model_usage`
 """
 
@@ -140,9 +142,143 @@ def _combine_provider_model(provider: Any, model: Any) -> str:
     return m_s
 
 
+def pi_sidecar_paths(root: Path | None = None) -> list[Path]:
+    """Return existing optional Pi timing sidecar files (confluo-timing.jsonl & pi-tps exports)."""
+    roots: list[Path] = [root] if root is not None else [default_pi_root()]
+    cands: list[Path] = []
+    seen: set[str] = set()
+    for base in roots:
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for pat in ("confluo-timing.jsonl", "tps-*.jsonl", "pi-tps*.jsonl"):
+            try:
+                for p in sorted(base.glob(pat)):
+                    if not is_safe_regular_file(p, root=base):
+                        continue
+                    rk = str(p.resolve())
+                    if rk not in seen:
+                        seen.add(rk)
+                        cands.append(p)
+            except OSError:
+                continue
+    if root is None:
+        cache_dir = Path.home() / ".cache" / "pi-telemetry"
+        if cache_dir.is_dir() and not cache_dir.is_symlink():
+            try:
+                for p in sorted(cache_dir.glob("pi-telemetry-*.jsonl")):
+                    if not is_safe_regular_file(p, root=cache_dir):
+                        continue
+                    rk = str(p.resolve())
+                    if rk not in seen:
+                        seen.add(rk)
+                        cands.append(p)
+            except OSError:
+                pass
+    return cands
+
+
+def _extract_timing_tuple(obj: dict[str, Any]) -> tuple[float | None, float | None, float | None]:
+    """Extract `(ttft_sec, stream_sec, total_sec)` from a `pi-tps` or `confluo-timing` payload."""
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+    timing = data.get("timing") if isinstance(data.get("timing"), dict) else data
+    ttft_s = _parse_ms_to_sec(timing.get("ttftMs") if timing.get("ttftMs") is not None else timing.get("ttft"))
+    stream_s = _parse_ms_to_sec(
+        timing.get("streamMs") if timing.get("streamMs") is not None else timing.get("generationMs")
+    )
+    total_s = _parse_ms_to_sec(
+        timing.get("totalMs")
+        if timing.get("totalMs") is not None
+        else (timing.get("durationMs") if timing.get("durationMs") is not None else timing.get("duration"))
+    )
+    return ttft_s, stream_s, total_s
+
+
+def _apply_pi_native_timing(
+    ev: CallEvent,
+    ttft_s: float | None,
+    stream_s: float | None,
+    total_s: float | None,
+) -> bool:
+    """Apply validated native TTFT & decode duration to a Pi CallEvent. Returns True if upgraded."""
+    if ttft_s is None or not (0.01 <= ttft_s <= 120.0):
+        return False
+    dec_s: float | None = None
+    if stream_s is not None and stream_s >= 0.15:
+        dec_s = stream_s
+    elif total_s is not None and total_s > ttft_s + 0.15:
+        dec_s = total_s - ttft_s
+    elif ev.duration_sec is not None and ev.duration_sec > ttft_s + 0.15:
+        dec_s = ev.duration_sec - ttft_s
+    if dec_s is None or dec_s < 0.15:
+        return False
+    if ev.output_tokens > 0 and (ev.output_tokens / dec_s) > 1500.0:
+        return False
+    eff_dur = total_s if (total_s is not None and total_s >= ttft_s + dec_s * 0.8 and total_s <= 600.0) else (ttft_s + dec_s)
+    if not (0.05 <= eff_dur <= 600.0):
+        return False
+    ev.duration_sec = round(eff_dur, 3)
+    ev.ttft_sec = round(ttft_s, 3)
+    ev.has_native_timing = True
+    return True
+
+
+def load_pi_sidecar_timings(root: Path | None = None) -> dict[str, Any]:
+    """Load optional Pi native timing records from confluo-timing.jsonl & pi-tps exports."""
+    by_entry: dict[tuple[str, str], dict[str, Any]] = {}
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    global_list: list[dict[str, Any]] = []
+    for path in pi_sidecar_paths(root):
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                file_sid = ""
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("type") == "session" and isinstance(obj.get("id"), str):
+                        file_sid = obj["id"].strip()
+                        continue
+                    # Support both flat confluo-timing records and pi-tps custom entries
+                    if obj.get("type") == "custom" and obj.get("customType") not in ("tps", "pi-tps", "confluo_timing"):
+                        continue
+                    ttft_s, stream_s, total_s = _extract_timing_tuple(obj)
+                    if ttft_s is None:
+                        continue
+                    data = obj.get("data") if isinstance(obj.get("data"), dict) else obj
+                    toks = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
+                    out_tok = safe_int(obj.get("outputTokens") or toks.get("output"))
+                    sid = str(obj.get("sessionId") or file_sid or "").strip()
+                    eid = str(obj.get("entryId") or obj.get("parentId") or "").strip()
+                    ts_v = parse_ts(obj.get("ts") or obj.get("timestamp"))
+                    rec = {
+                        "sid": sid,
+                        "eid": eid,
+                        "ts": ts_v,
+                        "out": out_tok,
+                        "ttft_s": ttft_s,
+                        "stream_s": stream_s,
+                        "total_s": total_s,
+                    }
+                    if sid and eid:
+                        by_entry[(sid, eid)] = rec
+                    if sid:
+                        by_sess.setdefault(sid, []).append(rec)
+                    else:
+                        global_list.append(rec)
+        except OSError:
+            continue
+    return {"by_entry": by_entry, "by_sess": by_sess, "global": global_list}
+
+
 def parse_pi_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
+    sidecar_timings: dict[str, Any] | None = None,
 ) -> ParsedFileResult:
     """Parse one Pi / Oh My Pi session JSONL file (zero synthetic durations, scoped call_id)."""
     try:
@@ -163,6 +299,8 @@ def parse_pi_file(
     first_user_prompt = ""
     current_model = ""
     calls: list[CallEvent] = []
+    call_entry_ids: list[str] = []
+    entry_id_to_call: dict[str, CallEvent] = {}
     prev_ts = 0.0
     last_trigger_ts = 0.0
     error_count = 0
@@ -241,33 +379,35 @@ def parse_pi_file(
             pending_compaction = False
 
         cid = raw_cid or f"m:{line_idx}"
-        calls.append(
-            CallEvent(
-                platform="Pi",
-                session_id=session_id,
-                call_id=f"{session_id}:{cid}:{len(calls) + 1}",
-                ts=ts,
-                model_raw=eff_model,
-                model_display=mdisp,
-                model_sub=msub,
-                client="native",
-                uncached_input=uncached,
-                cache_read_tokens=c_read,
-                cache_write_tokens=c_write,
-                output_tokens=out_tok,
-                reasoning_tokens=reas_tok,
-                duration_sec=dur_sec,
-                ttft_sec=ttft_sec,
-                gap_sec=round(gap_sec, 1),
-                cmd=cmd,
-                is_error=is_err,
-                is_retry=is_err,
-                is_compaction=is_comp,
-                native_cost_usd=native_cost,
-                has_native_timing=has_native_timing,
-                turn_index=len(calls) + 1,
-            )
+        ev = CallEvent(
+            platform="Pi",
+            session_id=session_id,
+            call_id=f"{session_id}:{cid}:{len(calls) + 1}",
+            ts=ts,
+            model_raw=eff_model,
+            model_display=mdisp,
+            model_sub=msub,
+            client="native",
+            uncached_input=uncached,
+            cache_read_tokens=c_read,
+            cache_write_tokens=c_write,
+            output_tokens=out_tok,
+            reasoning_tokens=reas_tok,
+            duration_sec=dur_sec,
+            ttft_sec=ttft_sec,
+            gap_sec=round(gap_sec, 1),
+            cmd=cmd,
+            is_error=is_err,
+            is_retry=is_err,
+            is_compaction=is_comp,
+            native_cost_usd=native_cost,
+            has_native_timing=has_native_timing,
+            turn_index=len(calls) + 1,
         )
+        calls.append(ev)
+        call_entry_ids.append(raw_cid)
+        if raw_cid:
+            entry_id_to_call[raw_cid] = ev
         prev_ts = ts
 
     try:
@@ -471,6 +611,24 @@ def parse_pi_file(
                     )
                 continue
 
+            if etype == "custom":
+                ctype = str(obj.get("customType") or "").strip().lower()
+                if ctype in ("tps", "pi-tps", "confluo_timing") and calls:
+                    ttft_s, stream_s, total_s = _extract_timing_tuple(obj)
+                    if ttft_s is not None:
+                        pid_ref = str(obj.get("parentId") or "").strip()
+                        target_ev = entry_id_to_call.get(pid_ref) if pid_ref else None
+                        if target_ev is None:
+                            c_ts = parse_ts(obj.get("timestamp"))
+                            # Match the most recent non-native assistant call within 15s
+                            for cand_ev in reversed(calls):
+                                if not cand_ev.has_native_timing and (c_ts <= 0 or abs(c_ts - cand_ev.ts) <= 15.0):
+                                    target_ev = cand_ev
+                                    break
+                        if target_ev is not None and not target_ev.has_native_timing:
+                            _apply_pi_native_timing(target_ev, ttft_s, stream_s, total_s)
+                continue
+
             if etype != "message":
                 continue
             msg = obj.get("message")
@@ -568,6 +726,38 @@ def parse_pi_file(
             size_bytes=st.st_size,
             io_error=True,
         )
+
+    # Enrich non-native Pi calls with optional sidecar timings (confluo-timing.jsonl / pi-tps exports)
+    if calls and sidecar_timings:
+        by_entry = sidecar_timings.get("by_entry") or {}
+        sess_recs = list((sidecar_timings.get("by_sess") or {}).get(session_id, []))
+        glob_recs = sidecar_timings.get("global") or []
+        used_ids: set[int] = set()
+        for ci, ev in enumerate(calls):
+            if ev.has_native_timing:
+                continue
+            eid = call_entry_ids[ci]
+            matched = by_entry.get((session_id, eid)) if eid else None
+            if matched is not None and id(matched) not in used_ids:
+                if _apply_pi_native_timing(ev, matched["ttft_s"], matched["stream_s"], matched["total_s"]):
+                    used_ids.add(id(matched))
+                    continue
+            for pool in (sess_recs, glob_recs):
+                best = None
+                best_dt = 12.1
+                for rec in pool:
+                    if id(rec) in used_ids:
+                        continue
+                    if rec["out"] > 0 and ev.output_tokens > 0 and rec["out"] != ev.output_tokens:
+                        continue
+                    dt = abs(rec["ts"] - ev.ts) if (rec["ts"] > 0 and ev.ts > 0) else 0.0
+                    if dt < best_dt:
+                        best_dt = dt
+                        best = rec
+                if best is not None:
+                    if _apply_pi_native_timing(ev, best["ttft_s"], best["stream_s"], best["total_s"]):
+                        used_ids.add(id(best))
+                        break
 
     t3_key = session_id.lower()
     if t3_key not in t3_map:
