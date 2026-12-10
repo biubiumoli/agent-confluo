@@ -73,7 +73,8 @@
       flex-wrap: nowrap;
       overflow-x: auto;
       overflow-y: hidden;
-      max-width: min(860px, calc(100vw - 380px));
+      flex: 0 1 auto;
+      min-width: 0;
       scroll-behavior: smooth;
     }
     @supports not selector(::-webkit-scrollbar) {
@@ -82,9 +83,10 @@
         scrollbar-color: var(--scroll-thumb) transparent;
       }
     }
-    @media (min-width: 1120px) {
-      #app .theme-scroll { max-width: min(920px, calc(100vw - 380px)); }
+    @media (min-width: 768px) {
+      #alpha-wrap { margin-left: auto; }
     }
+    #mod-chip:empty { display: none; }
     #app .theme-scroll::-webkit-scrollbar { height: 2px; }
     #app .theme-scroll::-webkit-scrollbar-track { background: transparent; }
     #app .theme-scroll::-webkit-scrollbar-thumb {
@@ -98,7 +100,7 @@
       #top-hdr { position: relative !important; }
       #top-hdr > div { padding: 8px 10px !important; gap: 6px !important; }
       #top-hdr > div > div:last-child { flex-wrap: wrap; row-gap: 6px; width: 100%; }
-      #app .theme-scroll { max-width: calc(100vw - 24px) !important; width: 100%; order: 4; }
+      #app .theme-scroll { max-width: calc(100vw - 24px) !important; flex: 0 0 100%; width: 100%; order: 4; }
       #app main { padding-left: 10px !important; padding-right: 10px !important; }
       #scope-divider { gap: 6px !important; }
       #scope-label { white-space: normal !important; text-align: center; line-height: 1.35; }
@@ -542,10 +544,12 @@
     /* Full-bleed HD scenic Art Theme backdrops + bespoke per-theme card materiality + anti-stretch framing */
     #app.is-art { padding-bottom: 168px; }
     @media (min-width: 1360px) {
-      #app.is-art main { max-width: 1088px; }
+      #app.is-art main,
+      #app.is-art #top-hdr > div { max-width: 1088px; }
     }
     @media (min-width: 1600px) {
-      #app.is-art main { max-width: 1140px; }
+      #app.is-art main,
+      #app.is-art #top-hdr > div { max-width: 1140px; }
     }
     #app.is-art .card {
       background: transparent;
@@ -1411,37 +1415,42 @@
 
   <!-- UNIFIED TOP BAR -->
   <header id="top-hdr" class="sticky top-0 z-30 backdrop-blur-md">
-    <div class="max-w-[1320px] mx-auto px-4 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 relative">
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="flex items-center gap-1.5 mr-1">
-          <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M4.2 15.8L11.0 9.0C12.7 7.3 15.4 7.3 17.1 9.0L19.8 11.7" stroke="var(--c)" stroke-width="2.8" stroke-linecap="round"/>
-            <path d="M4.2 8.6L7.9 12.3" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round"/>
-            <path d="M12.5 16.9C14.2 18.6 16.9 18.6 18.6 16.9L19.8 15.7" stroke="var(--g)" stroke-width="2.8" stroke-linecap="round"/>
-            <path d="M9.6 14.0L12.5 16.9" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
-          </svg>
-          <span class="l1 tracking-tight">Agent Confluo</span>
-          <button id="open-update" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;background:var(--pill-bg);color:var(--ink3);"></button>
+    <div class="max-w-[1320px] mx-auto px-4 sm:px-5 py-2 flex flex-col gap-2 relative">
+      <div class="w-full flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 min-w-0">
+          <div class="flex items-center gap-1.5 mr-1">
+            <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4.2 15.8L11.0 9.0C12.7 7.3 15.4 7.3 17.1 9.0L19.8 11.7" stroke="var(--c)" stroke-width="2.8" stroke-linecap="round"/>
+              <path d="M4.2 8.6L7.9 12.3" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round"/>
+              <path d="M12.5 16.9C14.2 18.6 16.9 18.6 18.6 16.9L19.8 15.7" stroke="var(--g)" stroke-width="2.8" stroke-linecap="round"/>
+              <path d="M9.6 14.0L12.5 16.9" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
+            </svg>
+            <span class="l1 tracking-tight">Agent Confluo</span>
+            <button id="open-update" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;background:var(--pill-bg);color:var(--ink3);"></button>
+          </div>
+
+          <div class="pill-grp">
+            <button data-rng="1h" class="rng-b pill-b">近 1 小时</button>
+            <button data-rng="today" class="rng-b pill-b">今日</button>
+            <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
+            <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
+            <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
+          </div>
+
+          <div id="pf-bar" class="pill-grp"></div>
+          <div id="client-bar" class="pill-grp"></div>
+          <span id="mod-chip"></span>
         </div>
 
-        <div class="pill-grp">
-          <button data-rng="1h" class="rng-b pill-b">近 1 小时</button>
-          <button data-rng="today" class="rng-b pill-b">今日</button>
-          <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
-          <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
-          <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="open-sources" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E6%9C%AC%E6%9C%BA%E6%95%B0%E6%8D%AE%E6%BA%90%E8%87%AA%E5%8A%A8%E6%8E%A2%E6%B5%8B%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%9F%A5%E7%9C%8B%E6%88%96%E6%A8%A1%E6%8B%9F%E5%B7%B2%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%EF%BC%8C%E6%9C%AA%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%E5%9C%A8%E4%B8%BB%E7%9C%8B%E6%9D%BF%E8%87%AA%E5%8A%A8%E9%9A%90%E8%97%8F%E3%80%82%3C%2Fdiv%3E"></button>
+          <button id="open-metrics" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E5%85%A8%E6%8C%87%E6%A0%87%E5%8F%A3%E5%BE%84%E4%B8%8E%E7%AE%97%E6%B3%95%E8%AF%B4%E6%98%8E%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80%E5%BC%B9%E7%AA%97%E5%8D%A1%E7%89%87%EF%BC%8C%E6%B8%85%E6%99%B0%E6%9F%A5%E7%9C%8B%E6%AF%8F%E4%B8%AA%E6%8C%87%E6%A0%87%E6%98%AF%E5%8E%9F%E7%9B%98%E5%AE%9E%E6%B5%8B%E3%80%81%E5%85%AC%E5%BC%8F%E8%AE%A1%E7%AE%97%E8%BF%98%E6%98%AF%E5%9B%9E%E5%BD%92%E4%BC%B0%E7%AE%97%EF%BC%88%E5%90%AB%E5%AE%9E%E6%97%B6%E6%8B%9F%E5%90%88%E5%8F%82%E6%95%B0%EF%BC%89%E3%80%82%3C%2Fdiv%3E">ⓘ 指标口径</button>
+          <button id="live-refresh-btn" class="pill-b q-tip-host hidden" style="background:var(--pill-bg);"></button>
         </div>
-
-        <div id="pf-bar" class="pill-grp"></div>
-        <div id="client-bar" class="pill-grp"></div>
-        <button id="open-sources" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E6%9C%AC%E6%9C%BA%E6%95%B0%E6%8D%AE%E6%BA%90%E8%87%AA%E5%8A%A8%E6%8E%A2%E6%B5%8B%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%9F%A5%E7%9C%8B%E6%88%96%E6%A8%A1%E6%8B%9F%E5%B7%B2%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%EF%BC%8C%E6%9C%AA%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%E5%9C%A8%E4%B8%BB%E7%9C%8B%E6%9D%BF%E8%87%AA%E5%8A%A8%E9%9A%90%E8%97%8F%E3%80%82%3C%2Fdiv%3E"></button>
-        <button id="open-metrics" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E5%85%A8%E6%8C%87%E6%A0%87%E5%8F%A3%E5%BE%84%E4%B8%8E%E7%AE%97%E6%B3%95%E8%AF%B4%E6%98%8E%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80%E5%BC%B9%E7%AA%97%E5%8D%A1%E7%89%87%EF%BC%8C%E6%B8%85%E6%99%B0%E6%9F%A5%E7%9C%8B%E6%AF%8F%E4%B8%AA%E6%8C%87%E6%A0%87%E6%98%AF%E5%8E%9F%E7%9B%98%E5%AE%9E%E6%B5%8B%E3%80%81%E5%85%AC%E5%BC%8F%E8%AE%A1%E7%AE%97%E8%BF%98%E6%98%AF%E5%9B%9E%E5%BD%92%E4%BC%B0%E7%AE%97%EF%BC%88%E5%90%AB%E5%AE%9E%E6%97%B6%E6%8B%9F%E5%90%88%E5%8F%82%E6%95%B0%EF%BC%89%E3%80%82%3C%2Fdiv%3E">ⓘ 指标口径</button>
-        <button id="live-refresh-btn" class="pill-b q-tip-host hidden" style="background:var(--pill-bg);"></button>
-        <span id="mod-chip"></span>
       </div>
 
       <!-- 4-GROUP THEME SWITCHER + CARD OPACITY CONTROL: DAY (5) | NIGHT (7) | ART (8+) | CHINESE (8) | OPACITY -->
-      <div class="flex items-center gap-1.5 min-w-0 max-w-full">
+      <div class="w-full flex items-center gap-1.5 min-w-0 max-w-full">
         <div class="pill-grp shrink-0">
           <button data-tgrp="day" class="tg-b pill-b">☀ 日间</button>
           <button data-tgrp="night" class="tg-b pill-b">☾ 暗夜</button>
