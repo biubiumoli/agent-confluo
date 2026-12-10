@@ -2892,6 +2892,7 @@ function computeTurnsGapBins(turns) {
 const pStr = pts => pts.map(p=>`${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
 /* Gap-aware polyline renderer: breaks cleanly across null (no-call) slots + renders isolated dots for single-point bursts! */
 function renderGapLine(vals, xAt, yAt, stroke, width, showDots, dotR, sf, fillIso = true, dash = '') {
+  if (!Array.isArray(vals) || !vals.length) return '';
   const segs = [];
   let cur = [];
   vals.forEach((v, i) => {
@@ -2997,10 +2998,18 @@ function getThemeBgSrc(t) {
 }
 
 function prewarmImageSrc(src, highPriority = false) {
-  if (!src || _bgDecodeCache.has(src)) return _bgDecodeCache.get(src) || null;
+  if (!src) return null;
+  if (_bgDecodeCache.has(src)) {
+    const cached = _bgDecodeCache.get(src);
+    if (cached && !(cached.complete && cached.naturalWidth === 0)) return cached;
+    _bgDecodeCache.delete(src);
+  }
   const img = new Image();
   img.decoding = 'async';
   if ('fetchPriority' in img) img.fetchPriority = highPriority ? 'high' : 'low';
+  img.addEventListener('error', () => {
+    if (_bgDecodeCache.get(src) === img) _bgDecodeCache.delete(src);
+  }, { once: true });
   img.src = src;
   if (img.decode) img.decode().catch(() => {});
   _bgDecodeCache.set(src, img);
@@ -3116,30 +3125,50 @@ function setAmbientBackdrop(src, overlays = null) {
   if (!_bgImgLoadBound) {
     _bgImgLoadBound = true;
     bgEl.addEventListener('load', syncAmbientBgOverlays);
+    bgEl.addEventListener('error', () => {
+      const orig = bgEl.dataset.bgOrigSrc || '';
+      if (!orig || bgEl.dataset.bgRetried === orig) return;
+      bgEl.dataset.bgRetried = orig;
+      _bgDecodeCache.delete(orig);
+      const sep = orig.includes('?') ? '&' : '?';
+      setTimeout(() => {
+        if (bgEl.dataset.bgOrigSrc === orig && bgEl.naturalWidth === 0) {
+          bgEl.src = `${orig}${sep}_r=${Date.now()}`;
+        }
+      }, 350);
+    });
   }
   const seq = ++_bgSwapSeq;
   if (!src) {
+    bgEl.dataset.bgOrigSrc = '';
+    bgEl.dataset.bgRetried = '';
     bgEl.style.opacity = '';
     bgEl.classList.add('hidden');
     if (bgEl.hasAttribute('src')) bgEl.removeAttribute('src');
     setAmbientBgOverlays(null);
     return;
   }
-  const pre = prewarmImageSrc(src, true);
   const applyNow = () => {
     if (seq !== _bgSwapSeq) return;
+    bgEl.dataset.bgOrigSrc = src;
     if (bgEl.getAttribute('src') !== src) bgEl.src = src;
     bgEl.classList.remove('hidden');
     bgEl.style.opacity = '1';
     setAmbientBgOverlays(overlays);
     if (bgEl.complete && bgEl.naturalWidth > 0) syncAmbientBgOverlays();
   };
+  // On initial cold boot (no visible backdrop yet), bind src immediately so the browser paints progressively instead of waiting hidden behind decode().
+  if (bgEl.classList.contains('hidden') || !bgEl.getAttribute('src')) {
+    applyNow();
+    return;
+  }
+  const pre = prewarmImageSrc(src, true);
   if (pre && pre.complete && pre.naturalWidth > 0) {
     applyNow();
     return;
   }
-  // Cold uncached image: reveal the new theme's harmonious base palette immediately instead of freezing the old wallpaper
-  if (!bgEl.classList.contains('hidden') && bgEl.getAttribute('src') !== src) {
+  // Cold uncached theme switch: reveal the new theme's harmonious base palette immediately instead of freezing the old wallpaper
+  if (bgEl.getAttribute('src') !== src) {
     bgEl.style.opacity = '0';
     setAmbientBgOverlays(null);
   }
@@ -5454,7 +5483,7 @@ async function triggerCloudRelogin() {
   try {
     if ('caches' in window) {
       const ks = await caches.keys();
-      await Promise.all(ks.filter(k => k.startsWith('confluo-shell-') || k.startsWith('confluo-themes-')).map(k => caches.delete(k)));
+      await Promise.all(ks.filter(k => k.startsWith('confluo-')).map(k => caches.delete(k)));
     }
   } catch (_) {}
   try {
@@ -5467,19 +5496,23 @@ async function triggerCloudRelogin() {
 }
 
 function _registerCloudSwIfNeeded() {
-  if (_didRegisterCloudSw || !('serviceWorker' in navigator) || window.location.protocol !== 'https:') return;
+  if (_didRegisterCloudSw || window.location.protocol !== 'https:') return;
   _didRegisterCloudSw = true;
-  if (!_swMsgBound) {
-    _swMsgBound = true;
-    navigator.serviceWorker.addEventListener('message', ev => {
-      if (ev?.data?.type === 'confluo-auth-expired') {
-        ST.authExpired = true;
-        ST.connectionError = true;
-        renderLiveBadge();
-      }
-    });
-  }
-  navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+  // Clean up any legacy Service Worker & caches once; native immutable HTTP caching handles assets without interfering with Cloudflare Access redirects.
+  try {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations().then(regs => {
+        if (!regs || !regs.length) return;
+        Promise.all(regs.map(r => r.unregister())).catch(() => {});
+      }).catch(() => {});
+    }
+    if ('caches' in window) {
+      caches.keys().then(ks => {
+        const stale = ks.filter(k => k.startsWith('confluo-'));
+        if (stale.length) Promise.all(stale.map(k => caches.delete(k))).catch(() => {});
+      }).catch(() => {});
+    }
+  } catch (_) {}
 }
 
 function _applyCloudMetaEnvelope(metaObj) {
@@ -9362,6 +9395,7 @@ function restoreBootSnapshot() {
 
 initArtPetInteractions();
 if (window.location.protocol !== 'file:') {
+  if (isLikelyCloudHost()) _registerCloudSwIfNeeded();
   restoreCachedExternalThemes();
   const didBootSnap = restoreBootSnapshot();
   if (!didBootSnap) {

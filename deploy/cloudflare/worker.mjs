@@ -560,83 +560,20 @@ async function handleCloudUpdateCheck(request, env, url) {
   }
 }
 
-function serveServiceWorker(env) {
-  const themeVer = String(env.THEMES_ETAG || "t1").replace(/[^a-zA-Z0-9_-]/g, "");
-  const cacheName = `confluo-themes-v3-${themeVer}`;
-  const assetCache = `confluo-assets-v1`;
-  const swCode = `const THEMES_CACHE=${JSON.stringify(cacheName)};
-const ASSET_CACHE=${JSON.stringify(assetCache)};
-async function notifyAuthExpired(){
-  try{
-    const cs=await self.clients.matchAll({type:"window",includeUncontrolled:true});
-    for(const cl of cs)cl.postMessage({type:"confluo-auth-expired"});
-  }catch(_){}
-}
-self.addEventListener("install",e=>{
-  e.waitUntil(
-    caches.open(THEMES_CACHE).then(async c=>{
-      try{
-        const r=await fetch(new Request("/api/themes",{cache:"no-cache",credentials:"same-origin",redirect:"manual"}));
-        if(r&&r.ok&&r.type==="basic"&&!r.redirected)await c.put("/api/themes",r.clone());
-      }catch(_){}
-    }).then(()=>self.skipWaiting())
-  );
+function serveServiceWorker() {
+  // Self-cleaning no-op Service Worker: removes any legacy confluo-* caches and unregisters
+  // itself with zero fetch interception. Static art/theme assets already use native immutable
+  // HTTP caching, while bypassing SW avoids all Cloudflare Access 302/opaqueredirect conflicts.
+  const swCode = `self.addEventListener("install",e=>{
+  e.waitUntil(self.skipWaiting());
 });
 self.addEventListener("activate",e=>{
-  e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==THEMES_CACHE&&k!==ASSET_CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));
-});
-self.addEventListener("fetch",e=>{
-  const req=e.request;
-  if(req.method!=="GET")return;
-  const u=new URL(req.url);
-  if(u.origin!==self.location.origin)return;
-  const p=u.pathname;
-  // Never intercept navigations or HTML/auth routes so Cloudflare Access 302 login redirects always run natively (avoids Chrome ERR_FAILED & Safari WebKit redirect errors).
-  if(req.mode==="navigate"||p==="/"||p==="/index.html"||p.startsWith("/cdn-cgi/")||p.startsWith("/auth/"))return;
-  if(p.startsWith("/assets/art/")||p.startsWith("/assets/cn/")||p.startsWith("/api/themes/asset/")){
-    e.respondWith(caches.open(ASSET_CACHE).then(async c=>{
-      const hit=await c.match(req);
-      if(hit)return hit;
-      const net=await fetch(new Request(req.url,{credentials:"same-origin",redirect:"manual"}));
-      if(net&&net.ok&&net.type==="basic"&&!net.redirected){
-        c.put(req,net.clone()).catch(()=>{});
-        return net;
-      }
-      if(net&&(net.status===401||net.status===403||net.redirected||net.type==="opaqueredirect")){
-        notifyAuthExpired();
-        return new Response("",{status:401});
-      }
-      return net;
-    }));
-    return;
-  }
-  if(p==="/api/themes"){
-    e.respondWith(caches.open(THEMES_CACHE).then(async c=>{
-      const hit=await c.match("/api/themes");
-      if(hit){
-        const reval=fetch(new Request("/api/themes",{cache:"no-cache",credentials:"same-origin",redirect:"manual"})).then(r=>{
-          if(r&&r.ok&&r.type==="basic"&&!r.redirected){
-            c.put("/api/themes",r.clone()).catch(()=>{});
-          }else if(r&&(r.status===401||r.status===403||r.redirected||r.type==="opaqueredirect")){
-            c.delete("/api/themes").catch(()=>{});
-            notifyAuthExpired();
-          }
-        }).catch(()=>{});
-        e.waitUntil(reval);
-        return hit;
-      }
-      const net=await fetch(new Request("/api/themes",{cache:"no-cache",credentials:"same-origin",redirect:"manual"}));
-      if(net&&net.ok&&net.type==="basic"&&!net.redirected){
-        c.put("/api/themes",net.clone()).catch(()=>{});
-        return net;
-      }
-      if(net&&(net.status===401||net.status===403||net.redirected||net.type==="opaqueredirect")){
-        notifyAuthExpired();
-        return new Response('{"ok":false,"error":"unauthorized"}',{status:401,headers:{"Content-Type":"application/json; charset=utf-8"}});
-      }
-      return net;
-    }));
-  }
+  e.waitUntil(
+    caches.keys()
+      .then(ks=>Promise.all(ks.filter(k=>k.startsWith("confluo-")).map(k=>caches.delete(k))))
+      .then(()=>self.registration.unregister())
+      .catch(()=>{})
+  );
 });
 `;
   return new Response(swCode, {
@@ -709,7 +646,7 @@ export default {
     }
 
     if (path === "/sw.js") {
-      return serveServiceWorker(env);
+      return serveServiceWorker();
     }
 
     // Re-auth bounce route: never intercepted by any legacy/current /sw.js, so expired
