@@ -140,13 +140,22 @@
       height: auto;
       display: block;
     }
-    #modal-box.modal-chart .zm-act-cell.is-sel { stroke: var(--ink); stroke-width: 2; }
+    #modal-box.modal-chart svg.zm-act-svg.is-daily {
+      max-width: 876px;
+      margin: 0 auto;
+    }
+    #modal-box.modal-chart .zm-act-cell.is-sel { stroke: var(--ink); stroke-width: 1.6; }
     @media (max-width: 1023px) {
       #modal-box.modal-chart svg.zm-act-svg {
         min-width: 920px;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
+      }
+      #modal-box.modal-chart svg.zm-act-svg.is-daily {
+        min-width: 740px;
+        max-width: none;
+        margin: 0;
       }
     }
     /* Single-session horizontal swipe on narrow viewports (< 1024px) so all 7 columns stay viewable without clipping #sess-card rim stickers */
@@ -6600,17 +6609,17 @@ function openChartZoomModal(spec) {
     let lastActiveCol = 51;
 
     if (ST.actMode === 'daily') {
-      const AWZ = 1120, AHZ = 204, x0 = 36, y0 = 12, colStep = 20.6, rowStep = 23.0, sz = 17.4;
+      const AWZ = 876, AHZ = 146, x0 = 32, y0 = 10, colStep = 16.0, rowStep = 16.0, sz = 12.6;
       const lvl = v => v <= 0 ? 0 : v < aMaxD*0.20 ? 1 : v < aMaxD*0.44 ? 2 : v < aMaxD*0.72 ? 3 : 4;
       const dowLabels = isEn() ? [[1,'Mon'],[3,'Wed'],[5,'Fri']] : [[1,'一'],[3,'三'],[5,'五']];
       for (let i = aDays.length - 1; i >= 0; i--) { if (aVals[i] > 0) { lastActiveCol = aDays[i].w; break; } }
-      actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
-        ${dowLabels.map(([row, lb]) => `<text x="${x0 - 8}" y="${y0 + row*rowStep + 13}" text-anchor="end" fill="${ink3}" font-size="12">${lb}</text>`).join('')}
+      actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg is-daily select-none">
+        ${dowLabels.map(([row, lb]) => `<text x="${x0 - 8}" y="${(y0 + row*rowStep + 10.2).toFixed(1)}" text-anchor="end" fill="${ink3}" font-size="11">${lb}</text>`).join('')}
         ${aDays.map((d, i) => {
           const v = aVals[i], lv = lvl(v);
-          return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="4" fill="${aRamp[lv]}"/>`;
+          return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="2.8" fill="${aRamp[lv]}"/>`;
         }).join('')}
-        ${aMonths.map(mc => `<text x="${(x0 + mc.col*colStep + 1).toFixed(1)}" y="${AHZ - 8}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+        ${aMonths.map(mc => `<text x="${(x0 + mc.col*colStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
     } else if (ST.actMode === 'weekly') {
       const AWZ = 1120, AHZ = 270, apL = 52, apR = 14, apT = 14, apB = 28, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
