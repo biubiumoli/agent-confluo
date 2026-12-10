@@ -6583,8 +6583,17 @@ function openChartZoomModal(spec) {
       ? [['daily', 'Daily'], ['weekly', 'Weekly'], ['cum', 'Cumulative']]
       : [['daily', '每天'], ['weekly', '每周'], ['cum', '累计总量']];
     filterBar = `<div class="pill-grp">${amDefs.map(([k, l]) => `<button data-zm-am="${k}" class="pill-b ${ST.actMode===k?'active':''}">${l}</button>`).join('')}</div>`;
+    const aDays = actDays || [];
+    const aMonths = actMonthCols || [];
+    const aVals = actVals || [];
+    const aWeeks = weeklySums || [];
+    const aCol = actCol || cCol;
+    const zmZeroCol = t.sfHex
+      ? (t.mode === 'day' ? mixHex(t.sfHex, t.ink, 0.085) : mixHex(t.sfHex, '#ffffff', 0.09))
+      : ((actRamp && actRamp[0]) || '#e5e7eb');
+    const aRamp = actRamp ? [zmZeroCol, ...actRamp.slice(1)] : [zmZeroCol, aCol, aCol, aCol, aCol];
     legendHtml = ST.actMode === 'daily'
-      ? `<span class="inline-flex items-center gap-1 l5"><span>${L('少','Less')}</span>${(actRamp || []).map(col => `<i class="w-2.5 h-2.5 rounded-[3px] inline-block" style="background:${col}"></i>`).join('')}<span>${L('多','More')}</span></span>`
+      ? `<span class="inline-flex items-center gap-1 l5"><span>${L('少','Less')}</span>${aRamp.map(col => `<i class="w-2.5 h-2.5 rounded-[3px] inline-block" style="background:${col}"></i>`).join('')}<span>${L('多','More')}</span></span>`
       : '';
     const statsCardsHtml = `
       <div class="zm-act-stats">
@@ -6595,13 +6604,6 @@ function openChartZoomModal(spec) {
           [L('单日峰值','Daily Peak'), fmtTokM(actPeak || 0)],
         ].map(([lb, vl]) => `<div class="well px-2.5 py-1.5 flex items-baseline justify-between gap-2"><span class="p-lbl">${lb}</span><span class="l4 font-semibold">${vl}</span></div>`).join('')}
       </div>`;
-
-    const aDays = actDays || [];
-    const aMonths = actMonthCols || [];
-    const aVals = actVals || [];
-    const aWeeks = weeklySums || [];
-    const aCol = actCol || cCol;
-    const aRamp = actRamp || ['#e5e7eb', aCol, aCol, aCol, aCol];
     const aMaxD = actMaxDay || 0.1;
     let actSvgMarkup = '';
     let lastActiveCol = 51;
@@ -6658,7 +6660,7 @@ function openChartZoomModal(spec) {
 
     customChartHtml = `
       ${statsCardsHtml}
-      <div id="zm-act-scroll" class="zm-act-scroll mt-2.5 rounded-xl p-2.5 overflow-x-auto" style="background:var(--well);border:1px solid var(--edge);">
+      <div id="zm-act-scroll" class="zm-act-scroll mt-2.5 rounded-xl p-2.5 overflow-x-auto" style="background:${t.sfHex || 'var(--sf)'};border:1px solid var(--edge);">
         ${actSvgMarkup}
       </div>`;
     defaultRd = L('左右滑动查看全年 · 点击或悬停任意点位查看当日/当周明细', 'Swipe horizontally across the year · Tap or hover any point for details');
