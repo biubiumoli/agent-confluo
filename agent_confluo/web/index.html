@@ -6589,7 +6589,7 @@ function openChartZoomModal(spec) {
     const aWeeks = weeklySums || [];
     const aCol = actCol || cCol;
     const zmZeroCol = t.sfHex
-      ? (t.mode === 'day' ? mixHex(t.sfHex, t.ink, 0.085) : mixHex(t.sfHex, '#ffffff', 0.09))
+      ? (t.mode === 'day' ? mixHex(t.sfHex, t.ink, 0.06) : mixHex(t.sfHex, '#ffffff', 0.065))
       : ((actRamp && actRamp[0]) || '#e5e7eb');
     const aRamp = actRamp ? [zmZeroCol, ...actRamp.slice(1)] : [zmZeroCol, aCol, aCol, aCol, aCol];
     legendHtml = ST.actMode === 'daily'
