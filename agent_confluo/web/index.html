@@ -140,22 +140,16 @@
       height: auto;
       display: block;
     }
-    #modal-box.modal-chart svg.zm-act-svg.is-daily {
-      max-width: 876px;
-      margin: 0 auto;
-    }
     #modal-box.modal-chart .zm-act-cell.is-sel { stroke: var(--ink); stroke-width: 1.6; }
     @media (max-width: 1023px) {
       #modal-box.modal-chart svg.zm-act-svg {
-        min-width: 920px;
+        min-width: 780px;
         height: auto !important;
         min-height: 0 !important;
         max-height: none !important;
       }
       #modal-box.modal-chart svg.zm-act-svg.is-daily {
         min-width: 740px;
-        max-width: none;
-        margin: 0;
       }
     }
     /* Single-session horizontal swipe on narrow viewports (< 1024px) so all 7 columns stay viewable without clipping #sess-card rim stickers */
@@ -394,6 +388,9 @@
     }
     #modal-box.modal-chart {
       max-width: 1380px; width: min(96vw, 1380px); max-height: 92vh; overflow-y: auto; padding: 18px 22px;
+    }
+    #modal-box.modal-chart.modal-act {
+      max-width: 960px; width: min(94vw, 960px);
     }
     .zoom-btn {
       display: inline-flex; align-items: center; justify-content: center;
@@ -6110,7 +6107,7 @@ function openUpdateModal() {
   hideAllFixedTips();
   const mask = document.getElementById('modal-mask');
   const box = document.getElementById('modal-box');
-  box.classList.remove('modal-wide', 'modal-chart');
+  box.classList.remove('modal-wide', 'modal-chart', 'modal-act');
   const gen = ++ST.modalGen;
   ST.activeModal = { kind: 'update', gen };
   const info = ST.updateInfo || {
@@ -6252,7 +6249,7 @@ function openSourcesModal() {
   hideAllFixedTips();
   const mask = document.getElementById('modal-mask');
   const box = document.getElementById('modal-box');
-  box.classList.remove('modal-wide', 'modal-chart');
+  box.classList.remove('modal-wide', 'modal-chart', 'modal-act');
   const gen = ++ST.modalGen;
   ST.activeModal = { kind: 'sources', gen };
   const isLive = ST.serverConnected && ST.serverMode === 'live';
@@ -6330,7 +6327,7 @@ function openMetricsModal(focusSec = null) {
   hideAllFixedTips();
   const mask = document.getElementById('modal-mask');
   const box = document.getElementById('modal-box');
-  box.classList.remove('modal-chart');
+  box.classList.remove('modal-chart', 'modal-act');
   box.classList.add('modal-wide');
   ST.activeModal = { kind: 'metrics', gen: ++ST.modalGen };
   const isHttpInitErr = window.location.protocol !== 'file:' && !ST.serverConnected && ST.connectionError;
@@ -6558,8 +6555,9 @@ function openChartZoomModal(spec) {
   hideAllFixedTips();
   const mask = document.getElementById('modal-mask');
   const box = document.getElementById('modal-box');
-  box.classList.remove('modal-wide');
+  box.classList.remove('modal-wide', 'modal-act');
   box.classList.add('modal-chart');
+  if (spec === 'act') box.classList.add('modal-act');
   const gen = ++ST.modalGen;
   ST.activeModal = { kind: 'chart', spec, gen };
 
@@ -6609,12 +6607,12 @@ function openChartZoomModal(spec) {
     let lastActiveCol = 51;
 
     if (ST.actMode === 'daily') {
-      const AWZ = 876, AHZ = 146, x0 = 32, y0 = 10, colStep = 16.0, rowStep = 16.0, sz = 12.6;
+      const AWZ = 894, AHZ = 148, x0 = 30, y0 = 10, colStep = 16.4, rowStep = 16.4, sz = 13.0;
       const lvl = v => v <= 0 ? 0 : v < aMaxD*0.20 ? 1 : v < aMaxD*0.44 ? 2 : v < aMaxD*0.72 ? 3 : 4;
       const dowLabels = isEn() ? [[1,'Mon'],[3,'Wed'],[5,'Fri']] : [[1,'一'],[3,'三'],[5,'五']];
       for (let i = aDays.length - 1; i >= 0; i--) { if (aVals[i] > 0) { lastActiveCol = aDays[i].w; break; } }
       actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg is-daily select-none">
-        ${dowLabels.map(([row, lb]) => `<text x="${x0 - 8}" y="${(y0 + row*rowStep + 10.2).toFixed(1)}" text-anchor="end" fill="${ink3}" font-size="11">${lb}</text>`).join('')}
+        ${dowLabels.map(([row, lb]) => `<text x="${x0 - 7}" y="${(y0 + row*rowStep + 10.4).toFixed(1)}" text-anchor="end" fill="${ink3}" font-size="11">${lb}</text>`).join('')}
         ${aDays.map((d, i) => {
           const v = aVals[i], lv = lvl(v);
           return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="2.8" fill="${aRamp[lv]}"/>`;
@@ -6622,13 +6620,13 @@ function openChartZoomModal(spec) {
         ${aMonths.map(mc => `<text x="${(x0 + mc.col*colStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
     } else if (ST.actMode === 'weekly') {
-      const AWZ = 1120, AHZ = 270, apL = 52, apR = 14, apT = 14, apB = 28, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
+      const AWZ = 894, AHZ = 240, apL = 48, apR = 12, apT = 14, apB = 26, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
       const wMax = Math.max(arrMax(aWeeks.map(x => x.tot), 1), 1) * 1.12;
       const wStep = plotW / 52, barW = wStep * 0.68;
       const wy = v => apT + plotH - (v / wMax) * plotH;
       for (let i = aWeeks.length - 1; i >= 0; i--) { if (aWeeks[i].tot > 0) { lastActiveCol = i; break; } }
       actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
-        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = wMax * f; return `<line x1="${apL}" y1="${wy(v)}" x2="${AWZ-apR}" y2="${wy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${wy(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
+        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = wMax * f; return `<line x1="${apL}" y1="${wy(v)}" x2="${AWZ-apR}" y2="${wy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${wy(v)+4}" text-anchor="end" fill="${ink3}" font-size="11.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
         ${aWeeks.map((wk, i) => {
           const h = (wk.tot / wMax) * plotH, x = apL + i*wStep + (wStep - barW)/2;
           return `<g class="act-wk zm-act-wk cursor-pointer" data-zwi="${i}">
@@ -6636,10 +6634,10 @@ function openChartZoomModal(spec) {
             <rect x="${(apL+i*wStep).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>
           </g>`;
         }).join('')}
-        ${aMonths.map(mc => `<text x="${(apL + mc.col*wStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+        ${aMonths.map(mc => `<text x="${(apL + mc.col*wStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
     } else {
-      const AWZ = 1120, AHZ = 270, apL = 56, apR = 16, apT = 14, apB = 28, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
+      const AWZ = 894, AHZ = 240, apL = 52, apR = 14, apT = 14, apB = 26, plotW = AWZ - apL - apR, plotH = AHZ - apT - apB;
       let run = 0;
       const cumZ = aWeeks.map(wk => { run += wk.tot; return { ...wk, cum: +run.toFixed(3) }; });
       const cMax = Math.max(run, 1) * 1.08;
@@ -6648,13 +6646,13 @@ function openChartZoomModal(spec) {
       const areaPts = `${apL},${AHZ-apB} ${pStr(cPts)} ${AWZ-apR},${AHZ-apB}`;
       const wStep = plotW / 51;
       actSvgMarkup = `<svg id="zm-act-svg" viewBox="0 0 ${AWZ} ${AHZ}" class="zm-act-svg select-none">
-        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = cMax * f; return `<line x1="${apL}" y1="${cy(v)}" x2="${AWZ-apR}" y2="${cy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${cy(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
+        ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = cMax * f; return `<line x1="${apL}" y1="${cy(v)}" x2="${AWZ-apR}" y2="${cy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${cy(v)+4}" text-anchor="end" fill="${ink3}" font-size="11.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
         <polygon points="${areaPts}" fill="${aCol}" opacity="0.16"/>
         <polyline points="${pStr(cPts)}" fill="none" stroke="${aCol}" stroke-width="2.6"/>
         <line id="zm-act-xh" x1="-10" y1="${apT}" x2="-10" y2="${AHZ-apB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
         <circle id="zm-act-dot" cx="-10" cy="-10" r="5" fill="${aCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
         ${cumZ.map((wk, i) => `<rect class="zm-act-cum cursor-crosshair" data-zci="${i}" x="${(cx(i)-wStep/2).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>`).join('')}
-        ${aMonths.map(mc => `<text x="${cx(mc.col).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="13">${escHtml(trDyn(mc.label))}</text>`).join('')}
+        ${aMonths.map(mc => `<text x="${cx(mc.col).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
     }
 
