@@ -5454,10 +5454,16 @@ async function triggerCloudRelogin() {
   try {
     if ('caches' in window) {
       const ks = await caches.keys();
-      await Promise.all(ks.filter(k => k.startsWith('confluo-shell-')).map(k => caches.delete(k)));
+      await Promise.all(ks.filter(k => k.startsWith('confluo-shell-') || k.startsWith('confluo-themes-')).map(k => caches.delete(k)));
     }
   } catch (_) {}
-  window.location.reload();
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map(r => r.unregister()));
+    }
+  } catch (_) {}
+  window.location.replace('/auth/login');
 }
 
 function _registerCloudSwIfNeeded() {
