@@ -814,6 +814,8 @@ def get_session_all_turns(
     session_id: str,
     *,
     now_ts: float | None = None,
+    fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] | None = None,
+    fit_lock: Any = None,
 ) -> dict[str, Any]:
     """On-demand fast query returning 100% ALL turns for a main or child session."""
     now = time.time() if now_ts is None else now_ts
@@ -828,27 +830,50 @@ def get_session_all_turns(
         models_in_sess = {str(r["model_display"]) for r in rows}
         ref_end_ts = float(rows[-1]["ts"]) + 60.0 if rows else now
         cut30 = ref_end_ts - 30 * 86400
+        fit_bucket = int(ref_end_ts // 300)
         for md in models_in_sess:
             m_sess_rows = [r for r in rows if r["model_display"] == md]
             mfit = estimate_ttft_otps(m_sess_rows)
             if mfit is None:
-                ref_raw = con.execute(
-                    "SELECT ts, output_tokens, duration_sec FROM calls "
-                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
-                    "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
-                    "ORDER BY ts ASC",
-                    (platform, md, cut30, ref_end_ts),
-                ).fetchall()
-                ref_list = [dict(x) for x in ref_raw]
-                # Dynamic recency cascade relative to session end: 24h -> 7d -> 30d
-                for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
-                    h_cut = ref_end_ts - horizon_sec
-                    sub = [x for x in ref_list if float(x["ts"]) >= h_cut]
-                    cand = estimate_ttft_otps(sub)
-                    if cand is not None:
-                        cand["horizon"] = h_lbl
-                        mfit = cand
-                        break
+                fk = (platform, md, fit_bucket)
+                hit = False
+                if fit_cache is not None:
+                    if fit_lock is not None:
+                        with fit_lock:
+                            if fk in fit_cache:
+                                mfit = fit_cache[fk]
+                                hit = True
+                    elif fk in fit_cache:
+                        mfit = fit_cache[fk]
+                        hit = True
+                if not hit:
+                    ref_raw = con.execute(
+                        "SELECT ts, output_tokens, duration_sec FROM calls "
+                        "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
+                        "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
+                        "ORDER BY ts ASC",
+                        (platform, md, cut30, ref_end_ts),
+                    ).fetchall()
+                    ref_list = [dict(x) for x in ref_raw]
+                    # Dynamic recency cascade relative to session end: 24h -> 7d -> 30d
+                    for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
+                        h_cut = ref_end_ts - horizon_sec
+                        sub = [x for x in ref_list if float(x["ts"]) >= h_cut]
+                        cand = estimate_ttft_otps(sub)
+                        if cand is not None:
+                            cand["horizon"] = h_lbl
+                            mfit = cand
+                            break
+                    if fit_cache is not None:
+                        if fit_lock is not None:
+                            with fit_lock:
+                                if len(fit_cache) >= 128:
+                                    fit_cache.clear()
+                                fit_cache[fk] = mfit
+                        else:
+                            if len(fit_cache) >= 128:
+                                fit_cache.clear()
+                            fit_cache[fk] = mfit
             if mfit is not None:
                 fit_map[(platform, md)] = mfit
     finally:

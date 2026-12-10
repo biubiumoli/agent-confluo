@@ -29,10 +29,12 @@ const BASE_SECURITY_HEADERS = {
 };
 
 const JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
-const PACK_MEM_TTL_MS = 20_000;
+const PACK_SNAPS_MEM_TTL_MS = 60_000;
+const PACK_TURNS_MEM_TTL_MS = 180_000;
 
 let jwksCache = { fetchedAt: 0, keys: new Map() };
 const packMemCache = new Map();
+const packInFlight = new Map();
 
 function b64UrlToBytes(input) {
   const norm = input.replace(/-/g, "+").replace(/_/g, "/");
@@ -203,17 +205,34 @@ function sliceParsedPack(parsed, candidateKeys) {
 
 async function getParsedPack(env, packKey) {
   const now = Date.now();
+  const isTurns = packKey === "pack:turns";
+  const ttlMs = isTurns ? PACK_TURNS_MEM_TTL_MS : PACK_SNAPS_MEM_TTL_MS;
   const hit = packMemCache.get(packKey);
-  if (hit && now - hit.fetchedAt < PACK_MEM_TTL_MS) {
+  if (hit && now - hit.fetchedAt < ttlMs) {
     return hit.parsed;
   }
-  const buf = await env.CONFLUO_KV.get(packKey, { type: "arrayBuffer", cacheTtl: 60 });
-  if (!buf) return null;
-  const parsed = parsePackHeader(buf);
-  if (parsed) {
-    packMemCache.set(packKey, { fetchedAt: now, parsed });
+  const existing = packInFlight.get(packKey);
+  if (existing) {
+    return existing;
   }
-  return parsed;
+  const kvCacheTtl = isTurns ? 180 : 60;
+  const loadP = (async () => {
+    const buf = await env.CONFLUO_KV.get(packKey, { type: "arrayBuffer", cacheTtl: kvCacheTtl });
+    if (!buf) return null;
+    const parsed = parsePackHeader(buf);
+    if (parsed) {
+      packMemCache.set(packKey, { fetchedAt: Date.now(), parsed });
+    }
+    return parsed;
+  })();
+  packInFlight.set(packKey, loadP);
+  try {
+    return await loadP;
+  } finally {
+    if (packInFlight.get(packKey) === loadP) {
+      packInFlight.delete(packKey);
+    }
+  }
 }
 
 async function readFromPack(env, packKey, candidateKeys) {

@@ -48,6 +48,8 @@ _ADDR_IN_USE_ERRNOS = frozenset(
 _AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
 _SNAPSHOT_CACHE_MAX = 32
+_TURNS_CACHE_MAX = 48
+_TURNS_CACHE_MAX_BYTES = 24 * 1024 * 1024
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
 
 
@@ -136,11 +138,17 @@ class ConfluoContext:
         self._quota_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._fit_lock = threading.Lock()
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
         self._quota_rev: int = 0
         self._snap_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
+        self._turns_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._turns_cache_bytes: int = 0
+        self._turns_inflight: dict[tuple[Any, ...], threading.Event] = {}
+        self._model_fit_rev: dict[str, tuple[Any, ...]] = {}
+        self._model_fit_cache: dict[str, dict[tuple[str, str, int], dict[str, Any] | None]] = {}
         self._html_cache: tuple[int, int, bytes, str, str] | None = None
         self._art_assets: dict[str, tuple[bytes, str, str]] = {}
         self._cn_asset_cache: dict[str, tuple[int, int, bytes, str]] = {}
@@ -279,6 +287,11 @@ class ConfluoContext:
             res = self.store.sync()
         with self._cache_lock:
             self._snap_cache.clear()
+            self._turns_cache.clear()
+            self._turns_cache_bytes = 0
+        with self._fit_lock:
+            self._model_fit_rev.clear()
+            self._model_fit_cache.clear()
         return res
 
     def ensure_fresh_logs(self, max_age_sec: float = 2.0, *, blocking: bool = True) -> None:
@@ -392,6 +405,69 @@ class ConfluoContext:
         finally:
             with self._cache_lock:
                 ev = self._inflight.pop(key, None)
+                if ev is not None:
+                    ev.set()
+
+    def get_session_turns_bytes(self, pf: str, sid: str, *, blocking_sync: bool = False) -> bytes:
+        """Return pre-encoded UTF-8 JSON bytes for a single session's turns with LRU & single-flight caching."""
+        if self.demo or self.store is None:
+            return b'{"ok":true,"demo":true,"turns":null}'
+
+        self.ensure_fresh_logs(max_age_sec=2.5, blocking=blocking_sync)
+        now = time.time()
+        if pf in self.store.platform_revisions:
+            rev_scope: tuple[Any, ...] = (pf, self.store.platform_revisions[pf])
+        else:
+            rev_scope = ("all", self.store.revision)
+        key = (rev_scope, int(now // 120), pf, sid)
+
+        while True:
+            wait_ev: threading.Event | None = None
+            with self._cache_lock:
+                cached = self._turns_cache.get(key)
+                if cached is not None:
+                    self._turns_cache.move_to_end(key)
+                    return cached
+                wait_ev = self._turns_inflight.get(key)
+                if wait_ev is None:
+                    my_ev = threading.Event()
+                    self._turns_inflight[key] = my_ev
+                    break
+            wait_ev.wait(timeout=15.0)
+
+        try:
+            with self._fit_lock:
+                if self._model_fit_rev.get(pf) != rev_scope:
+                    self._model_fit_rev[pf] = rev_scope
+                    self._model_fit_cache[pf] = {}
+                pf_fit_cache = self._model_fit_cache[pf]
+            data = get_session_all_turns(
+                self.store,
+                pf,
+                sid,
+                now_ts=now,
+                fit_cache=pf_fit_cache,
+                fit_lock=self._fit_lock,
+            )
+            encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            with self._cache_lock:
+                prev = self._turns_cache.pop(key, None)
+                if prev is not None:
+                    self._turns_cache_bytes -= len(prev)
+                if len(encoded) <= _TURNS_CACHE_MAX_BYTES:
+                    self._turns_cache[key] = encoded
+                    self._turns_cache.move_to_end(key)
+                    self._turns_cache_bytes += len(encoded)
+                    while (
+                        len(self._turns_cache) > _TURNS_CACHE_MAX
+                        or self._turns_cache_bytes > _TURNS_CACHE_MAX_BYTES
+                    ) and self._turns_cache:
+                        _, evicted = self._turns_cache.popitem(last=False)
+                        self._turns_cache_bytes -= len(evicted)
+            return encoded
+        finally:
+            with self._cache_lock:
+                ev = self._turns_inflight.pop(key, None)
                 if ev is not None:
                     ev.set()
 
@@ -689,12 +765,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     if not pf_arg or not sid_arg:
                         self._send_json({"ok": False, "error": "missing_params"}, status=HTTPStatus.BAD_REQUEST)
                         return
-                    if ctx.demo or ctx.store is None:
-                        self._send_json({"ok": True, "demo": True, "turns": None})
-                        return
-                    ctx.ensure_fresh_logs(max_age_sec=2.5, blocking=False)
-                    data = get_session_all_turns(ctx.store, pf_arg, sid_arg)
-                    self._send_json(data)
+                    body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
+                    self._send_bytes(body, "application/json; charset=utf-8")
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)

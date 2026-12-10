@@ -5817,6 +5817,8 @@ async function refreshLiveLogs() {
   if (!ST.serverConnected || ST.serverMode !== 'live' || ST.refreshing) return;
   ST.refreshing = true;
   ST.turnsEpoch++;
+  _turnsInFlight.clear();
+  _sessPrefetchGen++;
   ST.fullTurnsCache = {};
   ST.fullTurnsOrder = [];
   invalidateSnapshotMemCache();
@@ -5840,29 +5842,96 @@ async function refreshLiveLogs() {
   }
 }
 
+const _turnsInFlight = new Map(); // cacheKey -> Promise
+let _sessHoverTimer = null;
+let _sessPrefetchTimer = null;
+let _sessPrefetchGen = 0;
+let _SESS_RENDER_CTX = null;
+
+function scheduleVisibleSessionsPrefetch(pageSess) {
+  if (_sessPrefetchTimer) {
+    clearTimeout(_sessPrefetchTimer);
+    _sessPrefetchTimer = null;
+  }
+  const gen = ++_sessPrefetchGen;
+  if (!ST.serverConnected || ST.serverMode !== 'live' || ST.authExpired || !Array.isArray(pageSess) || !pageSess.length) return;
+  if (navigator.connection && navigator.connection.saveData) return;
+  const isMobileCloud = Boolean(ST.isCloud && window.innerWidth < 768);
+  const maxPrefetch = isMobileCloud ? 2 : 3;
+  const maxCalls = isMobileCloud ? 1200 : 100000;
+  const targets = [];
+  for (const s of pageSess) {
+    if (targets.length >= maxPrefetch) break;
+    if (!s || !s.rawId || !s.pf) continue;
+    if (ST.fullTurnsCache[s.id]?.ok || _turnsInFlight.has(s.id)) continue;
+    if (!s.truncated && Array.isArray(s.turns) && s.turns.length >= (s.mainCalls || 0)) continue;
+    if ((s.mainCalls || 0) > maxCalls) continue;
+    targets.push({ pf: s.pf, rawId: s.rawId, id: s.id });
+  }
+  if (!targets.length) return;
+  const delayMs = ST.isCloud ? 900 : 450;
+  _sessPrefetchTimer = setTimeout(() => {
+    _sessPrefetchTimer = null;
+    const runSeq = async () => {
+      for (const item of targets) {
+        if (gen !== _sessPrefetchGen || document.visibilityState !== 'visible' || ST.authExpired || _snapInFlightKind === 'user') return;
+        if (ST.fullTurnsCache[item.id]?.ok || _turnsInFlight.has(item.id)) continue;
+        await ensureFullTurns(item.pf, item.rawId, item.id, { prefetch: true });
+        if (gen !== _sessPrefetchGen) return;
+        await new Promise(r => setTimeout(r, ST.isCloud ? 140 : 40));
+      }
+    };
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(() => { if (gen === _sessPrefetchGen) runSeq(); }, { timeout: 1500 });
+    } else {
+      runSeq();
+    }
+  }, delayMs);
+}
+
 async function ensureFullTurns(pf, rawId, cacheKey, opts = {}) {
   if (!ST.serverConnected || ST.serverMode !== 'live' || !pf || !rawId) return;
   const force = Boolean(opts && opts.force);
+  const prefetch = Boolean(opts && opts.prefetch);
+  const skipPreRender = Boolean(opts && opts.skipPreRender);
   const hadCached = Boolean(ST.fullTurnsCache[cacheKey]?.ok);
-  if ((!force && hadCached) || ST.loadingTurns.has(cacheKey)) return;
+  if (!force && hadCached) return;
+  const existing = _turnsInFlight.get(cacheKey);
+  if (existing && !force) {
+    if (!prefetch && !hadCached) {
+      const added = !ST.loadingTurns.has(cacheKey);
+      ST.loadingTurns.add(cacheKey);
+      if (added && !skipPreRender) renderSessionsOnly();
+    }
+    return existing;
+  }
   const epoch = ST.turnsEpoch;
-  ST.loadingTurns.add(cacheKey);
-  if (!hadCached) render();
-  try {
-    const qs = new URLSearchParams({ pf, sid: rawId });
-    const resp = await fetch(`/api/session/turns?${qs.toString()}`, { cache: 'no-store' });
-    if (resp.ok) {
-      const data = await resp.json();
-      if (epoch === ST.turnsEpoch && data.ok && Array.isArray(data.turns)) {
-        putFullTurnsCache(cacheKey, data);
+  if (!prefetch) {
+    ST.loadingTurns.add(cacheKey);
+    if (!hadCached && !skipPreRender) renderSessionsOnly();
+  }
+  const fetchP = (async () => {
+    try {
+      const qs = new URLSearchParams({ pf, sid: rawId });
+      const resp = await fetch(`/api/session/turns?${qs.toString()}`, { cache: 'no-store' });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (epoch === ST.turnsEpoch && data.ok && Array.isArray(data.turns)) {
+          putFullTurnsCache(cacheKey, data);
+        }
+      }
+    } catch (_) {
+      // Do not permanently poison cache on transient error
+    } finally {
+      if (_turnsInFlight.get(cacheKey) === fetchP) _turnsInFlight.delete(cacheKey);
+      const wasLoading = ST.loadingTurns.delete(cacheKey);
+      if (wasLoading || ST.openSids.has(cacheKey) || ST.openChildIds.has(cacheKey)) {
+        renderSessionsOnly();
       }
     }
-  } catch (_) {
-    // Do not permanently poison cache on transient error
-  } finally {
-    ST.loadingTurns.delete(cacheKey);
-    render();
-  }
+  })();
+  _turnsInFlight.set(cacheKey, fetchP);
+  return fetchP;
 }
 
 function sampleTurnsForChart(turns, maxPts = 140) {
@@ -8250,7 +8319,35 @@ function render(opts = {}) {
     return `<div data-hi="${idx}" class="h-tile" style="background:${bgTile}"><div class="l5">${escHtml(hr)}</div><div class="l4 font-semibold" style="color:${fg}">${fmtTileVal(v, est)}</div></div>`;
   }).join('');
 
-  // ROW 6: HIERARCHICAL SINGLE SESSIONS (PAGINATED 8/PAGE + NESTED CHILD SESSIONS 5/PAGE + 3-MODE CHART + ADAPTIVE X-AXIS!)
+  // ROW 6: HIERARCHICAL SINGLE SESSIONS (extracted to renderSessionsSection for instant partial re-render!)
+  _SESS_RENDER_CTX = { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid };
+  const { sessDispMap, sessFullMap, sessGapMap } = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: true });
+
+  syncDynamicArtSlots();
+  LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
+  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, actDays, actVals, weeklySums, actDefaultReadout);
+}
+
+function renderSessionsOnly() {
+  if (!_SESS_RENDER_CTX) {
+    render();
+    return;
+  }
+  hideAllFixedTips();
+  const { sessDispMap, sessFullMap, sessGapMap } = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: false });
+  if (LAST_CTX) {
+    LAST_CTX.sessFullMap = sessFullMap;
+    LAST_CTX.sessGapMap = sessGapMap;
+  }
+  const sfSlot = document.getElementById('sess-foot-slot');
+  if (sfSlot) {
+    sfSlot.innerHTML = _dynArtSlots.sessFoot || '';
+    requestAnimationFrame(fitArtMidSlots);
+  }
+}
+
+function renderSessionsSection(sctx, opts = {}) {
+  const { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid } = sctx;
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
   const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
   const fmtSec = sec => sec >= 3600 ? `${Math.floor(sec/3600)}h${String(Math.floor((sec%3600)/60)).padStart(2,'0')}m` : sec >= 60 ? `${Math.floor(sec/60)}m${String(Math.round(sec%60)).padStart(2,'0')}s` : `${Math.round(sec)}s`;
@@ -8300,40 +8397,47 @@ function render(opts = {}) {
     const hasFullLoaded = !!(fullCache && fullCache.ok && Array.isArray(fullCache.turns) && fullCache.turns.length);
     const loadingFull = ST.loadingTurns.has(s.id);
     const baseTurns = hasFullLoaded ? fullCache.turns : (s.turns || []);
-    const winTurns = baseTurns.filter(tr => (tr.ageH ?? s.ageHours) <= maxAgeH);
+    const hasKids = Array.isArray(s.children) && s.children.length > 0;
+    const winTurns = (open || !s.rollup) ? baseTurns.filter(tr => (tr.ageH ?? s.ageHours) <= maxAgeH) : [];
     const isPartial = winTurns.length > 0 && winTurns.length < baseTurns.length;
     const scopeMode = isPartial ? (ST.sessScope[s.id] || 'win') : 'all';
-    const dispTurns = (scopeMode === 'win' && isPartial) ? winTurns : baseTurns;
-    const chartTurns = sampleTurnsForChart(dispTurns, 140);
-    sessDispMap[s.id] = chartTurns;
-    sessFullMap[s.id] = { s, dispTurns, baseTurns, winTurns, isPartial, scopeMode };
-    const sGapBins = (scopeMode === 'win' && isPartial)
-      ? computeTurnsGapBins(dispTurns)
-      : (hasFullLoaded && fullCache.gapBins && fullCache.gapBins.length)
-      ? fullCache.gapBins
-      : (s.gapBins && s.gapBins.length) ? s.gapBins : computeTurnsGapBins(dispTurns);
-    sessGapMap[s.id] = sGapBins;
+    const dispTurns = open ? ((scopeMode === 'win' && isPartial) ? winTurns : baseTurns) : [];
+    const chartTurns = open ? sampleTurnsForChart(dispTurns, 140) : [];
+    let sGapBins = [];
+    if (open) {
+      sessDispMap[s.id] = chartTurns;
+      sessFullMap[s.id] = { s, dispTurns, baseTurns, winTurns, isPartial, scopeMode };
+      sGapBins = (scopeMode === 'win' && isPartial)
+        ? computeTurnsGapBins(dispTurns)
+        : (hasFullLoaded && fullCache.gapBins && fullCache.gapBins.length)
+        ? fullCache.gapBins
+        : (s.gapBins && s.gapBins.length) ? s.gapBins : computeTurnsGapBins(dispTurns);
+      sessGapMap[s.id] = sGapBins;
+    }
 
-    const fullSt = calcSessStats(baseTurns);
-    const calcSt = isPartial && scopeMode === 'win' ? calcSessStats(winTurns) : fullSt;
-    const hasKids = Array.isArray(s.children) && s.children.length > 0;
     const useRollup = Boolean(s.rollup && (hasKids || !baseTurns.length || scopeMode === 'win' || !isPartial));
+    const needCalcSt = !useRollup || (baseTurns.length > 0 && (s.rollup.ttft == null || typeof s.rollup.idleSec !== 'number'));
+    const calcSt = needCalcSt
+      ? (isPartial && scopeMode === 'win' ? calcSessStats(winTurns) : calcSessStats(baseTurns))
+      : null;
     const rowSt = useRollup ? {
       totStr: fmtK(s.rollup.totK),
       outStr: fmtK(s.rollup.outK),
       cache: s.rollup.cache,
-      avgTtft: baseTurns.length ? calcSt.avgTtft : (s.rollup.ttft ?? s.ttft ?? null),
+      avgTtft: (calcSt && baseTurns.length) ? calcSt.avgTtft : (s.rollup.ttft ?? s.ttft ?? null),
       e2eTps: s.rollup.e2eTps ?? s.rollup.visTps,
       visTps: s.rollup.visTps,
       rawTps: s.rollup.rawTps,
       durStr: fmtSec(s.rollup.durSec),
-      idleStr: baseTurns.length ? calcSt.idleStr : (typeof s.rollup.idleSec === 'number' && Number.isFinite(s.rollup.idleSec) ? fmtSec(s.rollup.idleSec) : '—'),
+      idleStr: (typeof s.rollup.idleSec === 'number' && Number.isFinite(s.rollup.idleSec))
+        ? fmtSec(s.rollup.idleSec)
+        : ((calcSt && baseTurns.length) ? calcSt.idleStr : '—'),
       wallStr: (typeof s.rollup.idleSec === 'number' && Number.isFinite(s.rollup.idleSec)) ? fmtSec((s.rollup.durSec || 0) + s.rollup.idleSec) : fmtSec(s.rollup.durSec),
       cost: s.rollup.cost
     } : calcSt;
     const totalMainTurns = Math.max(baseTurns.length, s.mainCalls || (s.turns || []).length || 0);
     const winCallsVal = Number(s.winCalls || 0);
-    const isPartialFolded = !baseTurns.length && winCallsVal > 0 && totalMainTurns > winCallsVal;
+    const isPartialFolded = !isPartial && winCallsVal > 0 && totalMainTurns > winCallsVal;
     const rowRoundsTxt = hasKids
       ? L(`${s.calls}次调用 · ${s.children.length}子会话`, `${s.calls} calls · ${s.children.length} sub`)
       : isPartial ? (scopeMode === 'win' ? L(`窗内 ${winTurns.length}/${totalMainTurns} 轮`, `${winTurns.length}/${totalMainTurns} in range`) : L(`完整 ${totalMainTurns} 轮`, `All ${totalMainTurns} turns`))
@@ -8773,9 +8877,140 @@ function render(opts = {}) {
     }
   }
 
-  syncDynamicArtSlots();
-  LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
-  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, actDays, actVals, weeklySums, actDefaultReadout);
+  if (!opts.skipWire) {
+    wireSessionsSection(sessDispMap, sessGapMap);
+  }
+  scheduleVisibleSessionsPrefetch(pageSess);
+  return { sessDispMap, sessFullMap, sessGapMap };
+}
+
+function wireSessionsSection(sessDispMap, sessGapMap) {
+  const sessBox = document.getElementById('sess-box');
+  const sessPager = document.getElementById('sess-pager');
+  const qPop = document.getElementById('global-qpop');
+  if (!sessBox) return;
+
+  const bindHoverPrefetch = (el, id) => {
+    const pf = el.dataset.pf, rawId = el.dataset.rawid;
+    if (!pf || !rawId || !id) return;
+    el.addEventListener('pointerenter', e => {
+      if (e.pointerType !== 'mouse') return;
+      if (!ST.serverConnected || ST.serverMode !== 'live' || ST.authExpired) return;
+      if (ST.fullTurnsCache[id]?.ok || _turnsInFlight.has(id)) return;
+      if (_sessHoverTimer) clearTimeout(_sessHoverTimer);
+      _sessHoverTimer = setTimeout(() => {
+        _sessHoverTimer = null;
+        if (!ST.fullTurnsCache[id]?.ok && !_turnsInFlight.has(id)) {
+          ensureFullTurns(pf, rawId, id, { prefetch: true });
+        }
+      }, 80);
+    });
+    el.addEventListener('pointerleave', () => {
+      if (_sessHoverTimer) { clearTimeout(_sessHoverTimer); _sessHoverTimer = null; }
+    });
+  };
+
+  sessBox.querySelectorAll('[data-sid]').forEach(el => {
+    const id = el.dataset.sid;
+    bindHoverPrefetch(el, id);
+    el.onclick = () => {
+      if (ST.openSids.has(id)) {
+        ST.openSids.delete(id);
+        renderSessionsOnly();
+      } else {
+        const needFetch = Boolean(ST.serverConnected && ST.serverMode === 'live' && el.dataset.rawid && el.dataset.pf && !ST.fullTurnsCache[id]?.ok);
+        ST.openSids.add(id);
+        if (needFetch) ST.loadingTurns.add(id);
+        renderSessionsOnly();
+        if (needFetch) {
+          ensureFullTurns(el.dataset.pf, el.dataset.rawid, id, { skipPreRender: true });
+        }
+      }
+    };
+  });
+
+  sessBox.querySelectorAll('[data-cid]').forEach(el => {
+    const id = el.dataset.cid;
+    bindHoverPrefetch(el, id);
+    el.onclick = e => {
+      e.stopPropagation();
+      if (ST.openChildIds.has(id)) {
+        ST.openChildIds.delete(id);
+        renderSessionsOnly();
+      } else {
+        const needFetch = Boolean(ST.serverConnected && ST.serverMode === 'live' && el.dataset.rawid && el.dataset.pf && !ST.fullTurnsCache[id]?.ok);
+        ST.openChildIds.add(id);
+        if (needFetch) ST.loadingTurns.add(id);
+        renderSessionsOnly();
+        if (needFetch) {
+          ensureFullTurns(el.dataset.pf, el.dataset.rawid, id, { skipPreRender: true });
+        }
+      }
+    };
+  });
+
+  sessBox.querySelectorAll('[data-zoom="sess"]').forEach(el => el.onclick = e => {
+    e.stopPropagation();
+    openChartZoomModal({ kind: 'sess', sid: el.dataset.zoomSid });
+  });
+  if (sessPager) {
+    sessPager.querySelectorAll('[data-spage]').forEach(el => el.onclick = () => {
+      ST.sessPage = Math.max(1, Number(el.dataset.spage) || 1);
+      renderSessionsOnly();
+    });
+  }
+  sessBox.querySelectorAll('[data-cpage-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.childPage[el.dataset.cpageSid] = Math.max(1, Number(el.dataset.page) || 1); renderSessionsOnly(); });
+  sessBox.querySelectorAll('[data-tpage-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.turnPage[el.dataset.tpageSid] = Math.max(1, Number(el.dataset.page) || 1); renderSessionsOnly(); });
+  sessBox.querySelectorAll('[data-ctpage-cid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.childTurnPage[el.dataset.ctpageCid] = Math.max(1, Number(el.dataset.page) || 1); renderSessionsOnly(); });
+  sessBox.querySelectorAll('[data-ssub-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.sessSub[el.dataset.ssubSid] = el.dataset.mode; renderSessionsOnly(); });
+  sessBox.querySelectorAll('[data-sscope-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.sessScope[el.dataset.sscopeSid] = el.dataset.scope; delete ST.turnPage[el.dataset.sscopeSid]; renderSessionsOnly(); });
+
+  if (qPop) {
+    sessBox.querySelectorAll('.q-tip-host').forEach(el => {
+      bindMouseHoverTip(
+        el,
+        () => { if (el.dataset.tip) placeFixedTip(qPop, el.getBoundingClientRect(), decodeURIComponent(el.dataset.tip), true); },
+        () => hideFixedTip(qPop)
+      );
+    });
+  }
+
+  sessBox.querySelectorAll('.sh-hit').forEach(r => {
+    r.onmouseenter = () => {
+      const sid = r.dataset.shSid, turns = sessDispMap[sid] || [], idx = Number(r.dataset.idx), tr = turns[idx], sn = turns.length;
+      if (!tr) return;
+      const sx = sn===1?225:36+(idx/(sn-1))*(450-74), xh=document.getElementById(`sxh-${sid}`), rd=document.getElementById(`srd-${sid}`);
+      if (xh) { xh.setAttribute('x1',sx); xh.setAttribute('x2',sx); xh.setAttribute('opacity','1'); }
+      if (rd) {
+        const tsPart = tr.tsStr ? `<span style="color:var(--ink3)">${escHtml(tr.tsStr)}</span> · ` : '';
+        const anomPart = fmtTurnAnomBadges(tr);
+        rd.innerHTML = `<span class="flex items-center gap-1.5 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span>${tsPart}${L('隔','Gap')} <strong>${fmtGap(tr.gap)}</strong> · ${L('缓','Cache')} <strong style="color:var(--c-tx)">${tr.cache}%</strong> · $${tr.cpt.toFixed(2)}</span>`;
+      }
+    };
+    r.onmouseleave = () => {
+      const sid = r.dataset.shSid, xh=document.getElementById(`sxh-${sid}`), rd=document.getElementById(`srd-${sid}`), turns=sessDispMap[sid]||[];
+      if (xh) xh.setAttribute('opacity','0');
+      if (rd && turns.length) rd.innerHTML = `<span>Turn #${turns[0].n}–#${turns[turns.length-1].n} · ${L('悬停查看时间戳与数值','Hover for timestamps & values')}</span>`;
+    };
+  });
+
+  sessBox.querySelectorAll('.sg-hit').forEach(r => {
+    r.onmouseenter = () => {
+      const sid = r.dataset.sgSid, bins = sessGapMap[sid] || [], idx = Number(r.dataset.idx), g = bins[idx];
+      if (!g) return;
+      const gsx = 36 + (idx / Math.max(1, bins.length - 1)) * (450 - 74);
+      const xh = document.getElementById(`sxh-${sid}`), rd = document.getElementById(`srd-${sid}`);
+      if (xh) { xh.setAttribute('x1', gsx); xh.setAttribute('x2', gsx); xh.setAttribute('opacity', '1'); }
+      if (rd) rd.innerHTML = g.val === null
+        ? `<strong style="color:var(--ink)">${L('轮间间隔','Turn gap')} ${escHtml(g.b)}</strong><span>${L('本会话无该间隔样本 (n=0)','No samples in bin (n=0)')}</span>`
+        : `<strong style="color:var(--ink)">${L('轮间间隔','Turn gap')} ${escHtml(g.b)}</strong><span>${L('缓存命中','Cache hit')} <strong style="color:var(--c-tx)">${g.val}%</strong> · n=${g.n}${g.n<3?L(' (低样本)',' (low n)'):''}</span>`;
+    };
+    r.onmouseleave = () => {
+      const sid = r.dataset.sgSid, xh = document.getElementById(`sxh-${sid}`), rd = document.getElementById(`srd-${sid}`);
+      if (xh) xh.setAttribute('opacity', '0');
+      if (rd) rd.innerHTML = `<span>${L('本会话轮间间隔 × 缓存命中趋势（悬停看各区间样本数 n）','Session turn-gap × cache hit curve (hover for sample counts)')}</span>`;
+    };
+  });
 }
 
 const Q_TIPS_ZH = {
@@ -8921,44 +9156,10 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   document.querySelectorAll('[data-tl]').forEach(el => el.onclick = () => { ST.visTps[el.dataset.tl] = !ST.visTps[el.dataset.tl]; render(); });
   document.querySelectorAll('[data-gl]').forEach(el => el.onclick = () => { ST.visGap[el.dataset.gl] = !ST.visGap[el.dataset.gl]; render(); });
   document.querySelectorAll('[data-bl]').forEach(el => el.onclick = () => { ST.visBar[el.dataset.bl] = !ST.visBar[el.dataset.bl]; render(); });
-  document.querySelectorAll('[data-sid]').forEach(el => el.onclick = () => {
-    const id = el.dataset.sid;
-    if (ST.openSids.has(id)) {
-      ST.openSids.delete(id);
-      render();
-    } else {
-      ST.openSids.add(id);
-      render();
-      if (el.dataset.rawid && el.dataset.pf && (el.dataset.trunc === '1' || !ST.fullTurnsCache[id]?.ok)) {
-        ensureFullTurns(el.dataset.pf, el.dataset.rawid, id);
-      }
-    }
-  });
-  document.querySelectorAll('[data-cid]').forEach(el => el.onclick = e => {
+  document.querySelectorAll('[data-zoom]:not([data-zoom="sess"])').forEach(el => el.onclick = e => {
     e.stopPropagation();
-    const id = el.dataset.cid;
-    if (ST.openChildIds.has(id)) {
-      ST.openChildIds.delete(id);
-      render();
-    } else {
-      ST.openChildIds.add(id);
-      render();
-      if (el.dataset.rawid && el.dataset.pf && (el.dataset.trunc === '1' || !ST.fullTurnsCache[id]?.ok)) {
-        ensureFullTurns(el.dataset.pf, el.dataset.rawid, id);
-      }
-    }
+    openChartZoomModal(el.dataset.zoom);
   });
-  document.querySelectorAll('[data-zoom]').forEach(el => el.onclick = e => {
-    e.stopPropagation();
-    const spec = el.dataset.zoom === 'sess' ? { kind: 'sess', sid: el.dataset.zoomSid } : el.dataset.zoom;
-    openChartZoomModal(spec);
-  });
-  document.querySelectorAll('[data-spage]').forEach(el => el.onclick = () => { ST.sessPage = Math.max(1, Number(el.dataset.spage) || 1); render(); });
-  document.querySelectorAll('[data-cpage-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.childPage[el.dataset.cpageSid] = Math.max(1, Number(el.dataset.page) || 1); render(); });
-  document.querySelectorAll('[data-tpage-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.turnPage[el.dataset.tpageSid] = Math.max(1, Number(el.dataset.page) || 1); render(); });
-  document.querySelectorAll('[data-ctpage-cid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.childTurnPage[el.dataset.ctpageCid] = Math.max(1, Number(el.dataset.page) || 1); render(); });
-  document.querySelectorAll('[data-ssub-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.sessSub[el.dataset.ssubSid] = el.dataset.mode; render(); });
-  document.querySelectorAll('[data-sscope-sid]').forEach(el => el.onclick = e => { e.stopPropagation(); ST.sessScope[el.dataset.sscopeSid] = el.dataset.scope; delete ST.turnPage[el.dataset.sscopeSid]; render(); });
 
   const qPop = document.getElementById('global-qpop'), actTip = document.getElementById('act-ftip');
   const qToSec = { tps:'tps', mod:'mod', gap:'gap', sess:'sess', act:'cache', bar:'gap', heat:'tps', quota:'cache' };
@@ -8971,6 +9172,7 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     b.onclick = e => { e.stopPropagation(); hideFixedTip(qPop); openMetricsModal(qToSec[b.dataset.q] || null); };
   });
   document.querySelectorAll('.q-tip-host').forEach(el => {
+    if (el.closest('#sess-box')) return;
     bindMouseHoverTip(
       el,
       () => { if (el.dataset.tip) placeFixedTip(qPop, el.getBoundingClientRect(), decodeURIComponent(el.dataset.tip), true); },
@@ -9143,42 +9345,7 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     c.onmouseleave = () => { hRd.innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`; };
   });
 
-  document.querySelectorAll('.sh-hit').forEach(r => {
-    r.onmouseenter = () => {
-      const sid = r.dataset.shSid, turns = sessDispMap[sid] || [], idx = Number(r.dataset.idx), tr = turns[idx], sn = turns.length;
-      if (!tr) return;
-      const sx = sn===1?225:36+(idx/(sn-1))*(450-74), xh=document.getElementById(`sxh-${sid}`), rd=document.getElementById(`srd-${sid}`);
-      if (xh) { xh.setAttribute('x1',sx); xh.setAttribute('x2',sx); xh.setAttribute('opacity','1'); }
-      if (rd) {
-        const tsPart = tr.tsStr ? `<span style="color:var(--ink3)">${escHtml(tr.tsStr)}</span> · ` : '';
-        const anomPart = fmtTurnAnomBadges(tr);
-        rd.innerHTML = `<span class="flex items-center gap-1.5 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span>${tsPart}${L('隔','Gap')} <strong>${fmtGap(tr.gap)}</strong> · ${L('缓','Cache')} <strong style="color:var(--c-tx)">${tr.cache}%</strong> · $${tr.cpt.toFixed(2)}</span>`;
-      }
-    };
-    r.onmouseleave = () => {
-      const sid = r.dataset.shSid, xh=document.getElementById(`sxh-${sid}`), rd=document.getElementById(`srd-${sid}`), turns=sessDispMap[sid]||[];
-      if (xh) xh.setAttribute('opacity','0');
-      if (rd && turns.length) rd.innerHTML = `<span>Turn #${turns[0].n}–#${turns[turns.length-1].n} · ${L('悬停查看时间戳与数值','Hover for timestamps & values')}</span>`;
-    };
-  });
-
-  document.querySelectorAll('.sg-hit').forEach(r => {
-    r.onmouseenter = () => {
-      const sid = r.dataset.sgSid, bins = sessGapMap[sid] || [], idx = Number(r.dataset.idx), g = bins[idx];
-      if (!g) return;
-      const gsx = 36 + (idx / Math.max(1, bins.length - 1)) * (450 - 74);
-      const xh = document.getElementById(`sxh-${sid}`), rd = document.getElementById(`srd-${sid}`);
-      if (xh) { xh.setAttribute('x1', gsx); xh.setAttribute('x2', gsx); xh.setAttribute('opacity', '1'); }
-      if (rd) rd.innerHTML = g.val === null
-        ? `<strong style="color:var(--ink)">${L('轮间间隔','Turn gap')} ${escHtml(g.b)}</strong><span>${L('本会话无该间隔样本 (n=0)','No samples in bin (n=0)')}</span>`
-        : `<strong style="color:var(--ink)">${L('轮间间隔','Turn gap')} ${escHtml(g.b)}</strong><span>${L('缓存命中','Cache hit')} <strong style="color:var(--c-tx)">${g.val}%</strong> · n=${g.n}${g.n<3?L(' (低样本)',' (low n)'):''}</span>`;
-    };
-    r.onmouseleave = () => {
-      const sid = r.dataset.sgSid, xh = document.getElementById(`sxh-${sid}`), rd = document.getElementById(`srd-${sid}`);
-      if (xh) xh.setAttribute('opacity', '0');
-      if (rd) rd.innerHTML = `<span>${L('本会话轮间间隔 × 缓存命中趋势（悬停看各区间样本数 n）','Session turn-gap × cache hit curve (hover for sample counts)')}</span>`;
-    };
-  });
+  wireSessionsSection(sessDispMap, sessGapMap);
 }
 
 function togglePf(pf) { const p = snapScopeState(); ST.pf = ST.pf===pf?'all':pf; ST.mod=null; ST.modPf=null; ST.sessPage=1; updateScopeAndRender(p); }

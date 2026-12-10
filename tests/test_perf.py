@@ -401,6 +401,70 @@ class TestBackendPerformance(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_session_turns_lru_cache_and_fit_reuse(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+
+            # Create two small Codex sessions (<10 turns each -> triggers 30d model-fit fallback)
+            sids = [
+                "00000000-0000-0000-0000-111111111111",
+                "00000000-0000-0000-0000-222222222222",
+            ]
+            for idx, sid in enumerate(sids):
+                lines = [
+                    {"timestamp": _iso(now - 300 + idx * 10), "type": "session_meta", "payload": {"id": sid}},
+                    {"timestamp": _iso(now - 299 + idx * 10), "type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "low"}},
+                    {
+                        "timestamp": _iso(now - 290 + idx * 10),
+                        "type": "token_usage_record",
+                        "payload": {
+                            "response_id": f"r_{idx}_1",
+                            "usage": {"input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 180, "reasoning_output_tokens": 20},
+                        },
+                    },
+                ]
+                (sess_dir / f"rollout-{idx}-{sid}.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8"
+                )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            ctx = ConfluoContext(store=store, demo=False)
+
+            # First call populates LRU bytes cache & platform model-fit cache
+            b1 = ctx.get_session_turns_bytes("Codex", sids[0])
+            d1 = json.loads(b1.decode("utf-8"))
+            self.assertTrue(d1["ok"])
+            self.assertEqual(d1["totalTurns"], 1)
+
+            # Second call hits _turns_cache directly (identical bytes object, 0 SQLite query)
+            with mock.patch("agent_confluo.server.get_session_all_turns", side_effect=AssertionError("should hit turns LRU")):
+                b1_hit = ctx.get_session_turns_bytes("Codex", sids[0])
+            self.assertIs(b1, b1_hit)
+
+            # Second small session on the same platform/model reuses cached fit (no extra 30d scan)
+            self.assertIn("Codex", ctx._model_fit_cache)
+            self.assertGreaterEqual(len(ctx._model_fit_cache["Codex"]), 1)
+            b2 = ctx.get_session_turns_bytes("Codex", sids[1])
+            self.assertEqual(json.loads(b2.decode("utf-8"))["totalTurns"], 1)
+
+            # Refreshing logs invalidates both turns LRU and model-fit cache cleanly
+            ctx.refresh_logs()
+            self.assertEqual(len(ctx._turns_cache), 0)
+            self.assertEqual(ctx._turns_cache_bytes, 0)
+            self.assertEqual(len(ctx._model_fit_cache), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
