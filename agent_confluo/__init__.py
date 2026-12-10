@@ -1,4 +1,4 @@
 """Agent Confluo — local-first, read-only multi-agent telemetry dashboard."""
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __app_name__ = "Agent Confluo"
