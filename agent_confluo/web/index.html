@@ -57,6 +57,7 @@
       transition: all 120ms;
       white-space: nowrap;
       flex-shrink: 0;
+      touch-action: manipulation;
     }
     #app .pill-b:hover { color: var(--ink); }
     #app .pill-b.active {
@@ -105,6 +106,7 @@
       #quota-content > div:first-child > div:last-child { flex-shrink: 1 !important; min-width: 0; max-width: 100%; }
       #quota-content .pill-grp { flex-wrap: wrap; max-width: 100%; }
       #quota-content .p-lbl { white-space: normal; line-height: 1.35; }
+      #sync-quota-btn { padding: 4px 9px; }
       #mod-card > div:first-child { flex-wrap: wrap; row-gap: 4px; }
       #mod-card > div:first-child > div:last-child { flex-shrink: 1 !important; min-width: 0; max-width: 100%; }
       #mod-subtitle { white-space: normal; line-height: 1.35; }
@@ -237,6 +239,7 @@
       position: relative;
       flex-shrink: 0;
       transition: color 120ms, background 120ms;
+      touch-action: manipulation;
     }
     #app .q-badge:hover { color: var(--ink); background: var(--hov); }
 
@@ -1262,15 +1265,17 @@
       opacity: 0.72;
       transition: opacity 0.35s ease, filter 0.35s ease;
     }
-    #app.tex-star .card:hover .art-mid-slot .art-motif-svg {
-      opacity: 1;
-      filter: drop-shadow(0 0 6px rgba(242, 201, 107, 0.48));
-    }
     #app.tex-star .art-edge-trim {
       opacity: 0.62;
       transition: opacity 0.35s ease;
     }
-    #app.tex-star .card:hover .art-edge-trim { opacity: 0.96; }
+    @media (hover: hover) and (pointer: fine) {
+      #app.tex-star .card:hover .art-mid-slot .art-motif-svg {
+        opacity: 1;
+        filter: drop-shadow(0 0 6px rgba(242, 201, 107, 0.48));
+      }
+      #app.tex-star .card:hover .art-edge-trim { opacity: 0.96; }
+    }
     /* Chinese Aesthetics (国风 CN1-CN8): strictly GPU-composited (transform + opacity ONLY, 0 Layout) */
     .cn-foil {
       position: absolute;
@@ -2551,7 +2556,7 @@ const ST = {
   tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw,
   rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
-  quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:0,
+  quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:0,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
   connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, lastCheckTs:0, lastCheckScanMs:null, extThemesDir:'', extThemeCount:0,
   openSids:new Set(), sessSub:{}, sessScope:{},
@@ -2642,7 +2647,9 @@ const _EXACT_EN = {
   '被动快照：Claude Code 官方 statusLine 本地落盘（零网络）': 'Passive local snapshot: Claude Code statusLine (zero network)',
   '实时直读：本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求）': 'Local disk read: native rate_limits from ~/.codex/sessions JSONL (zero network)',
   '需安装官方 agy CLI 才能同步 AGY 额度': 'Install official agy CLI to sync AGY quota',
-  '本地服务连接失败': 'Local server unreachable'
+  '本地服务连接失败': 'Local server unreachable',
+  '云端登录态已过期，请点击上方重新验证': 'Cloud session expired — tap Sign in above',
+  '云端快照刷新失败，请稍后重试': 'Cloud snapshot refresh failed — please try again'
 };
 function trDyn(val) {
   const s = String(val ?? '');
@@ -5389,6 +5396,7 @@ function getAgyQuotaAgeSec(data) {
 
 const _SNAP_MEM_CACHE_MAX = 24;
 const _snapMemCache = new Map();
+let _snapCacheEpoch = 0;
 let _cloudBundlePromise = null;
 let _cloudBundleRev = null;
 let _didRegisterCloudSw = false;
@@ -5522,6 +5530,7 @@ function _currentScopeKey() {
 }
 
 function invalidateSnapshotMemCache() {
+  _snapCacheEpoch++;
   _snapMemCache.clear();
   _cloudBundleRev = null;
 }
@@ -5531,6 +5540,7 @@ async function prefetchCloudBundle(force = false, applyCurrent = false) {
   const revTag = `${ST.lastRev || ''}|${ST.cloudSyncedAt || 0}`;
   if (!force && _cloudBundleRev === revTag) return true;
   if (_cloudBundlePromise) return _cloudBundlePromise;
+  const bundleEpoch = _snapCacheEpoch;
   _cloudBundlePromise = (async () => {
     try {
       const resp = await fetch('/api/cloud/bundle', { cache: 'no-store', redirect: 'manual' });
@@ -5542,6 +5552,7 @@ async function prefetchCloudBundle(force = false, applyCurrent = false) {
       }
       if (!resp.ok) return false;
       const payload = await resp.json();
+      if (bundleEpoch !== _snapCacheEpoch) return false;
       if (payload && payload.ok && payload.slices && typeof payload.slices === 'object') {
         ST.authExpired = false;
         ST.connectionError = false;
@@ -7135,9 +7146,27 @@ function openChartZoomModal(spec) {
 async function syncQuotas(force = true) {
   if (ST.quotaSyncing) return;
   if (ST.isCloud) {
-    ST.quotaStatusNote = L('云端只读快照 · 主机在线每 15m 自动更新额度', 'Cloud read-only snapshot · quotas auto-sync every 15m when host is online');
+    ST.quotaSyncing = true;
+    ST.quotaStatusNote = '';
+    render();
     invalidateSnapshotMemCache();
-    await fetchSnapshot({ bypassCache: true });
+    try {
+      const res = await fetchSnapshot({ bypassCache: true });
+      if (res && res.ok) {
+        const now = new Date();
+        ST.cloudQuotaRefreshedAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+        ST.quotaStatusNote = '';
+      } else if (res && res.authExpired) {
+        ST.quotaStatusNote = '云端登录态已过期，请点击上方重新验证';
+      } else if (!res || !res.aborted) {
+        ST.quotaStatusNote = '云端快照刷新失败，请稍后重试';
+      }
+    } catch (_) {
+      ST.quotaStatusNote = '云端快照刷新失败，请稍后重试';
+    } finally {
+      ST.quotaSyncing = false;
+      render();
+    }
     return;
   }
   ST.quotaSyncing = true;
@@ -7409,11 +7438,25 @@ function render(opts = {}) {
   } else {
     qStrip.classList.remove('hidden');
     const qColsCls = `q-cols-${Math.min(4, quotaCols.length)}`;
-    const qSyncStatus = ST.quotaSyncing
-      ? L('正在同步订阅额度…', 'Syncing subscription quotas…')
-      : ST.quotaStatusNote
-      ? `${escHtml(trDyn(ST.quotaStatusNote))} · ${L('仅额度冷却', 'Quota cooldown only')}`
-      : L(`额度同步 ${escHtml(trDyn(ST.quotaSyncTime))} · 仅额度独立冷却（下方日志 3s 实时）`, `Quota sync: ${escHtml(trDyn(ST.quotaSyncTime))} · Cooldown applies to quotas only (logs refresh every 3s)`);
+    const qSyncStatus = ST.isCloud
+      ? (ST.quotaSyncing
+        ? L('正在刷新云端快照…', 'Refreshing cloud snapshot…')
+        : ST.quotaStatusNote
+        ? escHtml(trDyn(ST.quotaStatusNote))
+        : ST.cloudQuotaRefreshedAt
+        ? L(`已刷新云端 (${escHtml(ST.cloudQuotaRefreshedAt)}) · 主机在线每 15m 自动更新额度`, `Cloud refreshed (${escHtml(ST.cloudQuotaRefreshedAt)}) · host auto-syncs quotas every 15m`)
+        : L('云端只读快照 · 主机在线每 15m 自动更新额度', 'Cloud read-only snapshot · host auto-syncs quotas every 15m'))
+      : (ST.quotaSyncing
+        ? L('正在同步订阅额度…', 'Syncing subscription quotas…')
+        : ST.quotaStatusNote
+        ? `${escHtml(trDyn(ST.quotaStatusNote))} · ${L('仅额度冷却', 'Quota cooldown only')}`
+        : L(`额度同步 ${escHtml(trDyn(ST.quotaSyncTime))} · 仅额度独立冷却（下方日志 3s 实时）`, `Quota sync: ${escHtml(trDyn(ST.quotaSyncTime))} · Cooldown applies to quotas only (logs refresh every 3s)`));
+    const syncBtnTip = ST.isCloud
+      ? L('<strong>刷新云端最新订阅额度快照</strong><div>• 直接从云端重新拉取主机最近一次推送的快照（跳过本地缓存）。<br/>• <strong>云端只读</strong>：无法在云端直接执行本机 CLI，主机在线时每 15m 自动同步并推送额度。</div>', '<strong>Refresh Latest Cloud Quota Snapshot</strong><div>• Fetches the latest host-pushed snapshot directly from the cloud (bypassing cache).<br/>• <strong>Cloud Read-Only</strong>: Local CLIs cannot run from the cloud; your online host auto-syncs quotas every 15m.</div>')
+      : L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：需先下载安装官方 <code>agy</code> CLI，调用 <code>agy usage --json</code> 获取准确余量<br/>• <strong>Codex / Claude Code</strong>：重扫本地最新日志快照（零网络请求）</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires installing the official <code>agy</code> CLI)<br/>• <strong>Codex / Claude Code</strong>: Rescans local disk snapshots (zero network calls)</div>');
+    const syncBtnLabel = ST.isCloud
+      ? (ST.quotaSyncing ? L('刷新中…', 'Refreshing…') : L('↻ 刷新云端', '↻ Refresh Cloud'))
+      : (ST.quotaSyncing ? L('同步中…', 'Syncing…') : L('↻ 同步额度', '↻ Sync Quota'));
     document.getElementById('quota-content').innerHTML = `
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 shrink-0">
@@ -7421,12 +7464,12 @@ function render(opts = {}) {
           <span class="q-badge" data-q="quota">?</span>
         </div>
         <div id="quota-mid-slot" class="art-mid-slot mid-xl"></div>
-        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           <span class="p-lbl">${qSyncStatus}</span>
-          <div class="pill-grp">
-            ${QUOTA_POLICIES.map(p => { const pl = isEn() ? p.labelEn : p.label; const pt = isEn() ? p.tipEn : p.tip; return `<button data-qpol="${p.id}" data-tip="${encodeURIComponent(`<strong>${L('同步策略','Sync Policy')} · ${escHtml(pl)}</strong><div>${escHtml(pt)}</div>`)}" class="qpol-b q-tip-host pill-b ${ST.quotaPolicy===p.id?'active':''}" style="padding:1.5px 6px;font-size:11px;">${escHtml(pl)}</button>`; }).join('')}
-          </div>
-          <button id="sync-quota-btn" data-tip="${encodeURIComponent(L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：需先下载安装官方 <code>agy</code> CLI，调用 <code>agy usage --json</code> 获取准确余量<br/>• <strong>Codex / Claude Code</strong>：重扫本地最新日志快照（零网络请求）</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires installing the official <code>agy</code> CLI)<br/>• <strong>Codex / Claude Code</strong>: Rescans local disk snapshots (zero network calls)</div>'))}" class="q-tip-host pill-b" style="background:var(--pill-bg);color:var(--ink);">${ST.quotaSyncing?L('同步中…','Syncing…'):L('↻ 同步额度','↻ Sync Quota')}</button>
+          ${ST.isCloud ? '' : `<div class="pill-grp">
+            ${QUOTA_POLICIES.map(p => { const pl = isEn() ? p.labelEn : p.label; const pt = isEn() ? p.tipEn : p.tip; return `<button type="button" data-qpol="${p.id}" data-tip="${encodeURIComponent(`<strong>${L('同步策略','Sync Policy')} · ${escHtml(pl)}</strong><div>${escHtml(pt)}</div>`)}" class="qpol-b q-tip-host pill-b ${ST.quotaPolicy===p.id?'active':''}" style="padding:1.5px 6px;font-size:11px;">${escHtml(pl)}</button>`; }).join('')}
+          </div>`}
+          <button id="sync-quota-btn" type="button" data-tip="${encodeURIComponent(syncBtnTip)}" class="q-tip-host pill-b" style="background:var(--pill-bg);color:var(--ink);${ST.quotaSyncing?'opacity:0.72;':''}" ${ST.quotaSyncing?'disabled':''}>${syncBtnLabel}</button>
         </div>
       </div>
       <div class="quota-grid ${qColsCls}">
@@ -8746,6 +8789,15 @@ function placeFixedTip(el, anchorRect, htmlStr, preferAbove = false) {
   el.style.top = `${Math.round(top)}px`;
 }
 function hideFixedTip(el) { if (el) el.classList.remove('show'); }
+function bindMouseHoverTip(el, onEnter, onLeave) {
+  if (!el) return;
+  if (el._qTipEnter) el.removeEventListener('pointerenter', el._qTipEnter);
+  if (el._qTipLeave) el.removeEventListener('pointerleave', el._qTipLeave);
+  el._qTipEnter = onEnter ? (e => { if (e && e.pointerType === 'mouse') onEnter(e); }) : null;
+  el._qTipLeave = onLeave ? (e => { if (e && e.pointerType === 'mouse') onLeave(e); }) : null;
+  if (el._qTipEnter) el.addEventListener('pointerenter', el._qTipEnter);
+  if (el._qTipLeave) el.addEventListener('pointerleave', el._qTipLeave);
+}
 
 async function updateScopeAndRender(prevState = null) {
   if (ST.serverConnected) {
@@ -8864,21 +8916,26 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   const qPop = document.getElementById('global-qpop'), actTip = document.getElementById('act-ftip');
   const qToSec = { tps:'tps', mod:'mod', gap:'gap', sess:'sess', act:'cache', bar:'gap', heat:'tps', quota:'cache' };
   document.querySelectorAll('.q-badge[data-q]').forEach(b => {
-    b.onmouseenter = () => placeFixedTip(qPop, b.getBoundingClientRect(), getQTip(b.dataset.q) + `<div style="color:var(--c-tx);margin-top:4px;font-size:10.5px;">${L('点击 ? 打开完整指标口径说明卡片 →','Click ? to open full methodology guide →')}</div>`, false);
-    b.onmouseleave = () => hideFixedTip(qPop);
+    bindMouseHoverTip(
+      b,
+      () => placeFixedTip(qPop, b.getBoundingClientRect(), getQTip(b.dataset.q) + `<div style="color:var(--c-tx);margin-top:4px;font-size:10.5px;">${L('点击 ? 打开完整指标口径说明卡片 →','Click ? to open full methodology guide →')}</div>`, false),
+      () => hideFixedTip(qPop)
+    );
     b.onclick = e => { e.stopPropagation(); hideFixedTip(qPop); openMetricsModal(qToSec[b.dataset.q] || null); };
   });
   document.querySelectorAll('.q-tip-host').forEach(el => {
-    if (!el.dataset.tip) return;
-    el.onmouseenter = () => placeFixedTip(qPop, el.getBoundingClientRect(), decodeURIComponent(el.dataset.tip), true);
-    el.onmouseleave = () => hideFixedTip(qPop);
+    bindMouseHoverTip(
+      el,
+      () => { if (el.dataset.tip) placeFixedTip(qPop, el.getBoundingClientRect(), decodeURIComponent(el.dataset.tip), true); },
+      () => hideFixedTip(qPop)
+    );
   });
 
   const actSvg = document.getElementById('act-svg'), actRd = document.getElementById('act-readout');
   if (actSvg && actRd) {
     actSvg.style.cursor = 'pointer';
     actSvg.onclick = () => openChartZoomModal('act');
-    actSvg.querySelectorAll('.act-cell').forEach(el => el.onmouseenter = () => {
+    actSvg.querySelectorAll('.act-cell').forEach(el => bindMouseHoverTip(el, () => {
       const i = Number(el.dataset.ai), d = actDays[i], v = actVals[i];
       const lblEsc = escHtml(trDyn(d.lbl));
       const txt = v > 0
@@ -8886,19 +8943,19 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
         : `<strong style="color:var(--ink)">${lblEsc}</strong> · ${L('当日无活动','No activity')}`;
       actRd.innerHTML = txt;
       placeFixedTip(actTip, el.getBoundingClientRect(), txt, true);
-    });
-    actSvg.querySelectorAll('.act-wk').forEach(el => el.onmouseenter = () => {
+    }, null));
+    actSvg.querySelectorAll('.act-wk').forEach(el => bindMouseHoverTip(el, () => {
       const wk = weeklySums[Number(el.dataset.wi)];
       const sLbl = trDyn(wk.start), eLbl = trDyn(wk.end);
       const rangeStr = sLbl === eLbl ? sLbl : `${sLbl}–${eLbl}`;
       const txt = `<strong style="color:var(--ink)">${L(`第 ${wk.w+1} 周`, `Week ${wk.w+1}`)} (${escHtml(rangeStr)})</strong> · <strong style="color:var(--ink)">${fmtTokM(wk.tot)}</strong>`;
       actRd.innerHTML = txt;
       placeFixedTip(actTip, el.getBoundingClientRect(), txt, true);
-    });
+    }, null));
     const actXh = document.getElementById('act-xh'), actDot = document.getElementById('act-dot');
     let runC = 0; const cumArr = weeklySums.map(wk => { runC += wk.tot; return { ...wk, cum:+runC.toFixed(3) }; });
     const cMax = Math.max(runC, 1) * 1.08;
-    actSvg.querySelectorAll('.act-cum').forEach(el => el.onmouseenter = () => {
+    actSvg.querySelectorAll('.act-cum').forEach(el => bindMouseHoverTip(el, () => {
       const i = Number(el.dataset.ci), wk = cumArr[i];
       const cx = 40 + (i/51)*(924-50), cy = 6 + (96-24) - (wk.cum/cMax)*(96-24);
       if (actXh) { actXh.setAttribute('x1', cx); actXh.setAttribute('x2', cx); actXh.setAttribute('opacity', '1'); }
@@ -8906,27 +8963,30 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
       const txt = `<strong style="color:var(--ink)">${L('截至','Through')} ${escHtml(trDyn(wk.end))}</strong> · ${L('累计','Total')} <strong style="color:var(--ink)">${fmtTokM(wk.cum)}</strong> <span style="color:var(--ink3)">(+${fmtTokM(wk.tot)})</span>`;
       actRd.innerHTML = txt;
       placeFixedTip(actTip, el.getBoundingClientRect(), txt, true);
-    });
-    actSvg.onmouseleave = () => {
+    }, null));
+    bindMouseHoverTip(actSvg, null, () => {
       actRd.textContent = actDefaultReadout;
       hideFixedTip(actTip);
       if (actXh) actXh.setAttribute('opacity', '0');
       if (actDot) actDot.setAttribute('opacity', '0');
-    };
+    });
   }
 
   document.querySelectorAll('.d-arc').forEach(arc => {
     arc.onclick = () => togglePf(arc.dataset.dpf);
-    arc.onmouseenter = () => {
-      const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
-      if (!item) return;
-      document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
-      document.getElementById('dn-s').textContent = item.short;
-    };
-    arc.onmouseleave = () => {
-      document.getElementById('dn-v').textContent = dnCenterVal;
-      document.getElementById('dn-s').textContent = dnCenterSub;
-    };
+    bindMouseHoverTip(
+      arc,
+      () => {
+        const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
+        if (!item) return;
+        document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
+        document.getElementById('dn-s').textContent = item.short;
+      },
+      () => {
+        document.getElementById('dn-v').textContent = dnCenterVal;
+        document.getElementById('dn-s').textContent = dnCenterSub;
+      }
+    );
   });
 
   const mSvg=document.getElementById('m-svg'), mXh=document.getElementById('m-xh'), mTip=document.getElementById('m-tip');
