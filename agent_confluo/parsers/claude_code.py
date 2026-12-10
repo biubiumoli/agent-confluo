@@ -28,6 +28,7 @@ from .common import (
     iter_jsonl_bounded,
     parse_ts,
     safe_int,
+    scandir_safe_regular_files,
 )
 
 _CL_LARGE_LINE = 262_144
@@ -95,26 +96,22 @@ def claude_config_roots(root: Path | None = None) -> list[Path]:
 
 def discover_claude_files(root: Path | None = None) -> list[Path]:
     files: list[Path] = []
-    seen_resolved: set[str] = set()
+    seen_ids: set[tuple[int, int] | str] = set()
     for cfg_root in claude_config_roots(root):
         for sub, recursive in (("projects", True), ("transcripts", False)):
             base = cfg_root / sub
-            if not base.is_dir() or base.is_symlink():
-                continue
-            try:
-                it = base.rglob("*.jsonl") if recursive else base.glob("*.jsonl")
-                for p in it:
-                    if not is_safe_regular_file(p, root=base):
-                        continue
+            for p, st in scandir_safe_regular_files(base, (".jsonl",), recursive=recursive):
+                dedup_key: tuple[int, int] | str
+                if st.st_ino:
+                    dedup_key = (st.st_dev, st.st_ino)
+                else:
                     try:
-                        rk = str(p.resolve())
+                        dedup_key = str(p.resolve())
                     except OSError:
-                        rk = str(p)
-                    if rk not in seen_resolved:
-                        seen_resolved.add(rk)
-                        files.append(p)
-            except OSError:
-                continue
+                        dedup_key = str(p)
+                if dedup_key not in seen_ids:
+                    seen_ids.add(dedup_key)
+                    files.append(p)
     return sorted(files)
 
 

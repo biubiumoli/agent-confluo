@@ -78,6 +78,9 @@ class CallEvent:
     native_cost_usd: float | None = None
     has_native_timing: bool = False
     turn_index: int = 1
+    retry_count: int = 0
+    decode_sec: float | None = None
+    thinking_sec: float | None = None
 
     @property
     def total_input(self) -> int:

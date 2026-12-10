@@ -261,7 +261,14 @@ def build_cloud_entries(
     }
 
     base_7d = json.loads(
-        ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, mod_pf=None).decode("utf-8")
+        ctx.get_snapshot_bytes(
+            rng="7d",
+            pf="all",
+            client="all",
+            mod=None,
+            mod_pf=None,
+            include_turns=ctx.demo,
+        ).decode("utf-8")
     )
     installed = base_7d.get("installed") or {}
     active_pfs = [k for k, v in installed.items() if v and k != "T3 Code"]
@@ -277,7 +284,14 @@ def build_cloud_entries(
         nonlocal slice_count
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
         raw = json.loads(
-            ctx.get_snapshot_bytes(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf).decode("utf-8")
+            ctx.get_snapshot_bytes(
+                rng=rng,
+                pf=pf,
+                client=client,
+                mod=mod,
+                mod_pf=mod_pf,
+                include_turns=ctx.demo,
+            ).decode("utf-8")
         )
         if not include_titles:
             _redact_snapshot_titles(raw)

@@ -99,6 +99,8 @@ agent-confluo
 confluo
 ```
 
+> On slow or proxied networks, install the lightweight ~6 MB `.whl` directly from [GitHub Releases](https://github.com/biubiumoli/agent-confluo/releases/latest) (`uv tool install <release .whl URL>`) to skip cloning screenshot history and build steps. Running `confluo update` also prefers the official Release `.whl` (falling back to the release tag tarball) and verifies the installed version afterward.
+
 ### Run Instantly Without Installing
 
 Try the dashboard immediately in an isolated environment using `uvx`:

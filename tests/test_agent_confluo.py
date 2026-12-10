@@ -1459,7 +1459,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         self.assertEqual(parsed["EnvironmentVariables"]["PYTHONPATH"], "/tmp/site&packages")
         self.assertTrue(parsed["RunAtLoad"])
         self.assertTrue(parsed["KeepAlive"])
-        self.assertEqual(parsed["ProcessType"], "Background")
+        self.assertEqual(parsed["ProcessType"], "Interactive")
 
         if sys.platform == "darwin":
             with tempfile.TemporaryDirectory() as fake_home:
@@ -1727,7 +1727,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
             python_exe="/Users/demo/.local/share/uv/tools/agent-confluo/bin/python3",
         )
         self.assertEqual(uv_info["method"], "uv")
-        self.assertIn("uv tool upgrade", uv_info["rawCommand"])
+        self.assertIn("uv tool install", uv_info["rawCommand"])
 
         pipx_info = detect_install_info(
             pkg_file=Path("/Users/demo/.local/pipx/venvs/agent-confluo/lib/python3.12/site-packages/agent_confluo/updater.py"),

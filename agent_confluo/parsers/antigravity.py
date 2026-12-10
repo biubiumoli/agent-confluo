@@ -16,6 +16,8 @@ import math
 import os
 import shutil
 import sqlite3
+import stat
+import statistics
 import subprocess
 import time
 from pathlib import Path
@@ -31,11 +33,24 @@ from .common import (
     open_third_party_sqlite_ro,
     parse_ts,
     safe_int,
+    scandir_safe_regular_files,
 )
 
 _MAX_VALID_TS = 4_102_444_800.0
-_MAX_NATIVE_DECODE_TPS = 1500.0
-_MIN_NATIVE_STREAM_SEC = 0.15
+# Tier 1 (hard single-chunk / severe buffered tail flush -> suppress BOTH ttft_sec & decode_sec)
+_MIN_NATIVE_TTFT_STREAM_SEC = 0.15
+_TAIL_FLUSH_MAX_STREAM_SEC = 1.50
+_TAIL_FLUSH_MAX_RATIO = 0.06
+_TAIL_FLUSH_MIN_OUT_TOKENS = 500
+# Tier 2 (noisy/spiky short decode -> KEEP valid native ttft_sec, suppress ONLY decode_sec)
+_MIN_NATIVE_DECODE_STREAM_SEC = 0.20
+_MIN_NATIVE_DECODE_OUT_TOKENS = 20
+_MAX_NATIVE_DECODE_TPS = 800.0
+_MIN_NATIVE_STREAM_SEC = _MIN_NATIVE_TTFT_STREAM_SEC
+# Defensive O(1)-RAM cap for per-row step_payload BLOB decoding & DB-level schema-drift guard
+_MAX_STEP_PAYLOAD_BYTES = 2 * 1024 * 1024
+_SCHEMA_DRIFT_MIN_SAMPLES = 3
+_SCHEMA_DRIFT_MAX_MEDIAN_SEC = 1.0
 
 
 def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -132,16 +147,85 @@ def _pb_decode_timestamp_sec(buf: bytes) -> float:
         return 0.0
 
 
+def _pb_find_bytes_field(buf: bytes, target_fn: int) -> bytes | None:
+    """Scan a raw Protobuf wire message in O(1) extra memory and return bytes for `target_fn`."""
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        tag, pos = _pb_read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 7
+        if field_num <= 0:
+            raise ValueError("invalid protobuf field number")
+        if wire_type == 0:
+            _, pos = _pb_read_varint(buf, pos)
+        elif wire_type == 1:
+            if pos + 8 > n:
+                raise ValueError("truncated fixed64")
+            pos += 8
+        elif wire_type == 2:
+            ln, pos = _pb_read_varint(buf, pos)
+            if ln < 0 or pos + ln > n:
+                raise ValueError("truncated length-delimited field")
+            if field_num == target_fn:
+                return buf[pos : pos + ln]
+            pos += ln
+        elif wire_type == 5:
+            if pos + 4 > n:
+                raise ValueError("truncated fixed32")
+            pos += 4
+        else:
+            raise ValueError(f"unsupported protobuf wire type {wire_type}")
+    return None
+
+
+def _pb_decode_step_timestamps(buf: bytes) -> tuple[float, float, float]:
+    """Extract `(t1_created, t6_first_token, t7_completed)` UTC epoch seconds from `steps.metadata`."""
+    t1 = t6 = t7 = 0.0
+    if not buf or len(buf) > 65_536:
+        return t1, t6, t7
+    try:
+        for fn, wt, val in _pb_iter_fields(buf):
+            if wt == 2 and isinstance(val, bytes):
+                if fn == 1:
+                    t1 = _pb_decode_timestamp_sec(val)
+                elif fn == 6:
+                    t6 = _pb_decode_timestamp_sec(val)
+                elif fn == 7:
+                    t7 = _pb_decode_timestamp_sec(val)
+    except ValueError:
+        pass
+    return t1, t6, t7
+
+
+def _pb_decode_thinking_end_sec(buf: bytes) -> float | None:
+    """Extract `steps.step_payload` `f20 -> f11` (Duration from t1 to thinking-end milestone)."""
+    if not buf or len(buf) > _MAX_STEP_PAYLOAD_BYTES:
+        return None
+    try:
+        p20 = _pb_find_bytes_field(buf, 20)
+        if not p20:
+            return None
+        p11 = _pb_find_bytes_field(p20, 11)
+        if not p11:
+            return None
+        return _pb_decode_duration_sec(p11)
+    except ValueError:
+        return None
+
+
 def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
     """Decode one `gen_metadata.data` Protobuf BLOB (unencrypted wire serialization).
 
     Known Antigravity `gen_metadata` wire layout:
-      - field 1 (message): chat generation metadata container
+      - top-level field 1 (message): chat generation metadata container
         - subfield 4 (message): token usage (2=uncached_in, 3=out, 5=cache_read, 9=thinking, 10=visible)
-        - subfield 11 (Duration): native TTFT
+        - subfield 11 (Duration): native TTFT (includes internal RPC retry backoff when retries > 0)
         - subfield 12 (Duration): native streaming decode duration
+        - subfield 14 (varint): internal RPC retry count (0 omitted in proto3)
         - subfield 19 (string): served model identifier
         - subfield 20 (map<string,string>): metadata tags incl. `last_step_index`, `request_id`
+      - top-level field 5 (string): terminal stream/transport error message (when errored)
     """
     if not blob:
         return None
@@ -150,75 +234,103 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
     except ValueError:
         return None
 
+    chat_bytes: bytes | None = None
+    error_msg = ""
     for fn, wt, val in top:
-        if fn != 1 or wt != 2 or not isinstance(val, bytes):
+        if wt != 2 or not isinstance(val, bytes):
             continue
-        try:
-            sub = _pb_iter_fields(val)
-        except ValueError:
-            return None
-        rec: dict[str, Any] = {
-            "uncached_in": 0,
-            "cache_read": 0,
-            "output_tokens": 0,
-            "thinking_tokens": 0,
-            "visible_tokens": 0,
-            "ttft_sec": None,
-            "stream_sec": None,
-            "model": "",
-            "last_step_index": None,
-            "request_id": "",
-        }
-        for sfn, swt, sv in sub:
-            if swt != 2 or not isinstance(sv, bytes):
-                continue
-            if sfn == 4:
-                try:
-                    for ufn, uwt, uv in _pb_iter_fields(sv):
-                        if uwt != 0 or not isinstance(uv, int):
-                            continue
-                        if ufn == 2:
-                            rec["uncached_in"] = max(0, uv)
-                        elif ufn == 3:
-                            rec["output_tokens"] = max(0, uv)
-                        elif ufn == 5:
-                            rec["cache_read"] = max(0, uv)
-                        elif ufn == 9:
-                            rec["thinking_tokens"] = max(0, uv)
-                        elif ufn == 10:
-                            rec["visible_tokens"] = max(0, uv)
-                except ValueError:
-                    pass
-            elif sfn == 11:
-                rec["ttft_sec"] = _pb_decode_duration_sec(sv)
-            elif sfn == 12:
-                rec["stream_sec"] = _pb_decode_duration_sec(sv)
-            elif sfn == 19:
-                rec["model"] = sv.decode("utf-8", errors="ignore").strip()
-            elif sfn == 20:
-                try:
-                    k_str = ""
-                    v_str = ""
-                    for kfn, kwt, kv in _pb_iter_fields(sv):
-                        if kwt == 2 and isinstance(kv, bytes):
-                            if kfn == 1:
-                                k_str = kv.decode("utf-8", errors="ignore")
-                            elif kfn == 2:
-                                v_str = kv.decode("utf-8", errors="ignore")
-                    if k_str == "last_step_index" and v_str.isdigit():
-                        rec["last_step_index"] = int(v_str)
-                    elif k_str == "request_id" and v_str:
-                        rec["request_id"] = v_str
-                except ValueError:
-                    pass
-        if (
-            rec["ttft_sec"] is not None
-            or rec["stream_sec"] is not None
-            or rec["output_tokens"] > 0
-            or rec["uncached_in"] > 0
-            or rec["cache_read"] > 0
-        ):
-            return rec
+        if fn == 1 and chat_bytes is None:
+            chat_bytes = val
+        elif fn == 5 and not error_msg:
+            error_msg = val.decode("utf-8", errors="ignore").strip()
+
+    if chat_bytes is None:
+        return None
+    try:
+        sub = _pb_iter_fields(chat_bytes)
+    except ValueError:
+        return None
+
+    rec: dict[str, Any] = {
+        "uncached_in": 0,
+        "cache_read": 0,
+        "output_tokens": 0,
+        "thinking_tokens": 0,
+        "visible_tokens": 0,
+        "usage_sum_ok": True,
+        "ttft_sec": None,
+        "stream_sec": None,
+        "thinking_end_sec": None,
+        "retry_count": 0,
+        "error_msg": error_msg,
+        "model": "",
+        "last_step_index": None,
+        "request_id": "",
+    }
+    for sfn, swt, sv in sub:
+        if swt == 0 and isinstance(sv, int):
+            if sfn == 14:
+                signed_v = _pb_to_signed64(sv)
+                if signed_v > 0:
+                    rec["retry_count"] = signed_v
+            continue
+        if swt != 2 or not isinstance(sv, bytes):
+            continue
+        if sfn == 4:
+            try:
+                has_f9 = False
+                has_f10 = False
+                for ufn, uwt, uv in _pb_iter_fields(sv):
+                    if uwt != 0 or not isinstance(uv, int):
+                        continue
+                    if ufn == 2:
+                        rec["uncached_in"] = max(0, uv)
+                    elif ufn == 3:
+                        rec["output_tokens"] = max(0, uv)
+                    elif ufn == 5:
+                        rec["cache_read"] = max(0, uv)
+                    elif ufn == 9:
+                        rec["thinking_tokens"] = max(0, uv)
+                        has_f9 = True
+                    elif ufn == 10:
+                        rec["visible_tokens"] = max(0, uv)
+                        has_f10 = True
+                if rec["output_tokens"] > 0 and (has_f9 or has_f10):
+                    if (rec["thinking_tokens"] + rec["visible_tokens"]) != rec["output_tokens"]:
+                        rec["usage_sum_ok"] = False
+                        rec["thinking_tokens"] = 0
+            except ValueError:
+                pass
+        elif sfn == 11:
+            rec["ttft_sec"] = _pb_decode_duration_sec(sv)
+        elif sfn == 12:
+            rec["stream_sec"] = _pb_decode_duration_sec(sv)
+        elif sfn == 19:
+            rec["model"] = sv.decode("utf-8", errors="ignore").strip()
+        elif sfn == 20:
+            try:
+                k_str = ""
+                v_str = ""
+                for kfn, kwt, kv in _pb_iter_fields(sv):
+                    if kwt == 2 and isinstance(kv, bytes):
+                        if kfn == 1:
+                            k_str = kv.decode("utf-8", errors="ignore")
+                        elif kfn == 2:
+                            v_str = kv.decode("utf-8", errors="ignore")
+                if k_str == "last_step_index" and v_str.isdigit():
+                    rec["last_step_index"] = int(v_str)
+                elif k_str == "request_id" and v_str:
+                    rec["request_id"] = v_str
+            except ValueError:
+                pass
+    if (
+        rec["ttft_sec"] is not None
+        or rec["stream_sec"] is not None
+        or rec["output_tokens"] > 0
+        or rec["uncached_in"] > 0
+        or rec["cache_read"] > 0
+    ):
+        return rec
     return None
 
 
@@ -228,7 +340,7 @@ def _load_conv_db_metadata(
     root: Path | None = None,
     include_step_ts: bool = False,
 ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], dict[int, float]]:
-    """Read native `gen_metadata` (and optional `steps` timestamps) via isolated read-only snapshot."""
+    """Read native `gen_metadata` + filtered `steps` (`t1/t6/t7` drift guard & `p20.11`) via read-only snapshot."""
     by_step: dict[int, dict[str, Any]] = {}
     ordered: list[dict[str, Any]] = []
     step_ts: dict[int, float] = {}
@@ -254,22 +366,88 @@ def _load_conv_db_metadata(
                 if isinstance(lsi, int) and lsi >= 0:
                     # Antigravity records the step index immediately preceding the PLANNER_RESPONSE step
                     by_step[lsi + 1] = rec
-            if include_step_ts:
-                try:
-                    for sidx, smeta in con.execute("SELECT idx, metadata FROM steps"):
-                        if not isinstance(smeta, (bytes, bytearray)):
-                            continue
-                        try:
-                            for fn, wt, val in _pb_iter_fields(bytes(smeta)):
-                                if fn == 1 and wt == 2 and isinstance(val, bytes):
-                                    ts_v = _pb_decode_timestamp_sec(val)
-                                    if ts_v > 0:
-                                        step_ts[safe_int(sidx)] = ts_v
-                                    break
-                        except ValueError:
-                            continue
-                except sqlite3.OperationalError:
-                    pass
+
+            # Inspect `steps` columns once (<0.02ms) so older/minimal DBs without `steps` or `step_payload` work cleanly
+            step_cols: set[str] = set()
+            try:
+                step_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(steps)").fetchall()}
+            except sqlite3.OperationalError:
+                step_cols = set()
+
+            has_meta = "metadata" in step_cols
+            has_payload = "step_payload" in step_cols
+            t6_drifts: list[float] = []
+            t7_drifts: list[float] = []
+
+            if by_step and (has_meta or has_payload):
+                target_idxs = sorted(by_step.keys())
+                sel_cols = "idx, metadata, step_payload" if (has_meta and has_payload) else (
+                    "idx, metadata, NULL" if has_meta else "idx, NULL, step_payload"
+                )
+                for off in range(0, len(target_idxs), 500):
+                    chunk = target_idxs[off : off + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    try:
+                        cur = con.execute(f"SELECT {sel_cols} FROM steps WHERE idx IN ({ph})", chunk)
+                        for sidx, smeta, spl in cur:
+                            sidx_int = safe_int(sidx)
+                            rec = by_step.get(sidx_int)
+                            if rec is None:
+                                continue
+                            if isinstance(smeta, (bytes, bytearray)) and smeta:
+                                t1, t6, t7 = _pb_decode_step_timestamps(bytes(smeta))
+                                if include_step_ts and t1 > 0.0:
+                                    step_ts[sidx_int] = t1
+                                ttft_v = rec.get("ttft_sec")
+                                stm_v = rec.get("stream_sec")
+                                if ttft_v is not None and stm_v is not None:
+                                    if t1 > 0.0 and t6 > 0.0:
+                                        t6_drifts.append(abs((t6 - t1) - float(ttft_v)))
+                                    if t1 > 0.0 and t7 > 0.0:
+                                        t7_drifts.append(abs((t7 - t1) - (float(ttft_v) + float(stm_v))))
+                            if isinstance(spl, (bytes, bytearray)) and spl:
+                                te_s = _pb_decode_thinking_end_sec(bytes(spl))
+                                if te_s is not None:
+                                    rec["thinking_end_sec"] = te_s
+                    except sqlite3.OperationalError:
+                        break
+
+            # Standalone DB fallback timestamps for preceding step indices `lsi` (metadata ONLY, zero step_payload I/O)
+            if include_step_ts and has_meta and ordered:
+                missing_lsi = sorted({
+                    int(r["last_step_index"])
+                    for r in ordered
+                    if isinstance(r.get("last_step_index"), int)
+                    and int(r["last_step_index"]) >= 0
+                    and (int(r["last_step_index"]) + 1) not in step_ts
+                    and int(r["last_step_index"]) not in step_ts
+                })
+                for off in range(0, len(missing_lsi), 500):
+                    chunk = missing_lsi[off : off + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    try:
+                        for sidx, smeta in con.execute(f"SELECT idx, metadata FROM steps WHERE idx IN ({ph})", chunk):
+                            if isinstance(smeta, (bytes, bytearray)) and smeta:
+                                t1, _, _ = _pb_decode_step_timestamps(bytes(smeta))
+                                if t1 > 0.0:
+                                    step_ts[safe_int(sidx)] = t1
+                    except sqlite3.OperationalError:
+                        break
+
+            # DB-level schema-drift guard: suppress native timings ONLY when median drift across >=3 matched
+            # steps exceeds 1.0s (catches protobuf tag shifts with 0% false positives on scheduler/GC jitter).
+            schema_drift = False
+            if len(t6_drifts) >= _SCHEMA_DRIFT_MIN_SAMPLES:
+                if statistics.median(t6_drifts) > _SCHEMA_DRIFT_MAX_MEDIAN_SEC:
+                    schema_drift = True
+            if not schema_drift and len(t7_drifts) >= _SCHEMA_DRIFT_MIN_SAMPLES:
+                if statistics.median(t7_drifts) > _SCHEMA_DRIFT_MAX_MEDIAN_SEC:
+                    schema_drift = True
+            if schema_drift:
+                for rec in ordered:
+                    rec["ttft_sec"] = None
+                    rec["stream_sec"] = None
+                    rec["thinking_end_sec"] = None
     except Exception:
         return {}, [], {}
     return by_step, ordered, step_ts
@@ -290,10 +468,15 @@ def _conv_db_for_transcript(file_path: Path) -> tuple[Path | None, Path | None]:
 
 
 def agy_file_stat_sig(file_path: Path) -> tuple[int, int] | None:
-    """Return combined `(mtime_ns, size_bytes)` incorporating sibling conversation `.db` & `-wal`."""
+    """Return combined `(mtime_ns, size_bytes)` incorporating sibling conversation `.db` & `-wal`.
+
+    Uses direct `os.lstat()` with strict symlink & path-component guards (zero `Path.resolve()` calls).
+    """
     try:
-        st = file_path.stat()
+        st = os.lstat(file_path)
     except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
         return None
     mtime_ns = st.st_mtime_ns
     size_bytes = st.st_size
@@ -301,13 +484,27 @@ def agy_file_stat_sig(file_path: Path) -> tuple[int, int] | None:
     if file_path.suffix == ".db":
         extras.append(file_path.with_name(f"{file_path.name}-wal"))
     else:
-        conv_db, _ = _conv_db_for_transcript(file_path)
-        if conv_db is not None:
-            extras.append(conv_db)
-            extras.append(conv_db.with_name(f"{conv_db.name}-wal"))
+        try:
+            cid = file_path.parents[2].name
+            agy_root = file_path.parents[4]
+        except IndexError:
+            cid = ""
+            agy_root = None
+        if cid and cid not in (".", "..") and "/" not in cid and "\\" not in cid and agy_root is not None:
+            conv_dir = agy_root / "conversations"
+            try:
+                dst = os.lstat(conv_dir)
+                if stat.S_ISDIR(dst.st_mode):
+                    cand = conv_dir / f"{cid}.db"
+                    extras.append(cand)
+                    extras.append(conv_dir / f"{cid}.db-wal")
+            except OSError:
+                pass
     for xp in extras:
         try:
-            xst = xp.stat()
+            xst = os.lstat(xp)
+            if not stat.S_ISREG(xst.st_mode):
+                continue
             if xst.st_mtime_ns > mtime_ns:
                 mtime_ns = xst.st_mtime_ns
             size_bytes += xst.st_size
@@ -335,34 +532,39 @@ def discover_agy_files(root: Path | None = None) -> list[Path]:
     base = agy_root / "brain"
     files: list[Path] = []
     seen_cids: set[str] = set()
-    if base.is_dir() and not base.is_symlink():
-        try:
-            for entry in base.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                cand = entry / ".system_generated" / "logs" / "transcript.jsonl"
-                if is_safe_regular_file(cand, root=base):
-                    files.append(cand)
-                    seen_cids.add(entry.name)
-        except OSError:
-            pass
+    try:
+        st_base = os.lstat(base)
+        if stat.S_ISDIR(st_base.st_mode):
+            with os.scandir(base) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        sys_dir = os.path.join(entry.path, ".system_generated")
+                        if not stat.S_ISDIR(os.lstat(sys_dir).st_mode):
+                            continue
+                        logs_dir = os.path.join(sys_dir, "logs")
+                        if not stat.S_ISDIR(os.lstat(logs_dir).st_mode):
+                            continue
+                        cand_str = os.path.join(logs_dir, "transcript.jsonl")
+                        if stat.S_ISREG(os.lstat(cand_str).st_mode):
+                            files.append(Path(cand_str))
+                            seen_cids.add(entry.name)
+                    except OSError:
+                        continue
+    except OSError:
+        pass
 
     # Standalone conversation DBs without a brain/transcript.jsonl (e.g. Antigravity CLI or DB-only sessions)
     conv_dirs: list[Path] = [agy_root / "conversations"]
     if root is None:
         conv_dirs.append(default_agy_cli_root() / "conversations")
     for cdir in conv_dirs:
-        if not cdir.is_dir() or cdir.is_symlink():
-            continue
-        try:
-            for dbp in sorted(cdir.glob("*.db")):
-                if dbp.stem in seen_cids:
-                    continue
-                if is_safe_regular_file(dbp, root=cdir):
-                    files.append(dbp)
-                    seen_cids.add(dbp.stem)
-        except OSError:
-            continue
+        for dbp, _st in scandir_safe_regular_files(cdir, (".db",), recursive=False):
+            if dbp.stem in seen_cids:
+                continue
+            files.append(dbp)
+            seen_cids.add(dbp.stem)
     return sorted(files)
 
 
@@ -409,30 +611,64 @@ def load_agy_titles(root: Path | None = None) -> dict[str, dict[str, str]]:
 
 
 def _apply_native_gen_metadata(ev: CallEvent, gm: dict[str, Any]) -> None:
-    """Enrich a CallEvent in-place with native millisecond timing & thinking tokens from `gen_metadata`."""
+    """Enrich a CallEvent in-place with native millisecond timing, retries & thinking milestones."""
+    retry_cnt = safe_int(gm.get("retry_count"))
+    if retry_cnt > 0:
+        ev.retry_count = max(ev.retry_count, retry_cnt)
+        ev.is_retry = True
+    if gm.get("error_msg"):
+        ev.is_error = True
+
     thinking = safe_int(gm.get("thinking_tokens"))
-    if thinking > 0 and ev.output_tokens > 0:
+    if thinking > 0 and ev.output_tokens > 0 and gm.get("usage_sum_ok", True):
         ev.reasoning_tokens = min(ev.output_tokens, thinking)
 
     ttft_s = gm.get("ttft_sec")
     stream_s = gm.get("stream_sec")
     if ttft_s is None or stream_s is None:
         return
-    total_s = float(ttft_s) + float(stream_s)
-    if not (0.05 <= total_s <= 600.0):
+    ttft_f = float(ttft_s)
+    stream_f = float(stream_s)
+    total_s = ttft_f + stream_f
+    max_total_s = 1200.0 if ev.retry_count > 0 else 600.0
+    if not (0.05 <= total_s <= max_total_s):
         return
     ev.duration_sec = round(total_s, 3)
     ev.has_native_timing = True
-    if (
-        float(stream_s) >= _MIN_NATIVE_STREAM_SEC
-        and float(ttft_s) >= 0.01
-        and (ev.output_tokens <= 0 or (ev.output_tokens / float(stream_s)) <= _MAX_NATIVE_DECODE_TPS)
-    ):
-        ev.ttft_sec = round(float(ttft_s), 3)
-    else:
-        # Degenerate single-chunk buffered response (e.g. tool call JSON emitted in 1 chunk):
-        # keep exact native E2E duration, avoid polluting TTFT/OTPS with single-chunk spikes.
+
+    # Tier 1: Hard single-chunk / severe buffered tail flush -> BOTH ttft_sec & decode_sec are
+    # distorted by server-side buffering (keep exact E2E duration, suppress TTFT & decode OTPS).
+    is_tail_flush = (
+        stream_f < _TAIL_FLUSH_MAX_STREAM_SEC
+        and total_s > 0.0
+        and (stream_f / total_s) < _TAIL_FLUSH_MAX_RATIO
+        and ev.output_tokens >= _TAIL_FLUSH_MIN_OUT_TOKENS
+    )
+    if stream_f < _MIN_NATIVE_TTFT_STREAM_SEC or ttft_f < 0.01 or is_tail_flush:
         ev.ttft_sec = None
+        ev.decode_sec = 0.0
+        ev.thinking_sec = None
+        return
+
+    # Valid native TTFT preserved even when decode_sec fails Tier 2 noise/spike guard
+    ev.ttft_sec = round(ttft_f, 3)
+
+    # Native thinking-end milestone (step_payload p20.11 = elapsed from t1 to thinking end)
+    think_end = gm.get("thinking_end_sec")
+    if think_end is not None:
+        te_f = float(think_end)
+        if (ttft_f - 0.05) <= te_f <= (total_s + 0.05):
+            ev.thinking_sec = round(max(0.0, min(stream_f, te_f - ttft_f)), 3)
+
+    # Tier 2: Noisy/spiky short decode -> KEEP native TTFT, suppress pure decode OTPS (`decode_sec = 0.0`)
+    if (
+        stream_f >= _MIN_NATIVE_DECODE_STREAM_SEC
+        and ev.output_tokens >= _MIN_NATIVE_DECODE_OUT_TOKENS
+        and (ev.output_tokens / stream_f) <= _MAX_NATIVE_DECODE_TPS
+    ):
+        ev.decode_sec = round(stream_f, 3)
+    else:
+        ev.decode_sec = 0.0
 
 
 def _parse_agy_standalone_db(

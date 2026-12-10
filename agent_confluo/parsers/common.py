@@ -340,6 +340,50 @@ def is_safe_regular_file(path: Path, root: Path | None = None) -> bool:
         return False
 
 
+def scandir_safe_regular_files(
+    base: Path,
+    suffixes: tuple[str, ...],
+    *,
+    recursive: bool = True,
+) -> list[tuple[Path, os.stat_result]]:
+    """Walk `base` using `os.scandir` while strictly rejecting symlink roots, dirs, and files.
+
+    Because `base` itself, every traversed subdirectory, and every matched leaf are checked
+    with `follow_symlinks=False` / `lstat` + `S_ISREG`, no returned path can escape `base`
+    via symlinks — eliminating thousands of per-file `Path.resolve()` syscalls.
+    """
+    out: list[tuple[Path, os.stat_result]] = []
+    try:
+        st_base = os.lstat(base)
+        if not stat.S_ISDIR(st_base.st_mode):
+            return out
+    except OSError:
+        return out
+
+    stack: list[str] = [str(base)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if recursive and entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            name = entry.name
+                            if any(name.endswith(sfx) for sfx in suffixes):
+                                st = entry.stat(follow_symlinks=False)
+                                if stat.S_ISREG(st.st_mode):
+                                    out.append((Path(entry.path), st))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return out
+
+
 def sqlite_ro_uri(path: Path) -> str:
     """Build a safe RFC-3986 file:// URI with ?mode=ro (immune to #, ?, % in path)."""
     return f"{path.resolve().as_uri()}?mode=ro"

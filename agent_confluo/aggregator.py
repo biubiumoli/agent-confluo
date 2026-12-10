@@ -122,11 +122,20 @@ def _percentile(vals: list[float], pct: float) -> float:
     return s[f] * (c - k) + s[c] * (k - f)
 
 
+def _is_retry_row(row: dict[str, Any]) -> bool:
+    """Return True if a call event represents a retried or errored attempt."""
+    return bool(row.get("is_retry") or row.get("is_error") or int(row.get("retry_count") or 0) > 0)
+
+
 def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None, float]:
     """Return `(vis_out, total_out, dur_sec, raw_decode_sec, e2e_tps)` for measured calls.
 
     Returns `(0, 0, 0.0, None, 0.0)` when `duration_sec` was NOT reliably measured
     (e.g., final reply followed by human idle gap) so throughput aggregates stay honest!
+    `decode_sec` semantics for native-timing rows:
+      - `> 0.0`: exact native decode duration (seconds)
+      - `== 0.0`: explicitly suppressed (e.g. noisy/buffered short decode; keep TTFT, skip OTPS)
+      - `None`: fallback to `duration_sec - ttft_sec` (e.g. Codex/Pi/OMP native timestamps)
     """
     cached = row.get("_tps")
     if cached is not None:
@@ -151,10 +160,16 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
 
     vis_out = max(0, out - reas)
     raw_dec: float | None = None
-    if has_native and ttft is not None and dur_f > float(ttft) + 0.15:
-        cand_dec = dur_f - float(ttft)
-        if (out / cand_dec) <= 1500.0:
-            raw_dec = cand_dec
+    if has_native:
+        dec_col = row.get("decode_sec")
+        if dec_col is not None:
+            dec_f = float(dec_col)
+            if dec_f > 0.0 and (out / dec_f) <= 800.0:
+                raw_dec = dec_f
+        elif ttft is not None and dur_f > float(ttft) + 0.15:
+            cand_dec = dur_f - float(ttft)
+            if (out / cand_dec) <= 1500.0:
+                raw_dec = cand_dec
     res = (vis_out, out, dur_f, raw_dec, round(e2e, 1))
     row["_tps"] = res
     return res
@@ -191,7 +206,13 @@ def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any
         min_calls[mb] += 1
         min_toks[mb] += int(r["total_tokens"])
         _, _, d, _, _ = _call_tps_parts(r)
-        t_val = float(r["ttft_sec"]) if r.get("ttft_sec") is not None else None
+        # Exclude retried/errored turns from aggregate TTFT stats so RPC retry backoff
+        # never pollutes clean model TTFT P50/P95 or cache-hit speedup comparisons.
+        t_val = (
+            float(r["ttft_sec"])
+            if (r.get("ttft_sec") is not None and not _is_retry_row(r))
+            else None
+        )
         if t_val is not None:
             ttfts.append(t_val)
         if d > 0:
@@ -292,6 +313,8 @@ def estimate_ttft_otps(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
     pts: list[tuple[int, float]] = []
     for r in rows:
+        if _is_retry_row(r):
+            continue
         d = r.get("duration_sec")
         o = int(r.get("output_tokens") or 0)
         if d is not None and 1.0 <= float(d) <= 180.0 and o >= 20 and (o / float(d)) <= 800.0:
@@ -324,7 +347,7 @@ def estimate_ttft_otps(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
 
     ttft = statistics.median(d - slope * o for o, d in bins)
     otps = 1.0 / slope
-    if not (0.25 <= ttft <= 15.0):
+    if not (0.10 <= ttft <= 120.0):
         return None
 
     mx = sum(x for x, _ in bins) / len(bins)
@@ -442,14 +465,19 @@ def _compute_bucket_otps(
             tot_tok += sum(x[0] for x in nat)
             tot_dec += sum(x[1] for x in nat)
             continue
-        bfit = estimate_ttft_otps([x[0] for x in items]) if (allow_local_fit and len(items) >= 20) else None
+        # Never fabricate a synthetic regression OTPS for native-timing rows whose decode_sec
+        # was intentionally suppressed (e.g. single-chunk / buffered tail flush).
+        non_nat = [x for x in items if not x[0].get("has_native_timing")]
+        if not non_nat:
+            continue
+        bfit = estimate_ttft_otps([x[0] for x in non_nat]) if (allow_local_fit and len(non_nat) >= 20) else None
         if bfit is not None:
-            m_tok = sum(x[1] for x in items)
+            m_tok = sum(x[1] for x in non_nat)
             tot_tok += m_tok
             est_tok += m_tok
             tot_dec += m_tok / float(bfit["otps"])
             continue
-        # Dynamic sliding-window / neighbor-slot regression before falling back to window baseline
+        # Dynamic sliding-window / neighbor-slot regression (strictly >=20 samples, r>=0.80)
         rfit: dict[str, Any] | None = None
         if allow_local_fit and neighbor_rows_by_key is not None:
             nrows = neighbor_rows_by_key.get(key)
@@ -457,20 +485,23 @@ def _compute_bucket_otps(
                 rfit = estimate_ttft_otps(nrows)
         if rfit is None and allow_local_fit and rolling_pool is not None and center_ts is not None and half_window_sec > 0:
             rfit = _rolling_window_fit(key, rolling_pool, center_ts, half_window_sec, memo)
-        wfit = rfit if rfit is not None else fit_map.get(key)
-        if wfit is not None:
-            f_otps = float(wfit["otps"])
-            f_ttft = float(wfit["ttft"])
-            for _, to, d, _ in items:
-                base_dec = to / f_otps
-                if d < base_dec:
-                    dec_i = max(0.2, d - min(f_ttft * 0.25, d * 0.15))
-                else:
-                    raw_d = d - f_ttft
-                    dec_i = max(base_dec * 0.65, min(base_dec * 1.65, raw_d)) if raw_d >= 0.3 else base_dec
-                tot_tok += to
-                est_tok += to
-                tot_dec += dec_i
+        if rfit is not None:
+            m_tok = sum(x[1] for x in non_nat)
+            tot_tok += m_tok
+            est_tok += m_tok
+            tot_dec += m_tok / float(rfit["otps"])
+            continue
+        # For window/model/session rollup cards (`allow_local_fit=False`), use the validated
+        # regression baseline directly without synthetic per-call `[0.65x, 1.65x]` clamping.
+        # For sparse time-series/heatmap/length buckets (`allow_local_fit=True`), leave OTPS
+        # blank (`None`) when no local or rolling regression has sufficient sample support.
+        if not allow_local_fit:
+            wfit = fit_map.get(key)
+            if wfit is not None:
+                m_tok = sum(x[1] for x in non_nat)
+                tot_tok += m_tok
+                est_tok += m_tok
+                tot_dec += m_tok / float(wfit["otps"])
 
     if tot_dec <= 0:
         return None, False
@@ -492,6 +523,17 @@ def _build_annual_activity(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Build real 52-week Sunday-aligned annual token heatmap ending strictly on today (zero future dates)."""
     today = _local_dt(now_ts).date()
+    cache_key: tuple[Any, ...] = (
+        store.revision,
+        client_filter,
+        today.isoformat(),
+        store.codex_hist_file_sig() if client_filter != "t3" else (),
+        store.claude_hist_file_sig() if client_filter != "t3" else (),
+    )
+    cached_ann = store.get_cached_annual_activity(cache_key)
+    if cached_ann is not None:
+        return cached_ann
+
     days_since_sun = (today.weekday() + 1) % 7
     this_sun = today - timedelta(days=days_since_sun)
     grid_start = this_sun - timedelta(days=51 * 7)
@@ -582,7 +624,9 @@ def _build_annual_activity(
         )
     if len(month_cols) > 12:
         month_cols = month_cols[-12:]
-    return act_days, month_cols, has_pruned_history
+    result = (act_days, month_cols, has_pruned_history)
+    store.put_cached_annual_activity(cache_key, result)
+    return result
 
 
 def _build_quotas(
@@ -708,17 +752,25 @@ def _build_turn_list(
 
         tool_s = round(float(r["tool_sec"] or 0.0), 2)
         has_dur = d_meas > 0
+        r_native = False
         if has_dur:
             p_s = round(min(d_meas, max(0.0, float(t_ttft))), 2) if t_ttft is not None else 0.0
             rem_s = max(0.0, d_meas - p_s)
-            r_frac = (reas_t / max(1, out_t)) if out_t > 0 else 0.0
-            r_s = round(rem_s * min(0.95, r_frac), 2)
-            d_s = round(max(0.0, rem_s - r_s), 2)
+            raw_think_s = r.get("thinking_sec")
+            if has_native_row and t_ttft is not None and raw_think_s is not None:
+                r_s = round(min(rem_s, max(0.0, float(raw_think_s))), 2)
+                d_s = round(max(0.0, rem_s - r_s), 2)
+                r_native = True
+            else:
+                r_frac = (reas_t / max(1, out_t)) if out_t > 0 else 0.0
+                r_s = round(rem_s * min(0.95, r_frac), 2)
+                d_s = round(max(0.0, rem_s - r_s), 2)
         else:
             p_s, r_s, d_s = 0.0, 0.0, 0.0
 
         turn_ts = float(r["ts"])
         unc_t = int(r["uncached_input"])
+        retry_cnt_i = int(r.get("retry_count") or 0)
         turns_out.append(
             {
                 "n": int(r["turn_index"]),
@@ -742,13 +794,15 @@ def _build_turn_list(
                 "durSec": round(d_meas, 2) if has_dur else None,
                 "p": p_s,
                 "r": r_s,
+                "rNative": r_native,
                 "d": d_s,
                 "t": tool_s,
                 "cpt": round(float(r["cost_usd"]), 3),
                 "miss": False,
                 "compaction": is_comp,
                 "err": bool(r["is_error"]),
-                "retry": bool(r["is_retry"] or r["is_error"]),
+                "retry": bool(r["is_retry"] or r["is_error"] or retry_cnt_i > 0),
+                "retryCount": retry_cnt_i,
             }
         )
     return turns_out, 0
@@ -780,7 +834,8 @@ def get_session_all_turns(
             if mfit is None:
                 ref_raw = con.execute(
                     "SELECT ts, output_tokens, duration_sec FROM calls "
-                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL "
+                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
+                    "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
                     "ORDER BY ts ASC",
                     (platform, md, cut30, ref_end_ts),
                 ).fetchall()
@@ -819,6 +874,65 @@ def get_session_all_turns(
     }
 
 
+def _summarize_rows(
+    rows: list[dict[str, Any]],
+) -> tuple[int, int, int, int, int, int, int, float, float, int, int, int, int, float, float]:
+    """Single-pass row accumulator replacing ~50 repeated generator scans across KPI/harnesses/models/sessions."""
+    tot_tok = 0
+    in_tot = 0
+    uncached = 0
+    c_read = 0
+    c_write = 0
+    out_tot = 0
+    reas_tot = 0
+    cost_sum = 0.0
+    saved_sum = 0.0
+    retry_cnt = 0
+    compaction_cnt = 0
+    warm_in = 0
+    warm_cr = 0
+    dur_tool_sum = 0.0
+    gap_sum = 0.0
+    for r in rows:
+        ti = int(r["total_input"])
+        cr = int(r["cache_read"])
+        tot_tok += int(r["total_tokens"])
+        in_tot += ti
+        uncached += int(r["uncached_input"])
+        c_read += cr
+        c_write += int(r["cache_write"])
+        out_tot += int(r["output_tokens"])
+        reas_tot += int(r["reasoning_tokens"])
+        cost_sum += float(r["cost_usd"])
+        saved_sum += float(r["saved_usd"])
+        if r["is_retry"] or r["is_error"]:
+            retry_cnt += 1
+        if int(r.get("is_compaction") or 0):
+            compaction_cnt += 1
+        elif int(r["turn_index"]) > 1:
+            warm_in += ti
+            warm_cr += cr
+        dur_tool_sum += float(r["duration_sec"] or 0.0) + float(r["tool_sec"] or 0.0)
+        gap_sum += float(r["gap_sec"] or 0.0)
+    return (
+        tot_tok,
+        in_tot,
+        uncached,
+        c_read,
+        c_write,
+        out_tot,
+        reas_tot,
+        cost_sum,
+        saved_sum,
+        retry_cnt,
+        compaction_cnt,
+        warm_in,
+        warm_cr,
+        dur_tool_sum,
+        gap_sum,
+    )
+
+
 def build_live_snapshot(
     store: TelemetryStore,
     *,
@@ -828,6 +942,7 @@ def build_live_snapshot(
     mod: str | None = None,
     mod_pf: str | None = None,
     now_ts: float | None = None,
+    include_turns: bool = True,
 ) -> dict[str, Any]:
     """Compute a complete, 100% reconciled live snapshot for the frontend."""
     if rng not in RANGE_CONFIGS:
@@ -857,7 +972,7 @@ def build_live_snapshot(
             FROM calls c
             LEFT JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
             WHERE c.ts >= ? AND c.ts < ?
-            ORDER BY c.ts ASC
+            ORDER BY c.ts ASC, c.turn_index ASC
             """,
             (start_ts, end_ts),
         ).fetchall()
@@ -910,26 +1025,30 @@ def build_live_snapshot(
         ]
 
         # 1. KPI Summary (strictly from scoped_rows with true time-weighted throughput!)
-        tot_tok = sum(int(r["total_tokens"]) for r in scoped_rows)
-        in_tot = sum(int(r["total_input"]) for r in scoped_rows)
-        uncached = sum(int(r["uncached_input"]) for r in scoped_rows)
-        c_read = sum(int(r["cache_read"]) for r in scoped_rows)
-        c_write = sum(int(r["cache_write"]) for r in scoped_rows)
-        out_tot = sum(int(r["output_tokens"]) for r in scoped_rows)
-        reas_tot = sum(int(r["reasoning_tokens"]) for r in scoped_rows)
-        cost_sum = sum(float(r["cost_usd"]) for r in scoped_rows)
-        saved_sum = sum(float(r["saved_usd"]) for r in scoped_rows)
+        (
+            tot_tok,
+            in_tot,
+            uncached,
+            c_read,
+            c_write,
+            out_tot,
+            reas_tot,
+            cost_sum,
+            saved_sum,
+            retry_cnt,
+            compaction_excl,
+            warm_in,
+            warm_cr,
+            _kpi_dur_tool,
+            _kpi_gap,
+        ) = _summarize_rows(scoped_rows)
         call_cnt = len(scoped_rows)
         root_sess_ids = {(r["platform"], resolve_root_sid(r["platform"], r["session_id"])) for r in scoped_rows}
-        retry_cnt = sum(1 for r in scoped_rows if r["is_retry"] or r["is_error"])
-        compaction_excl = sum(1 for r in scoped_rows if int(r.get("is_compaction") or 0))
         compress_cnt = compaction_excl
         kpi_stats = _compute_rate_and_latency_stats(scoped_rows)
 
         cache_pct = round((c_read / in_tot) * 100.0, 1) if in_tot > 0 else 0.0
         c_write_pct = round((c_write / in_tot) * 100.0, 1) if (in_tot > 0 and c_write > 0) else None
-        warm_in = sum(int(r["total_input"]) for r in scoped_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
-        warm_cr = sum(int(r["cache_read"]) for r in scoped_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
         warm_cache_pct = round((warm_cr / warm_in) * 100.0, 1) if warm_in > 0 else cache_pct
         reas_pct = round((reas_tot / out_tot) * 100.0, 1) if (out_tot > 0 and reas_tot > 0) else None
 
@@ -958,7 +1077,8 @@ def build_live_snapshot(
             for mpf, mdisp in missing_fit_keys:
                 ref_sql = (
                     "SELECT ts, output_tokens, duration_sec FROM calls "
-                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? AND duration_sec IS NOT NULL"
+                    "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
+                    "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0"
                 )
                 ref_params: list[Any] = [mpf, mdisp, cut30, end_ts]
                 if client in ("native", "t3"):
@@ -981,10 +1101,15 @@ def build_live_snapshot(
                 mod_fit_cache[(mpf, mdisp)] = casc_fit
 
         vis_avg, e2e_avg, raw_avg = _aggregate_tps(scoped_rows)
-        ttft_vals = [float(r["ttft_sec"]) for r in scoped_rows if r["ttft_sec"] is not None]
+        ttft_vals = [
+            float(r["ttft_sec"])
+            for r in scoped_rows
+            if r["ttft_sec"] is not None and not _is_retry_row(r)
+        ]
         ttft_avg = kpi_stats["ttftP50"] if kpi_stats["ttftP50"] is not None else (round(_percentile(ttft_vals, 0.5), 2) if ttft_vals else None)
         ttft_est = False
         raw_est = False
+        scoped_has_non_native = any(not r.get("has_native_timing") for r in scoped_rows)
         scoped_mod_keys = sorted({(r["platform"], r["model_display"]) for r in scoped_rows})
         scoped_fit_pairs = [(k, mod_fit_cache[k]) for k in scoped_mod_keys if mod_fit_cache.get(k) is not None]
         scoped_fits = [f for _, f in scoped_fit_pairs]
@@ -996,7 +1121,7 @@ def build_live_snapshot(
             raw_sub_txt = f"E2E {e2e_avg:.1f}"
             if raw_est and scoped_fit_pairs:
                 raw_breakdown = " · ".join(f"{k[1]} 估{f['otps']:.1f} (r={f['r']})" for k, f in scoped_fit_pairs)
-        elif raw_avg is None and scoped_fits:
+        elif raw_avg is None and scoped_has_non_native and scoped_fits:
             raw_est = True
             raw_avg = round(sum(f["otps"] * f["n"] for f in scoped_fits) / sum(f["n"] for f in scoped_fits), 1)
             raw_sub_txt = f"E2E {e2e_avg:.1f}"
@@ -1007,7 +1132,7 @@ def build_live_snapshot(
             raw_sub_txt = f"E2E {e2e_avg:.1f}"
         if raw_avg is not None and e2e_avg > 0 and raw_avg < e2e_avg:
             raw_avg = e2e_avg
-        if ttft_avg is None and scoped_fits:
+        if ttft_avg is None and scoped_has_non_native and scoped_fits:
             ttft_est = True
             mod_call_cnts: dict[tuple[str, str], int] = defaultdict(int)
             for r in scoped_rows:
@@ -1064,23 +1189,39 @@ def build_live_snapshot(
 
         # 2. Platform Panorama Cards
         active_harnesses = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
+        all_rows_by_pf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in all_rows:
+            all_rows_by_pf[r["platform"]].append(r)
+        cli_rows_by_pf: dict[str, list[dict[str, Any]]] = (
+            all_rows_by_pf if client == "all" else defaultdict(list)
+        )
+        if client != "all":
+            for r in cli_rows:
+                cli_rows_by_pf[r["platform"]].append(r)
         harnesses_out: list[dict[str, Any]] = []
         for h in active_harnesses:
             pid = h["id"]
-            h_all_cli = [r for r in all_rows if r["platform"] == pid]
-            h_rows = [r for r in cli_rows if r["platform"] == pid]
-            h_tot = sum(int(r["total_tokens"]) for r in h_rows)
-            h_in = sum(int(r["total_input"]) for r in h_rows)
-            h_unc = sum(int(r["uncached_input"]) for r in h_rows)
-            h_cr = sum(int(r["cache_read"]) for r in h_rows)
-            h_cw = sum(int(r["cache_write"]) for r in h_rows)
-            h_out = sum(int(r["output_tokens"]) for r in h_rows)
-            h_reas = sum(int(r["reasoning_tokens"]) for r in h_rows)
-            h_cost = sum(float(r["cost_usd"]) for r in h_rows)
-            h_saved = sum(float(r["saved_usd"]) for r in h_rows)
+            h_all_cli = all_rows_by_pf.get(pid, [])
+            h_rows = cli_rows_by_pf.get(pid, [])
+            (
+                h_tot,
+                h_in,
+                h_unc,
+                h_cr,
+                h_cw,
+                h_out,
+                h_reas,
+                h_cost,
+                h_saved,
+                h_retry,
+                _h_comp,
+                hw_in,
+                hw_cr,
+                _h_dt,
+                _h_gap,
+            ) = _summarize_rows(h_rows)
             h_calls = len(h_rows)
             h_sess = len({resolve_root_sid(pid, r["session_id"]) for r in h_rows})
-            h_retry = sum(1 for r in h_rows if r["is_retry"] or r["is_error"])
             h_stats = _compute_rate_and_latency_stats(h_rows)
 
             if not installed.get("T3") or client == "native":
@@ -1092,26 +1233,36 @@ def build_live_snapshot(
                 h_t3_cost = h_cost
                 t3_pct = 100 if h_calls > 0 else 0
             else:
-                h_t3_rows = [r for r in h_all_cli if r["client"] == "t3"]
-                h_t3_out = sum(int(r["output_tokens"]) for r in h_t3_rows) / 1_000_000.0
-                h_t3_cost = sum(float(r["cost_usd"]) for r in h_t3_rows)
-                h_all_out = sum(int(r["output_tokens"]) for r in h_all_cli) / 1_000_000.0
+                h_t3_out_tok = 0
+                h_t3_cost = 0.0
+                h_all_out_tok = 0
+                for r in h_all_cli:
+                    ot_i = int(r["output_tokens"])
+                    h_all_out_tok += ot_i
+                    if r["client"] == "t3":
+                        h_t3_out_tok += ot_i
+                        h_t3_cost += float(r["cost_usd"])
+                h_t3_out = h_t3_out_tok / 1_000_000.0
+                h_all_out = h_all_out_tok / 1_000_000.0
                 t3_pct = int(round((h_t3_out / h_all_out) * 100.0)) if h_all_out > 0 else 0
 
             h_cache = round((h_cr / h_in) * 100.0, 1) if h_in > 0 else 0.0
             h_cwrite = round((h_cw / h_in) * 100.0, 1) if (h_in > 0 and h_cw > 0) else None
-            hw_in = sum(int(r["total_input"]) for r in h_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
-            hw_cr = sum(int(r["cache_read"]) for r in h_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
             h_warm = round((hw_cr / hw_in) * 100.0, 1) if hw_in > 0 else h_cache
 
             h_vis, h_e2e, h_raw = _aggregate_tps(h_rows)
-            ht_vals = [float(r["ttft_sec"]) for r in h_rows if r["ttft_sec"] is not None]
+            ht_vals = [
+                float(r["ttft_sec"])
+                for r in h_rows
+                if r["ttft_sec"] is not None and not _is_retry_row(r)
+            ]
+            h_has_non_native = any(not r.get("has_native_timing") for r in h_rows)
             h_fit_pairs = [(k, mod_fit_cache[k]) for k in mod_fit_cache if k[0] == pid and mod_fit_cache[k] is not None]
             h_fits = [f for _, f in h_fit_pairs]
             h_raw_est = False
             if ht_vals:
                 h_ttft = f"{h_stats['ttftP50']:.2f}s" if h_stats["ttftP50"] is not None else f"{_percentile(ht_vals, 0.5):.2f}s"
-            elif h_fits:
+            elif h_has_non_native and h_fits:
                 hm_cnts: dict[tuple[str, str], int] = defaultdict(int)
                 for r in h_rows:
                     hm_cnts[(r["platform"], r["model_display"])] += 1
@@ -1128,7 +1279,7 @@ def build_live_snapshot(
             if h_tw_otps is not None:
                 h_raw = h_tw_otps
                 h_raw_est = h_tw_est
-            elif h_raw is None and h_fits:
+            elif h_raw is None and h_has_non_native and h_fits:
                 h_raw_est = True
                 h_raw = round(sum(f["otps"] * f["n"] for f in h_fits) / sum(f["n"] for f in h_fits), 1)
             if h_raw is not None and h_e2e > 0 and h_raw < h_e2e:
@@ -1342,18 +1493,25 @@ def build_live_snapshot(
         sp_sec = max(1.0, (end_ts - start_ts) / sp_nb)
         models_out: list[dict[str, Any]] = []
         for (mpf, mdisp), mrows in mod_groups.items():
-            m_tot = sum(int(r["total_tokens"]) for r in mrows)
-            m_in = sum(int(r["total_input"]) for r in mrows)
-            m_unc = sum(int(r["uncached_input"]) for r in mrows)
-            m_cr = sum(int(r["cache_read"]) for r in mrows)
-            m_cw = sum(int(r["cache_write"]) for r in mrows)
-            m_out = sum(int(r["output_tokens"]) for r in mrows)
-            m_reas = sum(int(r["reasoning_tokens"]) for r in mrows)
-            m_cost = sum(float(r["cost_usd"]) for r in mrows)
-            m_saved = sum(float(r["saved_usd"]) for r in mrows)
+            (
+                m_tot,
+                m_in,
+                m_unc,
+                m_cr,
+                m_cw,
+                m_out,
+                m_reas,
+                m_cost,
+                m_saved,
+                m_retry,
+                _m_comp,
+                _mw_in,
+                _mw_cr,
+                _m_dt,
+                _m_gap,
+            ) = _summarize_rows(mrows)
             m_calls = len(mrows)
             m_sess = len({resolve_root_sid(mpf, r["session_id"]) for r in mrows})
-            m_retry = sum(1 for r in mrows if r["is_retry"] or r["is_error"])
             m_stats = _compute_rate_and_latency_stats(mrows)
             sub_counts: dict[str, int] = defaultdict(int)
             for r in mrows:
@@ -1361,11 +1519,20 @@ def build_live_snapshot(
             m_sub = max(sub_counts.items(), key=lambda kv: kv[1])[0]
 
             m_vis, m_e2e, m_raw = _aggregate_tps(mrows)
-            mt_vals = [float(r["ttft_sec"]) for r in mrows if r["ttft_sec"] is not None]
+            mt_vals = [
+                float(r["ttft_sec"])
+                for r in mrows
+                if r["ttft_sec"] is not None and not _is_retry_row(r)
+            ]
+            m_has_non_native = any(not r.get("has_native_timing") for r in mrows)
             m_fit = mod_fit_cache.get((mpf, mdisp))
-            m_ttft_val = m_stats["ttftP50"] if m_stats["ttftP50"] is not None else (m_fit["ttft"] if m_fit else None)
-            m_ttft_est = (not mt_vals) and (m_fit is not None)
-            if m_raw is None and m_fit:
+            m_ttft_val = (
+                m_stats["ttftP50"]
+                if m_stats["ttftP50"] is not None
+                else (m_fit["ttft"] if (m_has_non_native and m_fit) else None)
+            )
+            m_ttft_est = (not mt_vals) and m_has_non_native and (m_fit is not None)
+            if m_raw is None and m_has_non_native and m_fit:
                 m_tw_otps, m_tw_est = _compute_bucket_otps(mrows, mod_fit_cache, allow_local_fit=False)
                 m_raw_val = m_tw_otps if m_tw_otps is not None else m_fit["otps"]
                 m_raw_est = m_tw_est if m_tw_otps is not None else True
@@ -1462,7 +1629,7 @@ def build_live_snapshot(
         len_raw_est = False
         for brows in len_groups:
             lv, le, _ = _aggregate_tps(brows)
-            lr, lr_est = _compute_bucket_otps(brows, mod_fit_cache, allow_local_fit=False)
+            lr, lr_est = _compute_bucket_otps(brows, mod_fit_cache, allow_local_fit=True)
             if lr is not None:
                 len_has_raw = True
                 if lr_est:
@@ -1595,24 +1762,44 @@ def build_live_snapshot(
                     "SELECT platform, session_id, MIN(ts), MAX(ts), COUNT(*) FROM calls GROUP BY platform, session_id"
                 ).fetchall()
             }
+            # Eliminate N+1 SQLite queries: reuse already-loaded in-window rows whenever a root
+            # session's entire lifetime falls within [start_ts, end_ts), and fetch ONLY the small
+            # subset of cross-boundary roots in a single batched `IN (...)` query per platform.
+            need_full_by_pf: dict[str, list[str]] = defaultdict(list)
+            for spf, root_sid in ranked_roots:
+                rb = sess_bounds.get((spf, root_sid))
+                if rb is not None and (rb[0] < start_ts or rb[1] >= end_ts):
+                    need_full_by_pf[spf].append(root_sid)
+
+            fetched_main_full: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+            for spf, sids in need_full_by_pf.items():
+                for i in range(0, len(sids), 500):
+                    chunk = sids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    f_sql = f"SELECT * FROM calls WHERE platform = ? AND session_id IN ({ph})"
+                    f_params: list[Any] = [spf, *chunk]
+                    if client in ("native", "t3"):
+                        f_sql += " AND client = ?"
+                        f_params.append(client)
+                    if mod:
+                        f_sql += " AND model_display = ?"
+                        f_params.append(mod)
+                    f_sql += " ORDER BY ts ASC, turn_index ASC"
+                    for raw_r in con.execute(f_sql, f_params).fetchall():
+                        rd = dict(raw_r)
+                        _call_tps_parts(rd)
+                        fetched_main_full[(spf, str(rd["session_id"]))].append(rd)
+
             for spf, root_sid in ranked_roots:
                 member_map = root_groups[(spf, root_sid)]
                 root_meta = all_sess_meta.get((spf, root_sid), {})
 
                 # Main session's own turns (ordered strictly chronologically; filtered by active client/mod)
-                main_full_raw = con.execute(
-                    "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
-                    (spf, root_sid),
-                ).fetchall()
-                main_full = [dict(r) for r in main_full_raw]
-                if client in ("native", "t3") and main_full:
-                    main_full = [r for r in main_full if r["client"] == client]
-                if mod and main_full:
-                    main_full = [
-                        r
-                        for r in main_full
-                        if r["model_display"] == mod and (not mod_pf or r["platform"] == mod_pf)
-                    ]
+                rb = sess_bounds.get((spf, root_sid))
+                if rb is not None and (rb[0] < start_ts or rb[1] >= end_ts):
+                    main_full = fetched_main_full.get((spf, root_sid), [])
+                else:
+                    main_full = member_map.get(root_sid, [])
 
                 # Build child session entries (all member_sids != root_sid)
                 children_out: list[dict[str, Any]] = []
@@ -1624,7 +1811,6 @@ def build_live_snapshot(
                 for csid in child_sids:
                     c_win_rows = member_map[csid]
                     c_meta = all_sess_meta.get((spf, csid), {})
-                    c_disp_rows = c_win_rows[-40:]
                     cm_cnt: dict[str, int] = defaultdict(int)
                     for r in c_win_rows:
                         cm_cnt[r["model_display"]] += 1
@@ -1634,31 +1820,53 @@ def build_live_snapshot(
                     c_fit_map = dict(mod_fit_cache)
                     if c_own_fit:
                         c_fit_map[("*", "*")] = c_own_fit
-                    c_turns, _ = _build_turn_list(c_disp_rows, now, fit_map=c_fit_map)
-                    c_in = sum(int(r["total_input"]) for r in c_win_rows)
-                    c_cr = sum(int(r["cache_read"]) for r in c_win_rows)
-                    c_out = sum(int(r["output_tokens"]) for r in c_win_rows)
-                    c_tot = sum(int(r["total_tokens"]) for r in c_win_rows)
-                    c_cost = sum(float(r["cost_usd"]) for r in c_win_rows)
+                    (
+                        c_tot,
+                        c_in,
+                        _c_unc,
+                        c_cr,
+                        _c_cw,
+                        c_out,
+                        _c_reas,
+                        c_cost,
+                        _c_saved,
+                        _c_retry,
+                        _c_comp,
+                        _cw_in,
+                        _cw_cr,
+                        c_dur,
+                        _c_gap,
+                    ) = _summarize_rows(c_win_rows)
                     c_vis, c_e2e, c_raw = _aggregate_tps(c_win_rows)
-                    c_ttft_vals = [float(r["ttft_sec"]) for r in c_win_rows if r["ttft_sec"] is not None]
+                    c_ttft_vals = [
+                        float(r["ttft_sec"])
+                        for r in c_win_rows
+                        if r["ttft_sec"] is not None and not _is_retry_row(r)
+                    ]
+                    c_has_non_native = any(not r.get("has_native_timing") for r in c_win_rows)
                     c_ttft: float | None = round(_percentile(c_ttft_vals, 0.5), 2) if c_ttft_vals else None
                     c_ttft_est = False
                     c_raw_est = False
-                    if c_ttft is None and c_fit:
+                    if c_ttft is None and c_has_non_native and c_fit:
                         c_ttft = c_fit["ttft"]
                         c_ttft_est = True
-                    if c_raw is None and c_fit:
+                    if c_raw is None and c_has_non_native and c_fit:
                         c_tw_otps, c_tw_est = _compute_bucket_otps(c_win_rows, c_fit_map, allow_local_fit=False)
                         c_raw = c_tw_otps if c_tw_otps is not None else c_fit["otps"]
                         c_raw_est = c_tw_est if c_tw_otps is not None else True
                     if c_raw is not None and c_e2e > 0 and c_raw < c_e2e:
                         c_raw = c_e2e
-                    c_dur = sum(float(r["duration_sec"] or 0.0) + float(r["tool_sec"] or 0.0) for r in c_win_rows)
                     cb = sess_bounds.get((spf, csid))
                     c_first_ts = cb[0] if (cb and cb[0] > 0) else float(c_win_rows[0]["ts"])
                     c_last_ts = cb[1] if (cb and cb[1] > 0) else float(c_win_rows[-1]["ts"])
                     c_total_calls = cb[2] if (cb and cb[2] > 0) else len(c_win_rows)
+                    if include_turns:
+                        c_disp_rows = c_win_rows[-40:]
+                        c_turns, _ = _build_turn_list(c_disp_rows, now, fit_map=c_fit_map)
+                        c_truncated = c_total_calls > len(c_turns)
+                    else:
+                        c_turns = []
+                        c_truncated = c_total_calls > 0
                     c_cache = round((c_cr / c_in) * 100.0, 1) if c_in > 0 else 0.0
                     c_role = str(c_meta.get("role_label") or ("安全审查" if c_dom_model == "Codex Auto-Review" else "子会话"))
                     c_title = str(c_meta.get("title") or f"{c_role} {csid[:8]}")
@@ -1679,7 +1887,7 @@ def build_live_snapshot(
                             "lastActiveFull": _fmt_full_dt(c_last_ts),
                             "calls": len(c_win_rows),
                             "totalCalls": c_total_calls,
-                            "truncated": c_total_calls > len(c_turns),
+                            "truncated": c_truncated,
                             "totK": round(c_tot / 1000.0, 1),
                             "outK": round(c_out / 1000.0, 1),
                             "cache": c_cache,
@@ -1721,9 +1929,15 @@ def build_live_snapshot(
                 if s_own_fit:
                     s_fit_map[("*", "*")] = s_own_fit
 
-                disp_rows = disp_source[-60:]
-                turns_out, _ = _build_turn_list(disp_rows, now, fit_map=s_fit_map)
-                sess_gap_bins = _build_session_gap_bins(disp_source)
+                if include_turns:
+                    disp_rows = disp_source[-60:]
+                    turns_out, _ = _build_turn_list(disp_rows, now, fit_map=s_fit_map)
+                    sess_gap_bins = _build_session_gap_bins(disp_source)
+                    s_truncated = len(disp_source) > len(disp_rows)
+                else:
+                    turns_out = []
+                    sess_gap_bins = []
+                    s_truncated = len(disp_source) > 0
 
                 first_candidates = [min(float(r["ts"]) for r in all_member_win_rows)]
                 if disp_source:
@@ -1743,13 +1957,25 @@ def build_live_snapshot(
                 s_client = str(root_meta.get("client") or all_member_win_rows[-1].get("client") or "native")
                 extra_tag = str(root_meta.get("extra_tag") or "")
 
-                s_in = sum(int(r["total_input"]) for r in all_member_win_rows)
-                s_cr = sum(int(r["cache_read"]) for r in all_member_win_rows)
-                s_cw = sum(int(r["cache_write"]) for r in all_member_win_rows)
+                (
+                    roll_tot_tok,
+                    s_in,
+                    _s_unc,
+                    s_cr,
+                    s_cw,
+                    roll_out_tok,
+                    _s_reas,
+                    roll_cost_raw,
+                    _s_saved,
+                    _s_retry,
+                    _s_comp,
+                    sw_in,
+                    sw_cr,
+                    roll_dur,
+                    roll_idle_sec,
+                ) = _summarize_rows(all_member_win_rows)
                 s_cache = round((s_cr / s_in) * 100.0, 1) if s_in > 0 else 0.0
                 s_cwrite = round((s_cw / s_in) * 100.0, 1) if (s_in > 0 and s_cw > 0) else None
-                sw_in = sum(int(r["total_input"]) for r in all_member_win_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
-                sw_cr = sum(int(r["cache_read"]) for r in all_member_win_rows if int(r["turn_index"]) > 1 and not int(r.get("is_compaction") or 0))
                 s_warm = round((sw_cr / sw_in) * 100.0, 1) if sw_in > 0 else s_cache
 
                 child_summary = {
@@ -1760,19 +1986,23 @@ def build_live_snapshot(
                     "cost": round(sum(c["cost"] for c in children_out), 2),
                 }
 
-                roll_tot_k = round(sum(int(r["total_tokens"]) for r in all_member_win_rows) / 1000.0, 1)
-                roll_out_k = round(sum(int(r["output_tokens"]) for r in all_member_win_rows) / 1000.0, 1)
-                roll_cost = round(sum(float(r["cost_usd"]) for r in all_member_win_rows), 2)
-                roll_dur = sum(float(r["duration_sec"] or 0.0) + float(r["tool_sec"] or 0.0) for r in all_member_win_rows)
+                roll_tot_k = round(roll_tot_tok / 1000.0, 1)
+                roll_out_k = round(roll_out_tok / 1000.0, 1)
+                roll_cost = round(roll_cost_raw, 2)
                 roll_vis, roll_e2e, roll_raw = _aggregate_tps(all_member_win_rows)
-                roll_ttft_vals = [float(r["ttft_sec"]) for r in all_member_win_rows if r["ttft_sec"] is not None]
+                roll_ttft_vals = [
+                    float(r["ttft_sec"])
+                    for r in all_member_win_rows
+                    if r["ttft_sec"] is not None and not _is_retry_row(r)
+                ]
+                s_has_non_native = any(not r.get("has_native_timing") for r in all_member_win_rows)
                 roll_ttft: float | None = round(_percentile(roll_ttft_vals, 0.5), 2) if roll_ttft_vals else None
                 roll_ttft_est = False
                 roll_raw_est = False
-                if roll_ttft is None and s_fit:
+                if roll_ttft is None and s_has_non_native and s_fit:
                     roll_ttft = s_fit["ttft"]
                     roll_ttft_est = True
-                if roll_raw is None and s_fit:
+                if roll_raw is None and s_has_non_native and s_fit:
                     s_tw_otps, s_tw_est = _compute_bucket_otps(all_member_win_rows, s_fit_map, allow_local_fit=False)
                     roll_raw = s_tw_otps if s_tw_otps is not None else s_fit["otps"]
                     roll_raw_est = s_tw_est if s_tw_otps is not None else True
@@ -1806,7 +2036,8 @@ def build_live_snapshot(
                         "title": title,
                         "calls": len(all_member_win_rows),
                         "mainCalls": len(disp_source),
-                        "truncated": len(disp_source) > len(disp_rows),
+                        "winCalls": len(main_win_rows),
+                        "truncated": s_truncated,
                         "cache": s_cache,
                         "cacheBreak": {
                             "read": s_cache,
@@ -1838,6 +2069,7 @@ def build_live_snapshot(
                             "rawTps": roll_raw,
                             "rawEst": roll_raw_est,
                             "durSec": round(roll_dur, 1),
+                            "idleSec": round(roll_idle_sec, 0),
                             "cost": roll_cost,
                         },
                         "gapBins": sess_gap_bins,

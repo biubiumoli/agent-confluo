@@ -15,6 +15,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -33,6 +34,7 @@ from .common import (
     open_third_party_sqlite_ro,
     parse_ts,
     safe_int,
+    scandir_safe_regular_files,
 )
 
 
@@ -97,38 +99,28 @@ def discover_codex_files(
     want_zst = has_zstd_decoder() if include_zst is None else bool(include_zst)
     max_days = _codex_zst_max_age_days(zst_max_age_days)
     cutoff_ts = (time.time() - max_days * 86400.0) if max_days > 0 else 0.0
+    suffixes: tuple[str, ...] = (".jsonl", ".jsonl.zst") if want_zst else (".jsonl",)
 
     files: list[Path] = []
     plain_paths: set[str] = set()
+    zst_cands: list[tuple[Path, os.stat_result]] = []
     for sub in ("sessions", "archived_sessions"):
         d = base / sub
-        if not d.is_dir() or d.is_symlink():
+        for p, st in scandir_safe_regular_files(d, suffixes, recursive=True):
+            sp = str(p)
+            if sp.endswith(".jsonl"):
+                files.append(p)
+                plain_paths.add(sp)
+            else:
+                zst_cands.append((p, st))
+
+    for p, st in zst_cands:
+        # Prefer uncompressed sibling if both exist simultaneously during rotation
+        if str(p)[:-4] in plain_paths:
             continue
-        try:
-            for p in d.rglob("*.jsonl"):
-                if is_safe_regular_file(p, root=d):
-                    files.append(p)
-                    plain_paths.add(str(p))
-        except OSError:
+        if cutoff_ts > 0.0 and st.st_mtime < cutoff_ts:
             continue
-        if want_zst:
-            try:
-                for p in d.rglob("*.jsonl.zst"):
-                    if not is_safe_regular_file(p, root=d):
-                        continue
-                    # Prefer uncompressed sibling if both exist simultaneously during rotation
-                    sibling = str(p)[:-4]
-                    if sibling in plain_paths:
-                        continue
-                    if cutoff_ts > 0.0:
-                        try:
-                            if p.stat().st_mtime < cutoff_ts:
-                                continue
-                        except OSError:
-                            continue
-                    files.append(p)
-            except OSError:
-                continue
+        files.append(p)
     return sorted(files)
 
 
@@ -146,24 +138,13 @@ def count_recent_codex_zst_files(
     cnt = 0
     for sub in ("sessions", "archived_sessions"):
         d = base / sub
-        if not d.is_dir() or d.is_symlink():
-            continue
-        try:
-            for p in d.rglob("*.jsonl.zst"):
-                if not is_safe_regular_file(p, root=d):
-                    continue
-                sib = str(p)[:-4]
-                if sib in excluded or Path(sib).exists():
-                    continue
-                if cutoff_ts > 0.0:
-                    try:
-                        if p.stat().st_mtime < cutoff_ts:
-                            continue
-                    except OSError:
-                        continue
-                cnt += 1
-        except OSError:
-            continue
+        for p, st in scandir_safe_regular_files(d, (".jsonl.zst",), recursive=True):
+            sib = str(p)[:-4]
+            if sib in excluded or os.path.exists(sib):
+                continue
+            if cutoff_ts > 0.0 and st.st_mtime < cutoff_ts:
+                continue
+            cnt += 1
     return cnt
 
 
@@ -248,18 +229,31 @@ def load_codex_historical_daily_tokens(
 
     daily_toks: dict[tuple[int, int, int], int] = defaultdict(int)
     known_paths = discovered_paths if discovered_paths is not None else {str(p) for p in discover_codex_files(base)}
+    base_str = str(base)
+    try:
+        resolved_base_str = str(base.resolve())
+    except OSError:
+        resolved_base_str = base_str
+    base_prefix = base_str + os.sep
     known_resolved: set[str] = set()
     for kp in known_paths:
         known_resolved.add(kp)
         if kp.endswith(".jsonl.zst"):
             known_resolved.add(kp[:-4])
-        try:
-            rk = str(Path(kp).resolve())
-            known_resolved.add(rk)
-            if rk.endswith(".jsonl.zst"):
-                known_resolved.add(rk[:-4])
-        except OSError:
-            pass
+        if kp.startswith(base_prefix):
+            if resolved_base_str != base_str:
+                rk = resolved_base_str + kp[len(base_str) :]
+                known_resolved.add(rk)
+                if rk.endswith(".jsonl.zst"):
+                    known_resolved.add(rk[:-4])
+        else:
+            try:
+                rk = str(Path(kp).resolve())
+                known_resolved.add(rk)
+                if rk.endswith(".jsonl.zst"):
+                    known_resolved.add(rk[:-4])
+            except OSError:
+                pass
 
     try:
         with open_third_party_sqlite_ro(state_db, root=base) as con:
@@ -1048,20 +1042,39 @@ def discover_codex_bridge_files(
 
     agy_base = agy_root or default_agy_root()
     brain_dir = agy_base / "brain"
-    if brain_dir.is_dir() and not brain_dir.is_symlink():
+    try:
+        brain_ok = stat.S_ISDIR(os.lstat(brain_dir).st_mode)
+    except OSError:
+        brain_ok = False
+    if brain_ok:
         try:
-            for conv in sorted(brain_dir.iterdir()):
-                if not conv.is_dir() or conv.is_symlink():
+            with os.scandir(brain_dir) as it:
+                conv_entries = sorted(it, key=lambda e: e.name)
+            for conv in conv_entries:
+                try:
+                    if conv.is_symlink() or not conv.is_dir(follow_symlinks=False):
+                        continue
+                    sg_dir = os.path.join(conv.path, ".system_generated")
+                    if not stat.S_ISDIR(os.lstat(sg_dir).st_mode):
+                        continue
+                    logs_dir = os.path.join(sg_dir, "logs")
+                    if not stat.S_ISDIR(os.lstat(logs_dir).st_mode):
+                        continue
+                    full_p = os.path.join(logs_dir, "transcript_full.jsonl")
+                    try:
+                        if stat.S_ISREG(os.lstat(full_p).st_mode):
+                            out.append(("agy_transcript", Path(full_p)))
+                            continue
+                    except OSError:
+                        pass
+                    comp_p = os.path.join(logs_dir, "transcript.jsonl")
+                    try:
+                        if stat.S_ISREG(os.lstat(comp_p).st_mode):
+                            out.append(("agy_transcript", Path(comp_p)))
+                    except OSError:
+                        pass
+                except OSError:
                     continue
-                logs_dir = conv / ".system_generated" / "logs"
-                if not logs_dir.is_dir() or logs_dir.is_symlink():
-                    continue
-                full_p = logs_dir / "transcript_full.jsonl"
-                comp_p = logs_dir / "transcript.jsonl"
-                if is_safe_regular_file(full_p, root=brain_dir):
-                    out.append(("agy_transcript", full_p))
-                elif is_safe_regular_file(comp_p, root=brain_dir):
-                    out.append(("agy_transcript", comp_p))
         except OSError:
             pass
     return out

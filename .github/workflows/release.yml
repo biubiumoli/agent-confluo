@@ -1,0 +1,100 @@
+name: Release Assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag to build and upload wheel/sdist assets for (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-assets-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [[ ! "$TAG" =~ ^v?[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build lightweight wheel and sdist
+        env:
+          EXPECTED_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build
+          python -m build
+          EXPECTED_WHL="dist/agent_confluo-${EXPECTED_VER}-py3-none-any.whl"
+          if [[ ! -f "$EXPECTED_WHL" ]]; then
+            echo "Expected wheel $EXPECTED_WHL not found; built files:" >&2
+            ls -la dist/ >&2
+            exit 1
+          fi
+          ls -lh dist/
+
+      - name: Smoke-test built wheel in isolated venv
+        env:
+          EXPECTED_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/confluo-release-smoke
+          /tmp/confluo-release-smoke/bin/pip install --no-deps "dist/agent_confluo-${EXPECTED_VER}-py3-none-any.whl"
+          cd /tmp
+          VER_OUT="$(/tmp/confluo-release-smoke/bin/confluo --version)"
+          echo "Smoke version: $VER_OUT"
+          [[ "$VER_OUT" == "agent-confluo ${EXPECTED_VER}" ]]
+          /tmp/confluo-release-smoke/bin/python -c "
+          import http.client, threading
+          from agent_confluo.server import create_server
+          srv, _ = create_server(host='127.0.0.1', port=0, demo=True)
+          port = srv.server_address[1]
+          t = threading.Thread(target=srv.serve_forever, daemon=True)
+          t.start()
+          try:
+              conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+              conn.request('GET', '/api/health', headers={'Host': f'127.0.0.1:{port}'})
+              resp = conn.getresponse()
+              body = resp.read()
+              assert resp.status == 200 and b'\"ok\":true' in body.replace(b' ', b''), (resp.status, body)
+          finally:
+              srv.shutdown()
+              srv.server_close()
+          print('Release wheel smoke test passed!')
+          "
+
+      - name: Generate SHA256SUMS and upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber

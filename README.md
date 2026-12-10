@@ -99,6 +99,8 @@ agent-confluo
 confluo
 ```
 
+> 弱网或代理环境下，可直接从 [GitHub Releases](https://github.com/biubiumoli/agent-confluo/releases/latest) 复制对应版本的轻量 `.whl` 链接安装（约 6 MB，免克隆历史截图、无需编译）：`uv tool install <Release .whl 链接>`；后续执行 `confluo update` 也会自动优先拉取 Release `.whl`（回退至版本源码压缩包）并核验版本号生效。
+
 ### 一行免安装直接试跑
 
 如果只想快速体验，不希望写入全局环境，可使用 `uvx` 一行命令临时运行：

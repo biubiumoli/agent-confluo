@@ -347,7 +347,7 @@ def render_macos_plist(
         "  <key>KeepAlive</key>\n"
         "  <true/>\n\n"
         "  <key>ProcessType</key>\n"
-        "  <string>Background</string>\n\n"
+        "  <string>Interactive</string>\n\n"
         "  <key>StandardOutPath</key>\n"
         f"  <string>{log_str}</string>\n\n"
         "  <key>StandardErrorPath</key>\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 from collections.abc import Callable
 import errno
 import hashlib
@@ -129,13 +130,16 @@ class ConfluoContext:
         self.port_fallback_from: int | None = None
         self.themes_dir = themes_dir if themes_dir is not None else default_themes_dir()
         self._sync_lock = threading.Lock()
+        self._bg_sync_lock = threading.Lock()
+        self._bg_sync_running: bool = False
+        self._bg_sync_thread: threading.Thread | None = None
         self._quota_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
         self._quota_rev: int = 0
-        self._snap_cache: dict[tuple[Any, ...], bytes] = {}
+        self._snap_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._html_cache: tuple[int, int, bytes, str, str] | None = None
         self._art_assets: dict[str, tuple[bytes, str, str]] = {}
@@ -214,7 +218,7 @@ class ConfluoContext:
                 "scanMs": 0.0,
                 "lastScanTs": time.time(),
             }
-        self.ensure_fresh_logs(max_age_sec=2.5)
+        self.ensure_fresh_logs(max_age_sec=2.5, blocking=False)
         return {
             "ok": True,
             "mode": "live",
@@ -277,19 +281,47 @@ class ConfluoContext:
             self._snap_cache.clear()
         return res
 
-    def ensure_fresh_logs(self, max_age_sec: float = 2.0) -> None:
-        """Auto-run fast incremental local disk scan (~25ms warm, zero network) if stale."""
+    def ensure_fresh_logs(self, max_age_sec: float = 2.0, *, blocking: bool = True) -> None:
+        """Auto-run incremental local disk scan if stale.
+
+        - `blocking=True` (default): synchronous scan for CLI/cloud/unit tests requiring immediate freshness.
+        - `blocking=False`: stale-while-revalidate for interactive HTTP requests — triggers at most one
+          on-demand background daemon thread when stale (zero idle polling timers, zero request blocking).
+        """
         if self.demo or self.store is None:
             return
-        if (time.time() - self.store.last_scan_ts) < max_age_sec:
+        now = time.time()
+        if self.store.last_scan_ts > 0.0 and (now - self.store.last_scan_ts) < max_age_sec:
             return
-        with self._sync_lock:
-            if (time.time() - self.store.last_scan_ts) >= max_age_sec:
-                prev_rev = self.store.revision
-                self.store.sync()
-                if self.store.revision != prev_rev:
-                    with self._cache_lock:
-                        self._snap_cache.clear()
+        if blocking or self.store.last_scan_ts <= 0.0:
+            with self._sync_lock:
+                if self.store.last_scan_ts <= 0.0 or (time.time() - self.store.last_scan_ts) >= max_age_sec:
+                    self.store.sync()
+            return
+
+        with self._bg_sync_lock:
+            if self._bg_sync_running:
+                return
+            self._bg_sync_running = True
+
+        def _bg_worker() -> None:
+            try:
+                with self._sync_lock:
+                    if self.store is not None and (time.time() - self.store.last_scan_ts) >= max_age_sec:
+                        self.store.sync()
+            except Exception:
+                pass
+            finally:
+                with self._bg_sync_lock:
+                    self._bg_sync_running = False
+
+        try:
+            t = threading.Thread(target=_bg_worker, name="confluo-bg-sync", daemon=True)
+            self._bg_sync_thread = t
+            t.start()
+        except Exception:
+            with self._bg_sync_lock:
+                self._bg_sync_running = False
 
     def get_snapshot_bytes(
         self,
@@ -299,22 +331,39 @@ class ConfluoContext:
         client: str,
         mod: str | None,
         mod_pf: str | None = None,
+        include_turns: bool = True,
+        blocking_sync: bool = False,
     ) -> bytes:
-        """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication."""
+        """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
         if self.demo or self.store is None:
             snap = build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
             return json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
-        self.ensure_fresh_logs(max_age_sec=2.5)
+        self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
         slot_sec = 60 if rng == "1h" else (120 if rng == "today" else (180 if rng == "1d" else 300))
-        key = (self.store.revision, self._quota_rev, int(now // slot_sec), rng, pf, client, mod or "", mod_pf or "")
+        if pf in self.store.platform_revisions:
+            rev_scope: tuple[Any, ...] = (pf, self.store.platform_revisions[pf], self.store.meta_revision)
+        else:
+            rev_scope = ("all", self.store.revision, self.store.meta_revision)
+        key = (
+            rev_scope,
+            self._quota_rev,
+            int(now // slot_sec),
+            rng,
+            pf,
+            client,
+            mod or "",
+            mod_pf or "",
+            include_turns,
+        )
 
         while True:
             wait_ev: threading.Event | None = None
             with self._cache_lock:
                 cached = self._snap_cache.get(key)
                 if cached is not None:
+                    self._snap_cache.move_to_end(key)
                     return cached
                 wait_ev = self._inflight.get(key)
                 if wait_ev is None:
@@ -324,12 +373,21 @@ class ConfluoContext:
             wait_ev.wait(timeout=15.0)
 
         try:
-            snap = build_live_snapshot(self.store, rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+            snap = build_live_snapshot(
+                self.store,
+                rng=rng,
+                pf=pf,
+                client=client,
+                mod=mod,
+                mod_pf=mod_pf,
+                include_turns=include_turns,
+            )
             encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             with self._cache_lock:
-                if len(self._snap_cache) >= _SNAPSHOT_CACHE_MAX:
-                    self._snap_cache.clear()
                 self._snap_cache[key] = encoded
+                self._snap_cache.move_to_end(key)
+                while len(self._snap_cache) > _SNAPSHOT_CACHE_MAX:
+                    self._snap_cache.popitem(last=False)
             return encoded
         finally:
             with self._cache_lock:
@@ -612,7 +670,16 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     client = (qs.get("client") or ["all"])[0]
                     mod = (qs.get("mod") or [""])[0] or None
                     mod_pf = (qs.get("mod_pf") or [""])[0] or None
-                    body = ctx.get_snapshot_bytes(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+                    want_turns = (qs.get("turns") or ["0"])[0] == "1"
+                    body = ctx.get_snapshot_bytes(
+                        rng=rng,
+                        pf=pf,
+                        client=client,
+                        mod=mod,
+                        mod_pf=mod_pf,
+                        include_turns=want_turns,
+                        blocking_sync=False,
+                    )
                     self._send_bytes(body, "application/json; charset=utf-8")
                     return
 
@@ -625,7 +692,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     if ctx.demo or ctx.store is None:
                         self._send_json({"ok": True, "demo": True, "turns": None})
                         return
-                    ctx.ensure_fresh_logs()
+                    ctx.ensure_fresh_logs(max_age_sec=2.5, blocking=False)
                     data = get_session_all_turns(ctx.store, pf_arg, sid_arg)
                     self._send_json(data)
                     return

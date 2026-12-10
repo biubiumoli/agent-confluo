@@ -2466,10 +2466,61 @@ const initThemeRaw = (() => {
   } catch(_) {}
   return 'A1';
 })();
+const VALID_RNGS = ['1h', 'today', '1d', '7d', '30d'];
+const VALID_ACT_MODES = ['daily', 'weekly', 'cum'];
+const VALID_HMS = ['otps', 'e2e'];
 const initRngRaw = (() => {
   const qp = urlParams.get('rng');
-  return ['1h','today','1d','7d','30d'].includes(qp) ? qp : '7d';
+  if (VALID_RNGS.includes(qp)) return qp;
+  try {
+    const saved = localStorage.getItem('confluo_rng');
+    if (VALID_RNGS.includes(saved)) return saved;
+  } catch(_) {}
+  return '7d';
 })();
+const initActModeRaw = (() => {
+  try {
+    const saved = localStorage.getItem('confluo_act_mode');
+    if (VALID_ACT_MODES.includes(saved)) return saved;
+  } catch(_) {}
+  return 'daily';
+})();
+const initHmRaw = (() => {
+  try {
+    const saved = localStorage.getItem('confluo_hm');
+    if (VALID_HMS.includes(saved)) return saved;
+  } catch(_) {}
+  return 'otps';
+})();
+function persistRngPreference(rng) {
+  if (!VALID_RNGS.includes(rng)) return;
+  try { localStorage.setItem('confluo_rng', rng); } catch(_) {}
+  try {
+    if ((window.location.protocol === 'http:' || window.location.protocol === 'https:') && window.history && typeof window.history.replaceState === 'function') {
+      const sp = new URLSearchParams(window.location.search || '');
+      if (sp.has('rng') && sp.get('rng') !== rng) {
+        sp.set('rng', rng);
+        const nextUrl = `${window.location.pathname}?${sp.toString()}${window.location.hash || ''}`;
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+  } catch(_) {}
+}
+function setRngPreference(rng) {
+  if (!VALID_RNGS.includes(rng)) return;
+  ST.rng = rng;
+  persistRngPreference(rng);
+}
+function setActModePreference(mode) {
+  if (!VALID_ACT_MODES.includes(mode)) return;
+  ST.actMode = mode;
+  try { localStorage.setItem('confluo_act_mode', mode); } catch(_) {}
+}
+function setHmPreference(mode) {
+  if (!VALID_HMS.includes(mode)) return;
+  ST.hm = mode;
+  try { localStorage.setItem('confluo_hm', mode); } catch(_) {}
+}
 const savedQuotaPolicyRaw = (() => {
   try {
     const v = localStorage.getItem('confluo_quota_policy');
@@ -2498,7 +2549,7 @@ const initLangRaw = (() => {
 const ST = {
   lang: initLangRaw,
   tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw,
-  rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', hm:'otps', actMode:'daily', dm:'tok', tm:'time', bm:'calls',
+  rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:0,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
@@ -5322,6 +5373,8 @@ function getSeriesFor(ds, pfId, kpi) {
    ============================================================================ */
 
 let _fetchSeq = 0;
+let _snapAbortCtrl = null;
+let _snapInFlightKind = null; // 'user' | 'bg' | null
 let _didAutoQuotaCheck = false;
 
 function getAgyQuotaAgeSec(data) {
@@ -5334,11 +5387,56 @@ function getAgyQuotaAgeSec(data) {
   return Math.max(0, Date.now() / 1000 - oldest);
 }
 
+const _SNAP_MEM_CACHE_MAX = 24;
 const _snapMemCache = new Map();
 let _cloudBundlePromise = null;
 let _cloudBundleRev = null;
 let _didRegisterCloudSw = false;
 let _swMsgBound = false;
+
+function _putSnapMemCache(scopeKey, data) {
+  if (_snapMemCache.has(scopeKey)) {
+    _snapMemCache.delete(scopeKey);
+  } else if (_snapMemCache.size >= _SNAP_MEM_CACHE_MAX) {
+    const oldestKey = _snapMemCache.keys().next().value;
+    if (oldestKey !== undefined) _snapMemCache.delete(oldestKey);
+  }
+  _snapMemCache.set(scopeKey, {
+    data,
+    rev: ST.lastRev ?? null,
+    quotaRev: ST.lastQuotaRev ?? null,
+    cloudSyncedAt: ST.cloudSyncedAt || 0,
+    savedAt: Date.now()
+  });
+}
+
+function _isSnapEntryFresh(entry, rng) {
+  if (!entry || !entry.data) return false;
+  if (ST.serverMode === 'demo') return true;
+  if (ST.isCloud) {
+    return entry.rev === (ST.lastRev ?? null)
+      && entry.quotaRev === (ST.lastQuotaRev ?? null)
+      && entry.cloudSyncedAt === (ST.cloudSyncedAt || 0);
+  }
+  const ttlMs = (rng === '1h' || rng === 'today') ? 30000 : 60000;
+  return entry.rev === (ST.lastRev ?? null)
+    && entry.quotaRev === (ST.lastQuotaRev ?? null)
+    && (Date.now() - entry.savedAt) < ttlMs;
+}
+
+function _isSnapEntrySwrEligible(entry) {
+  if (!entry || !entry.data) return false;
+  if (ST.isCloud || ST.serverMode !== 'live') return false;
+  return (Date.now() - entry.savedAt) <= 60000;
+}
+
+function _abortInFlightSnapshot() {
+  if (_snapAbortCtrl) {
+    try { _snapAbortCtrl.abort(); } catch (_) {}
+    _snapAbortCtrl = null;
+    _snapInFlightKind = null;
+  }
+}
 
 function isLikelyCloudHost() {
   return window.location.protocol === 'https:' && !['127.0.0.1', 'localhost', '::1'].includes(window.location.hostname);
@@ -5389,7 +5487,7 @@ function _applyCloudMetaEnvelope(metaObj) {
       checked: Boolean(u.checked),
       checkedAt: Number(u.checkedAt || 0),
       status: u.checked ? 'cached' : 'never_checked',
-      currentVersion: String(u.currentVersion || metaObj.version || '0.2.1'),
+      currentVersion: String(u.currentVersion || metaObj.version || '0.2.2'),
       currentCommit: String(u.currentCommit || ''),
       latestVersion: String(u.latestVersion || ''),
       latestCommit: String(u.latestCommit || ''),
@@ -5449,11 +5547,12 @@ async function prefetchCloudBundle(force = false, applyCurrent = false) {
         ST.connectionError = false;
         if (payload.meta) _applyCloudMetaEnvelope(payload.meta);
         for (const [k, snap] of Object.entries(payload.slices)) {
-          if (snap && typeof snap === 'object') _snapMemCache.set(k, snap);
+          if (snap && typeof snap === 'object') _putSnapMemCache(k, snap);
         }
         _cloudBundleRev = `${ST.lastRev || ''}|${ST.cloudSyncedAt || 0}`;
         if (applyCurrent && _snapMemCache.has(_currentScopeKey())) {
-          _applySnapshotData(_snapMemCache.get(_currentScopeKey()), { skipBundlePrefetch: true });
+          const curEntry = _snapMemCache.get(_currentScopeKey());
+          if (curEntry?.data) _applySnapshotData(curEntry.data, { skipBundlePrefetch: true });
         } else {
           renderLiveBadge();
           renderUpdateBadge();
@@ -5489,17 +5588,30 @@ function _applySnapshotData(data, opts = {}) {
   if (data.meta?.cloud?.quotaRev !== undefined) ST.lastQuotaRev = Number(data.meta.cloud.quotaRev);
   ST.cloudHostLabel = String(data.meta?.cloud?.hostLabel || ST.cloudHostLabel || '');
   ST.snap = data;
-  if (ST.rng === '7d' && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
+  if (!opts._isSwr && VALID_RNGS.includes(ST.rng) && (!data.meta?.rng || data.meta.rng === ST.rng) && ST.pf === 'all' && ST.client === 'all' && !ST.mod && ST.serverMode === 'live') {
     try {
-      const slimSessions = Array.isArray(data.sessions)
-        ? data.sessions.slice(0, ST.isCloud ? 24 : 16).map(s => ({
-            ...s,
-            turns: [],
-            children: Array.isArray(s.children) ? s.children.slice(0, 12).map(ch => ({ ...ch, turns: [] })) : []
-          }))
-        : [];
-      const slimBoot = { ...data, sessions: slimSessions };
-      localStorage.setItem('confluo_boot_snap_7d_v3', JSON.stringify({ rng: '7d', savedAt: Date.now(), data: slimBoot }));
+      const makeSlimBoot = maxSessions => {
+        const slimSessions = Array.isArray(data.sessions)
+          ? data.sessions.slice(0, maxSessions).map(s => ({
+              ...s,
+              turns: [],
+              gapBins: [],
+              truncated: Boolean(s.truncated || (s.mainCalls || 0) > 0),
+              children: Array.isArray(s.children)
+                ? s.children.slice(0, 12).map(ch => ({ ...ch, turns: [], truncated: Boolean(ch.truncated || (ch.totalCalls || ch.calls || 0) > 0) }))
+                : []
+            }))
+          : [];
+        return JSON.stringify({ rng: ST.rng, pf: 'all', savedAt: Date.now(), data: { ...data, sessions: slimSessions } });
+      };
+      let encoded = makeSlimBoot(ST.isCloud ? 24 : 16);
+      if (encoded.length > 262144) encoded = makeSlimBoot(8);
+      if (encoded.length <= 262144) {
+        localStorage.setItem('confluo_boot_snap_v4', encoded);
+        localStorage.removeItem('confluo_boot_snap_7d_v3');
+        localStorage.removeItem('confluo_boot_snap_7d_v2');
+        localStorage.removeItem('confluo_boot_snap_v1');
+      }
     } catch (_) {}
   }
   const agyH = (data.harnesses || []).find(h => h.id === 'Antigravity');
@@ -5517,7 +5629,7 @@ function _applySnapshotData(data, opts = {}) {
 
   // If the user switched ranges while filtered to a platform that has 0 calls in this new window
   // (while other installed platforms do have calls), auto-reset to 'all' instead of showing an empty dead platform.
-  if (!opts._autoResetPf && ST.pf !== 'all') {
+  if (!opts._isSwr && !opts._autoResetPf && ST.pf !== 'all') {
     const instH = (data.harnesses || []).filter(h => ST.installed[h.id]);
     const selH = instH.find(h => h.id === ST.pf);
     const hasOtherActive = instH.some(h => h.id !== ST.pf && Number(h.calls || 0) > 0);
@@ -5568,16 +5680,33 @@ function _applySnapshotData(data, opts = {}) {
 
 async function fetchSnapshot(opts = {}) {
   if (window.location.protocol === 'file:') return { ok: false, applied: false };
+  const isBg = Boolean(opts.background);
+  if (isBg && _snapInFlightKind === 'user') {
+    return { ok: true, applied: false, skipped: true };
+  }
   const scopeKey = _currentScopeKey();
-  if (!opts.bypassCache && _snapMemCache.has(scopeKey)) {
-    const cached = _snapMemCache.get(scopeKey);
+  const cachedEntry = !opts.bypassCache ? _snapMemCache.get(scopeKey) : null;
+  if (cachedEntry && _isSnapEntryFresh(cachedEntry, ST.rng)) {
+    if (!isBg) {
+      _abortInFlightSnapshot();
+      ++_fetchSeq;
+    }
     if (opts.skipIfModalOpen && document.getElementById('modal-mask')?.classList.contains('open')) {
       return { ok: true, applied: false };
     }
-    _applySnapshotData(cached, opts);
+    _applySnapshotData(cachedEntry.data, opts);
     return { ok: true, applied: true, fromCache: true };
   }
+  _abortInFlightSnapshot();
   const seq = ++_fetchSeq;
+  let appliedSwr = false;
+  if (cachedEntry && !opts.noSwr && !isBg && !opts.skipIfModalOpen && _isSnapEntrySwrEligible(cachedEntry)) {
+    _applySnapshotData(cachedEntry.data, { ...opts, _isSwr: true });
+    appliedSwr = true;
+  }
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  _snapAbortCtrl = ctrl;
+  _snapInFlightKind = isBg ? 'bg' : 'user';
   const params = new URLSearchParams({
     rng: ST.rng,
     pf: ST.pf,
@@ -5585,8 +5714,13 @@ async function fetchSnapshot(opts = {}) {
     mod: ST.mod || '',
     mod_pf: ST.modPf || ''
   });
+  const fetchOpts = { cache: 'no-store', redirect: 'manual' };
+  if (ctrl) fetchOpts.signal = ctrl.signal;
   try {
-    const resp = await fetch(`/api/snapshot?${params.toString()}`, { cache: 'no-store', redirect: 'manual' });
+    const resp = await fetch(`/api/snapshot?${params.toString()}`, fetchOpts);
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
+      return { ok: false, applied: false, aborted: true };
+    }
     if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
       ST.authExpired = true;
       ST.connectionError = true;
@@ -5595,21 +5729,31 @@ async function fetchSnapshot(opts = {}) {
     }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    if (seq !== _fetchSeq) return { ok: true, applied: false };
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
+      return { ok: false, applied: false, aborted: true };
+    }
     if (opts.skipIfModalOpen && document.getElementById('modal-mask')?.classList.contains('open')) {
       return { ok: true, applied: false };
     }
-    _snapMemCache.set(scopeKey, data);
+    _putSnapMemCache(scopeKey, data);
     _applySnapshotData(data, opts);
     return { ok: true, applied: true };
   } catch (err) {
+    if (err?.name === 'AbortError' || ctrl?.signal?.aborted || seq !== _fetchSeq) {
+      return { ok: false, applied: false, aborted: true };
+    }
     await _probeCloudAuthExpired();
     ST.connectionError = true;
     if (!ST.serverConnected) {
       ST.serverMode = 'error';
     }
     render();
-    return { ok: false, applied: false };
+    return { ok: false, applied: appliedSwr, fromSwr: appliedSwr };
+  } finally {
+    if (_snapAbortCtrl === ctrl) {
+      _snapAbortCtrl = null;
+      _snapInFlightKind = null;
+    }
   }
 }
 
@@ -5640,12 +5784,14 @@ async function refreshLiveLogs() {
   }
 }
 
-async function ensureFullTurns(pf, rawId, cacheKey) {
+async function ensureFullTurns(pf, rawId, cacheKey, opts = {}) {
   if (!ST.serverConnected || ST.serverMode !== 'live' || !pf || !rawId) return;
-  if (ST.fullTurnsCache[cacheKey]?.ok || ST.loadingTurns.has(cacheKey)) return;
+  const force = Boolean(opts && opts.force);
+  const hadCached = Boolean(ST.fullTurnsCache[cacheKey]?.ok);
+  if ((!force && hadCached) || ST.loadingTurns.has(cacheKey)) return;
   const epoch = ST.turnsEpoch;
   ST.loadingTurns.add(cacheKey);
-  render();
+  if (!hadCached) render();
   try {
     const qs = new URLSearchParams({ pf, sid: rawId });
     const resp = await fetch(`/api/session/turns?${qs.toString()}`, { cache: 'no-store' });
@@ -5809,7 +5955,7 @@ function renderUpdateBadge() {
     return;
   }
   const info = ST.updateInfo;
-  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.1';
+  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.2';
   const hasUpd = Boolean(info && info.hasUpdate);
   btn.classList.remove('hidden');
   if (hasUpd) {
@@ -5910,7 +6056,7 @@ function openUpdateModal() {
   ST.activeModal = { kind: 'update', gen };
   const info = ST.updateInfo || {
     ok: true, checked: false, checkedAt: 0, status: 'never_checked',
-    currentVersion: '0.2.1', currentCommit: '', latestVersion: '', latestCommit: '',
+    currentVersion: '0.2.2', currentCommit: '', latestVersion: '', latestCommit: '',
     hasUpdate: false, source: '', summary: '', releaseUrl: 'https://github.com/biubiumoli/agent-confluo',
     installMethod: 'pip', upgradeCommand: 'confluo update', rawCommand: 'confluo update'
   };
@@ -5925,7 +6071,7 @@ function openUpdateModal() {
   const checkedTxt = info.checkedAt > 0
     ? new Date(info.checkedAt * 1000).toLocaleString(isEn() ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
     : L('尚未检查', 'Never checked');
-  const curLabel = `v${escHtml(info.currentVersion || '0.2.1')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
+  const curLabel = `v${escHtml(info.currentVersion || '0.2.2')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
   const safeUrl = _safeGhUrl(info.releaseUrl);
   const upgCmd = String(info.upgradeCommand || 'confluo update');
   const hostSuffix = (ST.isCloud && (info.hostLabel || ST.cloudHostLabel)) ? ` · ${escHtml(info.hostLabel || ST.cloudHostLabel)}` : '';
@@ -6323,16 +6469,19 @@ let LAST_CTX = null;
 const ZOOM_SVG_SM = '<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg>';
 function fmtTurnAnomBadges(tr) {
   const arr = [];
-  if (tr.retry || tr.err) arr.push(`<span class="anom-err">${L('报错重试', 'Retry')}</span>`);
+  const rc = Number(tr.retryCount || 0);
+  if (tr.retry || tr.err || rc > 0) arr.push(`<span class="anom-err">${L('报错重试', 'Retry')}${rc > 1 ? ` ×${rc}` : ''}</span>`);
   if (tr.compaction) arr.push(`<span class="anom-cp">${L('压缩', 'Compact')}</span>`);
   return arr.join(' ');
 }
 
 async function refreshZoomModalAsync(spec, gen, prevState = null) {
   if (ST.serverConnected) {
-    const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo' });
-    if (!res.ok && prevState) {
+    const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo', noSwr: true });
+    if (!res.ok && !res.aborted && prevState) {
+      const rngChanged = ST.rng !== prevState.rng;
       ST.rng = prevState.rng; ST.pf = prevState.pf; ST.mod = prevState.mod; ST.modPf = prevState.modPf; ST.sessPage = prevState.sessPage;
+      if (rngChanged) persistRngPreference(prevState.rng);
       render();
       return;
     }
@@ -6457,7 +6606,7 @@ function openChartZoomModal(spec) {
       </div>`;
     defaultRd = L('左右滑动查看全年 · 点击或悬停任意点位查看当日/当周明细', 'Swipe horizontally across the year · Tap or hover any point for details');
     onWireModal = () => {
-      box.querySelectorAll('[data-zm-am]').forEach(b => b.onclick = () => { ST.actMode = b.dataset.zmAm; render(); openChartZoomModal('act'); });
+      box.querySelectorAll('[data-zm-am]').forEach(b => b.onclick = () => { setActModePreference(b.dataset.zmAm); render(); openChartZoomModal('act'); });
       const rd = document.getElementById('zm-rd');
       const sc = document.getElementById('zm-act-scroll');
       if (sc && sc.scrollWidth > sc.clientWidth) {
@@ -6972,7 +7121,7 @@ function openChartZoomModal(spec) {
   document.getElementById('close-modal').onclick = closeActiveModal;
   box.querySelectorAll('[data-zm-rng]').forEach(b => b.onclick = () => {
     const prev = { rng: ST.rng, pf: ST.pf, mod: ST.mod, modPf: ST.modPf, sessPage: ST.sessPage };
-    ST.rng = b.dataset.zmRng; ST.sessPage = 1;
+    setRngPreference(b.dataset.zmRng); ST.sessPage = 1;
     refreshZoomModalAsync(spec, gen, prev);
   });
   box.querySelectorAll('[data-zm-pf]').forEach(b => b.onclick = () => {
@@ -7007,12 +7156,13 @@ async function syncQuotas(force = true) {
           ST.quotaSynced = true;
           ST.lastActiveQuotaMs = Date.now();
           ST.quotaStatusNote = '';
+          invalidateSnapshotMemCache();
         } else if (res.agyMissing) {
           ST.quotaStatusNote = '需安装官方 agy CLI 才能同步 AGY 额度';
         } else if (res.status && res.status !== 'skipped_manual') {
           ST.quotaStatusNote = `同步未更新 (${res.status})`;
         }
-        await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo' });
+        await fetchSnapshot({ bypassCache: true, keepDemoInstalled: ST.serverMode === 'demo' });
       } else {
         ST.quotaStatusNote = `同步失败 (HTTP ${resp.status})`;
       }
@@ -8087,19 +8237,126 @@ function render(opts = {}) {
       visTps: s.rollup.visTps,
       rawTps: s.rollup.rawTps,
       durStr: fmtSec(s.rollup.durSec),
-      idleStr: baseTurns.length ? calcSt.idleStr : '—',
-      wallStr: fmtSec(s.rollup.durSec),
+      idleStr: baseTurns.length ? calcSt.idleStr : (typeof s.rollup.idleSec === 'number' && Number.isFinite(s.rollup.idleSec) ? fmtSec(s.rollup.idleSec) : '—'),
+      wallStr: (typeof s.rollup.idleSec === 'number' && Number.isFinite(s.rollup.idleSec)) ? fmtSec((s.rollup.durSec || 0) + s.rollup.idleSec) : fmtSec(s.rollup.durSec),
       cost: s.rollup.cost
     } : calcSt;
-    const totalMainTurns = Math.max(baseTurns.length, s.mainCalls || s.turns.length || 0);
+    const totalMainTurns = Math.max(baseTurns.length, s.mainCalls || (s.turns || []).length || 0);
+    const winCallsVal = Number(s.winCalls || 0);
+    const isPartialFolded = !baseTurns.length && winCallsVal > 0 && totalMainTurns > winCallsVal;
     const rowRoundsTxt = hasKids
       ? L(`${s.calls}次调用 · ${s.children.length}子会话`, `${s.calls} calls · ${s.children.length} sub`)
       : isPartial ? (scopeMode === 'win' ? L(`窗内 ${winTurns.length}/${totalMainTurns} 轮`, `${winTurns.length}/${totalMainTurns} in range`) : L(`完整 ${totalMainTurns} 轮`, `All ${totalMainTurns} turns`))
+      : isPartialFolded ? L(`窗内 ${winCallsVal}/${totalMainTurns} 轮`, `${winCallsVal}/${totalMainTurns} in range`)
       : L(`${totalMainTurns}轮`, `${totalMainTurns} turns`);
     const spanTxt = fmtTimeSpan(s.startedAt, s.lastActiveAt, s.when);
     const timeTipHtml = (s.startedFull || s.lastActiveFull)
       ? `<strong>${L('会话起止时间','Session Time Span')}</strong><div>${L('开始时间：','Started: ')}<strong style="color:var(--ink)">${escHtml(s.startedFull || s.startedAt || '—')}</strong></div><div>${L('最近活跃：','Last Active: ')}<strong style="color:var(--ink)">${escHtml(s.lastActiveFull || s.lastActiveAt || '—')}</strong> (${escHtml(trDyn(s.when))})</div>`
       : '';
+
+    // Dedicated Nested Child Sessions Sub-Panel with Internal Pagination (5 children/page + 15 turns/page!)
+    let childPanel = '';
+    if (open && hasKids) {
+      const cList = s.children;
+      const cPageSize = 5;
+      const cTotPages = Math.max(1, Math.ceil(cList.length / cPageSize));
+      const curCPage = Math.max(1, Math.min(cTotPages, ST.childPage[s.id] || 1));
+      ST.childPage[s.id] = curCPage;
+      const cSlice = cList.slice((curCPage - 1) * cPageSize, curCPage * cPageSize);
+      const cs = s.childSummary || { count: cList.length, calls: 0, totK: 0, cost: 0 };
+      const cEmptyMsg = ST.isCloud
+        ? L('该子会话暂无轮次明细（云端仅保留最近 160 条会话明细）', 'No turn details cached for this sub-session (cloud keeps latest 160).')
+        : L('该子会话暂无轮次明细', 'No turn details recorded for this sub-session.');
+      childPanel = `
+          <div class="mt-2.5 rounded-xl p-3 space-y-1.5" style="background:var(--sf);border:1px solid var(--edge);">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="l3">${L(`子会话明细（共 ${cs.count} 个）`, `Sub-sessions (${cs.count})`)}</span>
+                <span class="p-lbl">${L(`合计 ${cs.calls.toLocaleString()} 次调用`, `Total ${cs.calls.toLocaleString()} calls`)} · ${fmtK(cs.totK)} tokens · $${cs.cost.toFixed(2)}</span>
+              </div>
+              ${cTotPages > 1 ? `
+              <div class="flex items-center gap-1.5">
+                <button data-cpage-sid="${sidEsc}" data-page="${curCPage-1}" class="cp-b pill-b" ${curCPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
+                <span class="p-lbl num">${curCPage} / ${cTotPages}</span>
+                <button data-cpage-sid="${sidEsc}" data-page="${curCPage+1}" class="cp-b pill-b" ${curCPage>=cTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('下一页','Next')}</button>
+              </div>` : ''}
+            </div>
+            <div class="sess-sub-scroll">
+              <div class="sess-sub-inner space-y-1">
+              ${cSlice.map(ch => {
+                const cidEsc = escHtml(ch.id);
+                const cOpen = ST.openChildIds.has(ch.id);
+                const cFullCache = ST.fullTurnsCache[ch.id];
+                const cTurns = (cFullCache && cFullCache.ok && Array.isArray(cFullCache.turns) && cFullCache.turns.length)
+                  ? cFullCache.turns
+                  : (ch.turns || []);
+                const cLoading = ST.loadingTurns.has(ch.id);
+                const cSpanTxt = fmtTimeSpan(ch.startedAt, ch.lastActiveAt, ch.when);
+                const cTimeTip = (ch.startedFull || ch.lastActiveFull)
+                  ? `<strong>${L('子会话起止时间','Sub-session Time Span')}</strong><div>${L('开始时间：','Started: ')}<strong style="color:var(--ink)">${escHtml(ch.startedFull || ch.startedAt || '—')}</strong></div><div>${L('最近活跃：','Last Active: ')}<strong style="color:var(--ink)">${escHtml(ch.lastActiveFull || ch.lastActiveAt || '—')}</strong> (${escHtml(trDyn(ch.when))})</div>`
+                  : '';
+                let cTurnsHtml = '';
+                if (cOpen && !cTurns.length) {
+                  cTurnsHtml = `<div class="px-2.5 pb-2 pt-1 p-lbl" style="color:var(--c-tx)">${cLoading ? L('↻ 正在加载该子会话轮次明细…','↻ Loading sub-session turns…') : cEmptyMsg}</div>`;
+                } else if (cOpen && cTurns.length) {
+                  const ctPageSize = 15;
+                  const ctTotPages = Math.max(1, Math.ceil(cTurns.length / ctPageSize));
+                  const curCTPage = ST.childTurnPage[ch.id] ? Math.max(1, Math.min(ctTotPages, ST.childTurnPage[ch.id])) : ctTotPages;
+                  const ctSlice = cTurns.slice((curCTPage - 1) * ctPageSize, curCTPage * ctPageSize);
+                  const ctFirstN = ctSlice[0]?.n ?? 1, ctLastN = ctSlice[ctSlice.length - 1]?.n ?? cTurns.length;
+                  cTurnsHtml = `
+                    <div class="px-2.5 pb-2 pt-1 overflow-x-auto">
+                      ${cLoading ? `<div class="p-lbl mb-1" style="color:var(--c-tx)">${L('正在加载该子会话全部轮次…','Loading all turns for sub-session…')}</div>` : ''}
+                      <table class="w-full text-left border-collapse">
+                        <thead><tr class="l5" style="border-bottom:1px solid var(--edge);"><th class="py-0.5 pr-2">Turn</th><th class="py-0.5 px-1.5 text-right">${L('间隔','Gap')}</th><th class="py-0.5 px-1.5 text-right">${L('总消耗(缓%)','Total (Cache%)')}</th><th class="py-0.5 px-1.5 text-right">${L('输出','Out')}</th><th class="py-0.5 px-1.5 text-right">TTFT</th><th class="py-0.5 px-1.5 text-right">OTPS / E2E</th><th class="py-0.5 pl-1.5 text-right">${L('费用','Cost')}</th></tr></thead>
+                        <tbody>${ctSlice.map(tr => {
+                          const cTtftTxt = tr.ttft==='-' ? 'N/A' : (tr.ttftEst ? `${ep}${tr.ttft}s` : `${tr.ttft}s`);
+                          const cRawTxt = tr.raw==='-' ? 'N/A' : (tr.rawEst ? `${ep}${tr.raw}` : `${tr.raw}`);
+                          const cE2eTxt = (tr.e2e !== undefined ? tr.e2e : tr.vis) > 0 ? (tr.e2e !== undefined ? tr.e2e : tr.vis) : '—';
+                          const cmdEsc = escHtml(tr.cmd);
+                          const cRc = Number(tr.retryCount || 0);
+                          return `<tr class="l5b"><td class="py-0.5 pr-2" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+escHtml(tr.tsFull):''}">#${tr.n} <span class="l5">${cmdEsc}</span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err||cRc>0)?`<span class="anom-err ml-1">${L('报错重试','Retry')}${cRc>1?` ×${cRc}`:''}</span>`:''}</td><td class="py-0.5 px-1.5 text-right" style="color:var(--ink2)">${fmtGap(tr.gap)}</td><td class="py-0.5 px-1.5 text-right">${(tr.inK+tr.out/1000).toFixed(1)}k <span style="color:${tx}">(${tr.cache}%)</span></td><td class="py-0.5 px-1.5 text-right">${tr.out}</td><td class="py-0.5 px-1.5 text-right">${cTtftTxt}</td><td class="py-0.5 px-1.5 text-right"><span class="font-semibold" style="color:${tr.raw==='-'?'var(--ink3)':tx}">${cRawTxt}</span><span class="l5">/${cE2eTxt}</span></td><td class="py-0.5 pl-1.5 text-right">$${tr.cpt.toFixed(2)}</td></tr>`;
+                        }).join('')}</tbody>
+                      </table>
+                      ${ctTotPages > 1 ? `
+                      <div class="mt-1.5 pt-1 flex flex-wrap items-center justify-between gap-1.5" style="border-top:1px solid var(--edge);">
+                        <span class="p-lbl">${L(`显示 #${ctFirstN}–#${ctLastN} / 共 ${cTurns.length} 轮`, `Showing #${ctFirstN}–#${ctLastN} of ${cTurns.length}`)}</span>
+                        <div class="flex items-center gap-1">
+                          <button data-ctpage-cid="${cidEsc}" data-page="1" class="ctp-b pill-b" ${curCTPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('首页','First')}</button>
+                          <button data-ctpage-cid="${cidEsc}" data-page="${curCTPage-1}" class="ctp-b pill-b" ${curCTPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
+                          <span class="p-lbl num px-1">${curCTPage} / ${ctTotPages}</span>
+                          <button data-ctpage-cid="${cidEsc}" data-page="${curCTPage+1}" class="ctp-b pill-b" ${curCTPage>=ctTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('下一页','Next')}</button>
+                          <button data-ctpage-cid="${cidEsc}" data-page="${ctTotPages}" class="ctp-b pill-b" ${curCTPage>=ctTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('末页','Last')}</button>
+                        </div>
+                      </div>` : ''}
+                    </div>`;
+                }
+                const chTotalCalls = Math.max(cTurns.length, ch.totalCalls || ch.calls || 0);
+                return `<div class="rounded-lg" style="background:var(--well);border:1px solid var(--edge);">
+                  <button data-cid="${cidEsc}" data-pf="${escHtml(ch.pf)}" data-rawid="${escHtml(ch.rawId||'')}" data-trunc="${ch.truncated?'1':'0'}" class="row-h w-full text-left px-2.5 py-1.5 rounded-lg grid grid-cols-12 items-center gap-2">
+                    <div class="col-span-5 sm:col-span-5 min-w-0">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="l5 w-3 shrink-0">${cOpen?'▾':'▸'}</span>
+                        <span class="p-lbl px-1.5 py-0.5 rounded shrink-0" style="background:var(--pill-bg);color:${ch.role==='安全审查'?wTx:tx}">${escHtml(trDyn(ch.role))}</span>
+                        <span class="l5b font-semibold truncate" style="color:var(--ink)" title="${escHtml(trDyn(ch.title))}">${escHtml(trDyn(ch.title))}</span>
+                      </div>
+                      ${cSpanTxt ? `<div class="pl-4 mt-0.5 p-lbl truncate ${cTimeTip?'q-tip-host':''}" ${cTimeTip?`data-tip="${encodeURIComponent(cTimeTip)}"`:''}>${L('起止','Span')} ${escHtml(cSpanTxt)}</div>` : ''}
+                    </div>
+                    <div class="col-span-3 sm:col-span-2 min-w-0">
+                      <div class="l5 font-medium truncate" style="color:var(--ink2)" title="${escHtml(ch.model)}">${escHtml(ch.model)}</div>
+                      <div class="p-lbl mt-0.5 truncate">${L(`${chTotalCalls}轮`, `${chTotalCalls} turns`)}</div>
+                    </div>
+                    <div class="hidden sm:block sm:col-span-2 text-right l5b whitespace-nowrap">${fmtK(ch.totK)} / ${fmtK(ch.outK)}</div>
+                    <div class="col-span-2 sm:col-span-1 text-right l5b whitespace-nowrap" style="color:${ch.cache<85?wTx:tx}">${ch.cache.toFixed(1)}%</div>
+                    <div class="col-span-2 sm:col-span-2 text-right l5b whitespace-nowrap">${fmtSec(ch.durSec)} · <strong style="color:var(--ink)">$${ch.cost.toFixed(2)}</strong></div>
+                  </button>
+                  ${cTurnsHtml}
+                </div>`;
+              }).join('')}
+              </div>
+            </div>
+          </div>`;
+    }
 
     let exp = '';
     if (open && dispTurns.length) {
@@ -8207,106 +8464,6 @@ function render(opts = {}) {
           </div>
         </div>` : '';
 
-      // Dedicated Nested Child Sessions Sub-Panel with Internal Pagination (5 children/page + 15 turns/page!)
-      let childPanel = '';
-      if (hasKids) {
-        const cList = s.children;
-        const cPageSize = 5;
-        const cTotPages = Math.max(1, Math.ceil(cList.length / cPageSize));
-        const curCPage = Math.max(1, Math.min(cTotPages, ST.childPage[s.id] || 1));
-        ST.childPage[s.id] = curCPage;
-        const cSlice = cList.slice((curCPage - 1) * cPageSize, curCPage * cPageSize);
-        const cs = s.childSummary || { count: cList.length, calls: 0, totK: 0, cost: 0 };
-        childPanel = `
-          <div class="mt-2.5 rounded-xl p-3 space-y-1.5" style="background:var(--sf);border:1px solid var(--edge);">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2 min-w-0">
-                <span class="l3">${L(`子会话明细（共 ${cs.count} 个）`, `Sub-sessions (${cs.count})`)}</span>
-                <span class="p-lbl">${L(`合计 ${cs.calls.toLocaleString()} 次调用`, `Total ${cs.calls.toLocaleString()} calls`)} · ${fmtK(cs.totK)} tokens · $${cs.cost.toFixed(2)}</span>
-              </div>
-              ${cTotPages > 1 ? `
-              <div class="flex items-center gap-1.5">
-                <button data-cpage-sid="${sidEsc}" data-page="${curCPage-1}" class="cp-b pill-b" ${curCPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
-                <span class="p-lbl num">${curCPage} / ${cTotPages}</span>
-                <button data-cpage-sid="${sidEsc}" data-page="${curCPage+1}" class="cp-b pill-b" ${curCPage>=cTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('下一页','Next')}</button>
-              </div>` : ''}
-            </div>
-            <div class="sess-sub-scroll">
-              <div class="sess-sub-inner space-y-1">
-              ${cSlice.map(ch => {
-                const cidEsc = escHtml(ch.id);
-                const cOpen = ST.openChildIds.has(ch.id);
-                const cFullCache = ST.fullTurnsCache[ch.id];
-                const cTurns = (cFullCache && cFullCache.ok && Array.isArray(cFullCache.turns) && cFullCache.turns.length)
-                  ? cFullCache.turns
-                  : (ch.turns || []);
-                const cLoading = ST.loadingTurns.has(ch.id);
-                const cSpanTxt = fmtTimeSpan(ch.startedAt, ch.lastActiveAt, ch.when);
-                const cTimeTip = (ch.startedFull || ch.lastActiveFull)
-                  ? `<strong>${L('子会话起止时间','Sub-session Time Span')}</strong><div>${L('开始时间：','Started: ')}<strong style="color:var(--ink)">${escHtml(ch.startedFull || ch.startedAt || '—')}</strong></div><div>${L('最近活跃：','Last Active: ')}<strong style="color:var(--ink)">${escHtml(ch.lastActiveFull || ch.lastActiveAt || '—')}</strong> (${escHtml(trDyn(ch.when))})</div>`
-                  : '';
-                let cTurnsHtml = '';
-                if (cOpen && !cTurns.length) {
-                  cTurnsHtml = `<div class="px-2.5 pb-2 pt-1 p-lbl" style="color:var(--c-tx)">${cLoading ? L('↻ 正在加载该子会话轮次明细…','↻ Loading sub-session turns…') : L('该子会话暂无轮次明细（云端仅保留最近 160 条会话明细）','No turn details cached for this sub-session.')}</div>`;
-                } else if (cOpen && cTurns.length) {
-                  const ctPageSize = 15;
-                  const ctTotPages = Math.max(1, Math.ceil(cTurns.length / ctPageSize));
-                  const curCTPage = ST.childTurnPage[ch.id] ? Math.max(1, Math.min(ctTotPages, ST.childTurnPage[ch.id])) : ctTotPages;
-                  const ctSlice = cTurns.slice((curCTPage - 1) * ctPageSize, curCTPage * ctPageSize);
-                  const ctFirstN = ctSlice[0]?.n ?? 1, ctLastN = ctSlice[ctSlice.length - 1]?.n ?? cTurns.length;
-                  cTurnsHtml = `
-                    <div class="px-2.5 pb-2 pt-1 overflow-x-auto">
-                      ${cLoading ? `<div class="p-lbl mb-1" style="color:var(--c-tx)">${L('正在加载该子会话全部轮次…','Loading all turns for sub-session…')}</div>` : ''}
-                      <table class="w-full text-left border-collapse">
-                        <thead><tr class="l5" style="border-bottom:1px solid var(--edge);"><th class="py-0.5 pr-2">Turn</th><th class="py-0.5 px-1.5 text-right">${L('间隔','Gap')}</th><th class="py-0.5 px-1.5 text-right">${L('总消耗(缓%)','Total (Cache%)')}</th><th class="py-0.5 px-1.5 text-right">${L('输出','Out')}</th><th class="py-0.5 px-1.5 text-right">TTFT</th><th class="py-0.5 px-1.5 text-right">OTPS / E2E</th><th class="py-0.5 pl-1.5 text-right">${L('费用','Cost')}</th></tr></thead>
-                        <tbody>${ctSlice.map(tr => {
-                          const cTtftTxt = tr.ttft==='-' ? 'N/A' : (tr.ttftEst ? `${ep}${tr.ttft}s` : `${tr.ttft}s`);
-                          const cRawTxt = tr.raw==='-' ? 'N/A' : (tr.rawEst ? `${ep}${tr.raw}` : `${tr.raw}`);
-                          const cE2eTxt = (tr.e2e !== undefined ? tr.e2e : tr.vis) > 0 ? (tr.e2e !== undefined ? tr.e2e : tr.vis) : '—';
-                          const cmdEsc = escHtml(tr.cmd);
-                          return `<tr class="l5b"><td class="py-0.5 pr-2" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+escHtml(tr.tsFull):''}">#${tr.n} <span class="l5">${cmdEsc}</span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err)?`<span class="anom-err ml-1">${L('报错重试','Retry')}</span>`:''}</td><td class="py-0.5 px-1.5 text-right" style="color:var(--ink2)">${fmtGap(tr.gap)}</td><td class="py-0.5 px-1.5 text-right">${(tr.inK+tr.out/1000).toFixed(1)}k <span style="color:${tx}">(${tr.cache}%)</span></td><td class="py-0.5 px-1.5 text-right">${tr.out}</td><td class="py-0.5 px-1.5 text-right">${cTtftTxt}</td><td class="py-0.5 px-1.5 text-right"><span class="font-semibold" style="color:${tr.raw==='-'?'var(--ink3)':tx}">${cRawTxt}</span><span class="l5">/${cE2eTxt}</span></td><td class="py-0.5 pl-1.5 text-right">$${tr.cpt.toFixed(2)}</td></tr>`;
-                        }).join('')}</tbody>
-                      </table>
-                      ${ctTotPages > 1 ? `
-                      <div class="mt-1.5 pt-1 flex flex-wrap items-center justify-between gap-1.5" style="border-top:1px solid var(--edge);">
-                        <span class="p-lbl">${L(`显示 #${ctFirstN}–#${ctLastN} / 共 ${cTurns.length} 轮`, `Showing #${ctFirstN}–#${ctLastN} of ${cTurns.length}`)}</span>
-                        <div class="flex items-center gap-1">
-                          <button data-ctpage-cid="${cidEsc}" data-page="1" class="ctp-b pill-b" ${curCTPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('首页','First')}</button>
-                          <button data-ctpage-cid="${cidEsc}" data-page="${curCTPage-1}" class="ctp-b pill-b" ${curCTPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
-                          <span class="p-lbl num px-1">${curCTPage} / ${ctTotPages}</span>
-                          <button data-ctpage-cid="${cidEsc}" data-page="${curCTPage+1}" class="ctp-b pill-b" ${curCTPage>=ctTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('下一页','Next')}</button>
-                          <button data-ctpage-cid="${cidEsc}" data-page="${ctTotPages}" class="ctp-b pill-b" ${curCTPage>=ctTotPages?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('末页','Last')}</button>
-                        </div>
-                      </div>` : ''}
-                    </div>`;
-                }
-                const chTotalCalls = Math.max(cTurns.length, ch.totalCalls || ch.calls || 0);
-                return `<div class="rounded-lg" style="background:var(--well);border:1px solid var(--edge);">
-                  <button data-cid="${cidEsc}" data-pf="${escHtml(ch.pf)}" data-rawid="${escHtml(ch.rawId||'')}" data-trunc="${ch.truncated?'1':'0'}" class="row-h w-full text-left px-2.5 py-1.5 rounded-lg grid grid-cols-12 items-center gap-2">
-                    <div class="col-span-5 sm:col-span-5 min-w-0">
-                      <div class="flex items-center gap-1.5 min-w-0">
-                        <span class="l5 w-3 shrink-0">${cOpen?'▾':'▸'}</span>
-                        <span class="p-lbl px-1.5 py-0.5 rounded shrink-0" style="background:var(--pill-bg);color:${ch.role==='安全审查'?wTx:tx}">${escHtml(trDyn(ch.role))}</span>
-                        <span class="l5b font-semibold truncate" style="color:var(--ink)" title="${escHtml(trDyn(ch.title))}">${escHtml(trDyn(ch.title))}</span>
-                      </div>
-                      ${cSpanTxt ? `<div class="pl-4 mt-0.5 p-lbl truncate ${cTimeTip?'q-tip-host':''}" ${cTimeTip?`data-tip="${encodeURIComponent(cTimeTip)}"`:''}>${L('起止','Span')} ${escHtml(cSpanTxt)}</div>` : ''}
-                    </div>
-                    <div class="col-span-3 sm:col-span-2 min-w-0">
-                      <div class="l5 font-medium truncate" style="color:var(--ink2)" title="${escHtml(ch.model)}">${escHtml(ch.model)}</div>
-                      <div class="p-lbl mt-0.5 truncate">${L(`${chTotalCalls}轮`, `${chTotalCalls} turns`)}</div>
-                    </div>
-                    <div class="hidden sm:block sm:col-span-2 text-right l5b whitespace-nowrap">${fmtK(ch.totK)} / ${fmtK(ch.outK)}</div>
-                    <div class="col-span-2 sm:col-span-1 text-right l5b whitespace-nowrap" style="color:${ch.cache<85?wTx:tx}">${ch.cache.toFixed(1)}%</div>
-                    <div class="col-span-2 sm:col-span-2 text-right l5b whitespace-nowrap">${fmtSec(ch.durSec)} · <strong style="color:var(--ink)">$${ch.cost.toFixed(2)}</strong></div>
-                  </button>
-                  ${cTurnsHtml}
-                </div>`;
-              }).join('')}
-              </div>
-            </div>
-          </div>`;
-      }
-
       const expMetaStrip = (s.startedFull || s.lastActiveFull) ? `
         <div class="mb-2 px-2.5 py-1.5 rounded-lg flex flex-wrap items-center justify-between gap-2 p-lbl" style="background:var(--sf);border:1px solid var(--edge);">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5">
@@ -8410,7 +8567,7 @@ function render(opts = {}) {
                         ? (tr.t > 0
                           ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L('无模型耗时记录','No Model Duration')}</strong><div>${L(`日志缺本轮模型结束时间戳，不伪造耗时条；仅测得工具执行 <strong>${tr.t.toFixed(2)}s</strong>。`,`Missing model end timestamp; bar omitted. Measured tool execution: <strong>${tr.t.toFixed(2)}s</strong>.`)}</div>`)}">${L('工具','Tool')} ${tr.t.toFixed(1)}s</span>`
                           : `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L('未计耗时','Unmeasured')}</strong><div>${tr.cmd==='final'?L('本轮为最终文本回复（不调工具），本地日志只记录开始时间，下一条事件是用户下次发言，无法区分生成耗时与阅读等待，因此如实留空（Token/缓存/费用均完整）。','Final text reply with no tool call: local logs record only start time, so generation vs user think time cannot be separated. Tokens, cache, and cost remain exact.'):L('本轮日志缺少模型结束时间戳，因此如实留空，不合成估算条。','Missing model end timestamp in local log; left blank rather than synthesizing a fake bar.')}</div>`)}">${L('— 未计耗时','— Unmeasured')}</span>`)
-                        : `<div class="flex items-center gap-1 q-tip-host cursor-help" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L(`阶段耗时（实测共 ${tot.toFixed(2)}s）`,`Stage Latency (${tot.toFixed(2)}s total)`)}</strong>${tr.tsFull?`<div style="color:var(--ink3)">${L('时间：','Time: ')}${tsFullEsc}</div>`:''}<div style="margin-top:3px">${L('首字 TTFT','TTFT')}${tr.ttftEst?L('（估）',' (est.)'):''}: <strong style="color:var(--ink)">${tr.p.toFixed(2)}s</strong> (${Math.round(tr.p/tot*100)}%)</div><div>${L('推理思考','Thinking')}${tr.r>0?L('（按 Token 比例拆）',' (by token ratio)'):''}: <strong style="color:var(--r-tx)">${tr.r.toFixed(2)}s</strong> (${Math.round(tr.r/tot*100)}%)</div><div>${L('正文输出','Output')}: <strong style="color:${tx}">${tr.d.toFixed(2)}s</strong> (${Math.round(tr.d/tot*100)}%)</div><div>${L('工具执行','Tools')}: <strong style="color:var(--w-tx)">${tr.t.toFixed(2)}s</strong> (${Math.round(tr.t/tot*100)}%)</div>`)}">
+                        : `<div class="flex items-center gap-1 q-tip-host cursor-help" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L(`阶段耗时（实测共 ${tot.toFixed(2)}s）`,`Stage Latency (${tot.toFixed(2)}s total)`)}</strong>${tr.tsFull?`<div style="color:var(--ink3)">${L('时间：','Time: ')}${tsFullEsc}</div>`:''}<div style="margin-top:3px">${L('首字 TTFT','TTFT')}${tr.ttftEst?L('（估）',' (est.)'):''}: <strong style="color:var(--ink)">${tr.p.toFixed(2)}s</strong> (${Math.round(tr.p/tot*100)}%)</div><div>${L('推理思考','Thinking')}${tr.r>0?(tr.rNative?L('（原生实测）',' (native)'):L('（按 Token 比例拆）',' (by token ratio)')):''}: <strong style="color:var(--r-tx)">${tr.r.toFixed(2)}s</strong> (${Math.round(tr.r/tot*100)}%)</div><div>${L('正文输出','Output')}: <strong style="color:${tx}">${tr.d.toFixed(2)}s</strong> (${Math.round(tr.d/tot*100)}%)</div><div>${L('工具执行','Tools')}: <strong style="color:var(--w-tx)">${tr.t.toFixed(2)}s</strong> (${Math.round(tr.t/tot*100)}%)</div>`)}">
                             <div class="flex-1 h-2 rounded-full overflow-hidden flex" style="background:var(--track)">
                               <div style="width:${(tr.p/maxD)*100}%;background:${ink3}"></div>
                               <div style="width:${(tr.r/maxD)*100}%;background:${rCol}"></div>
@@ -8419,13 +8576,14 @@ function render(opts = {}) {
                             </div>
                             <span class="w-9 text-right shrink-0">${tot.toFixed(1)}s</span>
                           </div>`;
+                      const trRc = Number(tr.retryCount || 0);
                       const trRetryTip = encodeURIComponent(L(
-                        '<strong>报错 / 重试轮次</strong><div>本轮前检测到服务端报错（ERROR_MESSAGE）或请求中断，自动重发后可能会切换后端节点并导致缓存未命中。</div>',
-                        '<strong>Error / Retry Turn</strong><div>A server error or interrupted request occurred before this turn; retries can route to another backend node and trigger cache misses.</div>'
+                        `<strong>报错 / 重试轮次${trRc>1?`（重试 ×${trRc}）`:''}</strong><div>本轮前检测到服务端报错（ERROR_MESSAGE）或请求中断，自动重发后可能会切换后端节点并导致缓存未命中；已自动从常规 TTFT 均值与 P50/P95 聚合统计中剔除。</div>`,
+                        `<strong>Error / Retry Turn${trRc>1?` (×${trRc})`:''}</strong><div>A server error or interrupted request occurred before this turn; retries can route to another backend node and trigger cache misses. Excluded from clean TTFT aggregates.</div>`
                       ));
                       const trTurnTip = tr.tsFull ? encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc}</strong><div>${L('触发时间：','Timestamp: ')}<strong style="color:var(--ink)">${tsFullEsc}</strong></div>${tr.uncK!==undefined?`<div>${L('新输入：','Uncached: ')}<strong style="color:var(--w-tx)">${tr.uncK}k</strong> · ${L('总输入：','Total In: ')}<strong>${tr.inK}k</strong></div>`:''}`) : '';
-                      return `<tr class="l5b" style="${(tr.retry||tr.err)?`background:color-mix(in srgb,${wCol} 8%,transparent);`:''}${outOfWin?'opacity:0.52;':''}">
-                        <td class="py-1.5 pr-1 font-semibold whitespace-nowrap max-w-[122px] truncate" style="color:var(--ink)" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+tsFullEsc:''}"><span class="${trTurnTip?'q-tip-host':''}" ${trTurnTip?`data-tip="${trTurnTip}"`:''}>#${tr.n} <span class="l5">${cmdEsc}</span></span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err)?`<span class="anom-err ml-1 q-tip-host" data-tip="${trRetryTip}">${L('报错重试','Retry')}</span>`:''}${outOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td>
+                      return `<tr class="l5b" style="${(tr.retry||tr.err||trRc>0)?`background:color-mix(in srgb,${wCol} 8%,transparent);`:''}${outOfWin?'opacity:0.52;':''}">
+                        <td class="py-1.5 pr-1 font-semibold whitespace-nowrap max-w-[122px] truncate" style="color:var(--ink)" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+tsFullEsc:''}"><span class="${trTurnTip?'q-tip-host':''}" ${trTurnTip?`data-tip="${trTurnTip}"`:''}>#${tr.n} <span class="l5">${cmdEsc}</span></span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err||trRc>0)?`<span class="anom-err ml-1 q-tip-host" data-tip="${trRetryTip}">${L('报错重试','Retry')}${trRc>1?` ×${trRc}`:''}</span>`:''}${outOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap" style="color:var(--ink2)">${fmtGap(tr.gap)}</td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap"><strong style="color:var(--ink)">${turnTokK}k</strong> <span style="color:${tr.cache<75?wTx:tx}">(${tr.cache}%)</span></td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap">${tr.out}<span class="l5">(${tr.reas})</span></td>
@@ -8444,8 +8602,12 @@ function render(opts = {}) {
           ${childPanel}
         </div>`;
     } else if (open) {
+      const emptyTurnsMsg = ST.isCloud
+        ? L('该会话暂无轮次明细（云端仅保留最近 160 条活跃会话明细）', 'No turn breakdown cached for this session (cloud keeps the latest 160 active sessions).')
+        : L('该主会话暂无独立轮次明细', 'No standalone turn breakdown recorded for this session.');
       exp = `<div class="sess-exp-panel px-3 pb-3 pt-2 mt-1" style="border-top:1px solid var(--edge);">
-        <div class="p-lbl" style="color:var(--c-tx)">${loadingFull ? L('↻ 正在按需加载该会话全部轮次明细…', '↻ Loading full turn breakdown for this session…') : L('该会话暂无轮次明细（云端仅保留最近 160 条活跃会话明细）', 'No turn breakdown cached for this session.')}</div>
+        <div class="p-lbl" style="color:var(--c-tx)">${loadingFull ? L('↻ 正在按需加载该会话全部轮次明细…', '↻ Loading full turn breakdown for this session…') : emptyTurnsMsg}</div>
+        ${childPanel}
       </div>`;
     }
     const sRowTtft = (s.ttft !== undefined) ? s.ttft : rowSt.avgTtft;
@@ -8588,21 +8750,25 @@ function hideFixedTip(el) { if (el) el.classList.remove('show'); }
 async function updateScopeAndRender(prevState = null) {
   if (ST.serverConnected) {
     // Immediate visual highlight on clicked scope pill so switches feel instant even on cold cache miss
+    const targetRng = ST.rng;
     document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
     document.querySelectorAll('.pf-b').forEach(x => x.classList.toggle('active', x.dataset.pf === ST.pf));
     document.querySelectorAll('.cl-b').forEach(x => x.classList.toggle('active', x.dataset.cl === ST.client));
-    const isHit = _snapMemCache.has(_currentScopeKey());
+    const curEntry = _snapMemCache.get(_currentScopeKey());
+    const isHit = Boolean(curEntry && (_isSnapEntryFresh(curEntry, ST.rng) || _isSnapEntrySwrEligible(curEntry)));
     const activeRngEl = document.querySelector(`.rng-b[data-rng="${ST.rng}"]`);
     if (!isHit && activeRngEl) activeRngEl.style.opacity = '0.68';
     const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo' });
-    if (activeRngEl) activeRngEl.style.opacity = '';
-    if (!res.ok && prevState) {
+    if (activeRngEl && (!res.aborted || ST.rng !== targetRng)) activeRngEl.style.opacity = '';
+    if (!res.ok && !res.aborted && !res.fromSwr && prevState) {
+      const rngChanged = ST.rng !== prevState.rng;
       ST.rng = prevState.rng;
       ST.pf = prevState.pf;
       ST.client = prevState.client;
       ST.mod = prevState.mod;
       ST.modPf = prevState.modPf;
       ST.sessPage = prevState.sessPage;
+      if (rngChanged) persistRngPreference(prevState.rng);
       render();
     }
   } else {
@@ -8911,11 +9077,11 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
 function togglePf(pf) { const p = snapScopeState(); ST.pf = ST.pf===pf?'all':pf; ST.mod=null; ST.modPf=null; ST.sessPage=1; updateScopeAndRender(p); }
 window.clearMod = () => { const p = snapScopeState(); ST.mod=null; ST.modPf=null; ST.sessPage=1; updateScopeAndRender(p); };
 
-document.querySelectorAll('.rng-b').forEach(b=>b.onclick=()=>{ const p = snapScopeState(); ST.rng=b.dataset.rng; ST.sessPage=1; document.querySelectorAll('.rng-b').forEach(x=>x.classList.toggle('active',x===b)); updateScopeAndRender(p); });
-document.querySelectorAll('.am-b').forEach(b=>b.onclick=()=>{ ST.actMode=b.dataset.am; render(); });
+document.querySelectorAll('.rng-b').forEach(b=>b.onclick=()=>{ const p = snapScopeState(); setRngPreference(b.dataset.rng); ST.sessPage=1; document.querySelectorAll('.rng-b').forEach(x=>x.classList.toggle('active',x===b)); updateScopeAndRender(p); });
+document.querySelectorAll('.am-b').forEach(b=>b.onclick=()=>{ setActModePreference(b.dataset.am); render(); });
 document.querySelectorAll('.dm-b').forEach(b=>b.onclick=()=>{ ST.dm=b.dataset.dm; document.querySelectorAll('.dm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
 document.querySelectorAll('.tm-b').forEach(b=>b.onclick=()=>{ ST.tm=b.dataset.tm; document.querySelectorAll('.tm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
-document.querySelectorAll('.hm-b').forEach(b=>b.onclick=()=>{ ST.hm=b.dataset.hm; document.querySelectorAll('.hm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
+document.querySelectorAll('.hm-b').forEach(b=>b.onclick=()=>{ setHmPreference(b.dataset.hm); document.querySelectorAll('.hm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
 document.querySelectorAll('.bm-b').forEach(b=>b.onclick=()=>{ ST.bm=b.dataset.bm; document.querySelectorAll('.bm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
 document.querySelectorAll('.lang-b').forEach(b => b.onclick = () => setLang(b.dataset.lang));
 document.querySelectorAll('.tg-b').forEach(b => {
@@ -9005,7 +9171,7 @@ let _lastFullRenderMs = Date.now();
 let _lastCloudPollMs = 0;
 let _versionPolling = false;
 async function autoSyncLocalLogs(minGapMs = 1500) {
-  if (window.location.protocol === 'file:' || ST.refreshing) return;
+  if (window.location.protocol === 'file:' || ST.refreshing || _snapInFlightKind !== null) return;
   if (ST.serverConnected && ST.serverMode !== 'live') return;
   if (document.visibilityState !== 'visible') return;
   if (modalMaskEl && modalMaskEl.classList.contains('open')) return;
@@ -9013,16 +9179,15 @@ async function autoSyncLocalLogs(minGapMs = 1500) {
   const nowMs = Date.now();
   if (nowMs - _lastAutoSyncMs < minGapMs) return;
   _lastAutoSyncMs = nowMs;
-  const res = await fetchSnapshot({ skipIfModalOpen: true, bypassCache: true });
+  const res = await fetchSnapshot({ skipIfModalOpen: true, bypassCache: true, background: true });
   if (!res.applied || ST.serverMode !== 'live') return;
   _lastFullRenderMs = Date.now();
-  // Keep expanded main & child sessions fresh and evict stale collapsed caches
+  // Keep expanded main & child sessions fresh in-place (zero loading flash) and evict stale collapsed caches
   for (const s of (ST.snap?.sessions || [])) {
     const cached = ST.fullTurnsCache[s.id];
     const isStale = !cached || (s.mainCalls || 0) > (cached.turns?.length || 0);
     if (ST.openSids.has(s.id) && s.rawId && isStale) {
-      delete ST.fullTurnsCache[s.id];
-      ensureFullTurns(s.pf, s.rawId, s.id);
+      ensureFullTurns(s.pf, s.rawId, s.id, { force: true });
     } else if (!ST.openSids.has(s.id) && cached && isStale) {
       delete ST.fullTurnsCache[s.id];
     }
@@ -9030,8 +9195,7 @@ async function autoSyncLocalLogs(minGapMs = 1500) {
       const cCached = ST.fullTurnsCache[ch.id];
       const cStale = !cCached || (ch.totalCalls || ch.calls || 0) > (cCached.turns?.length || 0);
       if (ST.openChildIds.has(ch.id) && ch.rawId && cStale) {
-        delete ST.fullTurnsCache[ch.id];
-        ensureFullTurns(ch.pf, ch.rawId, ch.id);
+        ensureFullTurns(ch.pf, ch.rawId, ch.id, { force: true });
       } else if (!ST.openChildIds.has(ch.id) && cCached && cStale) {
         delete ST.fullTurnsCache[ch.id];
       }
@@ -9039,7 +9203,7 @@ async function autoSyncLocalLogs(minGapMs = 1500) {
   }
 }
 async function pollVersionHeartbeat() {
-  if (_versionPolling || window.location.protocol === 'file:' || ST.refreshing) return;
+  if (_versionPolling || window.location.protocol === 'file:' || ST.refreshing || _snapInFlightKind === 'user') return;
   if (ST.serverConnected && ST.serverMode !== 'live') return;
   if (document.visibilityState !== 'visible') return;
   if (ST.isCloud && (Date.now() - _lastCloudPollMs) < 30000) return;
@@ -9047,6 +9211,7 @@ async function pollVersionHeartbeat() {
   if (ST.isCloud) _lastCloudPollMs = Date.now();
   try {
     const resp = await fetch('/api/version', { cache: 'no-store', redirect: 'manual' });
+    if (_snapInFlightKind === 'user') return;
     if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
       if (ST.isCloud || isLikelyCloudHost()) {
         ST.authExpired = true;
@@ -9057,8 +9222,11 @@ async function pollVersionHeartbeat() {
     }
     if (!resp.ok) return;
     const v = await resp.json();
+    if (_snapInFlightKind === 'user') return;
     if (!v || !v.ok || (v.mode !== 'live' && v.mode !== 'cloud')) return;
     ST.authExpired = false;
+    const prevRev = ST.lastRev;
+    const prevQuotaRev = ST.lastQuotaRev;
     const prevSyncedAt = ST.cloudSyncedAt;
     if (v.cloud && v.syncedAt) {
       ST.cloudSyncedAt = Number(v.syncedAt);
@@ -9067,11 +9235,23 @@ async function pollVersionHeartbeat() {
     if (v.cloud && v.hostLabel) ST.cloudHostLabel = String(v.hostLabel);
     if (v.lastScanTs) ST.lastCheckTs = v.lastScanTs;
     if (v.scanMs !== undefined) ST.lastCheckScanMs = v.scanMs;
-    const changed = ST.lastRev !== null && (v.revision !== ST.lastRev || v.quotaRev !== ST.lastQuotaRev || (v.cloud && prevSyncedAt > 0 && ST.cloudSyncedAt !== prevSyncedAt));
+    const quotaChanged = prevQuotaRev !== null && v.quotaRev !== prevQuotaRev;
+    const changed = prevRev !== null && (v.revision !== prevRev || quotaChanged || (v.cloud && prevSyncedAt > 0 && ST.cloudSyncedAt !== prevSyncedAt));
     ST.lastRev = v.revision;
     ST.lastQuotaRev = v.quotaRev;
+    // Stamp initial baseline revision onto entries cached before the first heartbeat returned
+    if (prevRev === null) {
+      for (const entry of _snapMemCache.values()) {
+        if (entry && entry.rev === null) {
+          entry.rev = v.revision;
+          entry.quotaRev = v.quotaRev;
+        }
+      }
+    }
     if (changed) {
-      invalidateSnapshotMemCache();
+      if (ST.isCloud || quotaChanged) {
+        invalidateSnapshotMemCache();
+      }
       await autoSyncLocalLogs(0);
     } else if (!ST.isCloud && (Date.now() - _lastFullRenderMs) >= 60000) {
       await autoSyncLocalLogs(0);
@@ -9090,10 +9270,10 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('focus', () => pollVersionHeartbeat());
 function restoreBootSnapshot() {
   try {
-    const raw = localStorage.getItem('confluo_boot_snap_7d_v3') || localStorage.getItem('confluo_boot_snap_7d_v2') || localStorage.getItem('confluo_boot_snap_v1');
+    const raw = localStorage.getItem('confluo_boot_snap_v4') || localStorage.getItem('confluo_boot_snap_7d_v3');
     if (!raw) return false;
     const obj = JSON.parse(raw);
-    if (!obj || !obj.data || obj.rng !== ST.rng) return false;
+    if (!obj || !obj.data || obj.rng !== ST.rng || (obj.pf && obj.pf !== ST.pf)) return false;
     const data = obj.data;
     ST.serverConnected = true;
     ST.connectionError = false;
@@ -9119,6 +9299,9 @@ if (window.location.protocol !== 'file:') {
   restoreCachedExternalThemes();
   const didBootSnap = restoreBootSnapshot();
   if (!didBootSnap) {
+    document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
+    document.querySelectorAll('.am-b').forEach(x => x.classList.toggle('active', x.dataset.am === ST.actMode));
+    document.querySelectorAll('.hm-b').forEach(x => x.classList.toggle('active', x.dataset.hm === ST.hm));
     const initTheme = THEMES[ST.theme];
     if (initTheme) {
       applyThemeTokens(initTheme);

@@ -1,0 +1,406 @@
+"""Dedicated unit & regression tests for GitHub Issue #3 backend & service performance fixes.
+
+Uses 100% synthetic temporary fixtures — ZERO real user data.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import plistlib
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from agent_confluo.aggregator import build_live_snapshot
+from agent_confluo.cache import TelemetryStore
+from agent_confluo.cloud_sync import build_cloud_packs, make_snapshot_key, unpack_binary_entries
+from agent_confluo.parsers.claude_code import discover_claude_files
+from agent_confluo.parsers.codex import discover_codex_files
+from agent_confluo.parsers.common import scandir_safe_regular_files
+from agent_confluo.parsers.pi_agent import discover_pi_files
+from agent_confluo.server import ConfluoContext, _SNAPSHOT_CACHE_MAX, create_server
+from agent_confluo.service import render_macos_plist
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class TestBackendPerformance(unittest.TestCase):
+    def test_macos_plist_uses_interactive_process_type(self) -> None:
+        xml = render_macos_plist(
+            ["/opt/bin/confluo", "--host", "127.0.0.1", "--port", "7890", "--no-open"],
+            working_dir="/tmp/work",
+            log_path=Path("/tmp/confluo.log"),
+            home_dir=Path("/tmp/home"),
+            env_path="/usr/bin:/bin",
+        )
+        parsed = plistlib.loads(xml.encode("utf-8"))
+        self.assertEqual(parsed["ProcessType"], "Interactive")
+        self.assertTrue(parsed["RunAtLoad"])
+        self.assertTrue(parsed["KeepAlive"])
+
+    def test_scandir_discovery_rejects_symlinks_and_dedups_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            secret = outside / "secret.jsonl"
+            secret.write_text('{"secret":1}\n', encoding="utf-8")
+
+            # Codex layout with valid nested file + symlink leaf + symlink subdir + symlink root
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+            good_cdx = sess_dir / "rollout-good.jsonl"
+            good_cdx.write_text("{}\n", encoding="utf-8")
+            os.symlink(secret, sess_dir / "evil-leaf.jsonl")
+            os.symlink(outside, cdx_root / "sessions" / "evil-dir")
+
+            found_cdx = discover_codex_files(cdx_root, include_zst=False)
+            self.assertEqual(found_cdx, [good_cdx])
+
+            sym_root = root / "sym-sessions"
+            os.symlink(cdx_root / "sessions", sym_root)
+            self.assertEqual(scandir_safe_regular_files(sym_root, (".jsonl",)), [])
+
+            # Claude & Pi multi-root deduplication + symlink rejection
+            cl_root = root / "claude"
+            (cl_root / "projects" / "p1").mkdir(parents=True)
+            cl_good = cl_root / "projects" / "p1" / "s1.jsonl"
+            cl_good.write_text("{}\n", encoding="utf-8")
+            os.symlink(secret, cl_root / "projects" / "p1" / "evil.jsonl")
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": f"{cl_root}, {cl_root}"}):
+                self.assertEqual(discover_claude_files(), [cl_good])
+
+            pi_root = root / "pi"
+            (pi_root / "sessions" / "proj").mkdir(parents=True)
+            pi_good = pi_root / "sessions" / "proj" / "s1.jsonl"
+            pi_good.write_text("{}\n", encoding="utf-8")
+            os.symlink(outside, pi_root / "sessions" / "evil-sub")
+            self.assertEqual(discover_pi_files(pi_root), [pi_good])
+
+    def test_swr_non_blocking_sync_and_platform_scoped_lru_cache(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_root = root / "agy"
+            cdx_root = root / "codex"
+            cl_root = root / "claude"
+
+            agy_log = agy_root / "brain" / "agy-s1" / ".system_generated" / "logs" / "transcript.jsonl"
+            agy_log.parent.mkdir(parents=True)
+            agy_entries = [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": _iso(now - 300), "content": "Init"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": _iso(now - 290),
+                    "model": "gemini-4-neon-xhigh",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 9000,
+                    "output_tokens": 200,
+                    "tool_calls": [],
+                },
+            ]
+            agy_log.write_text("\n".join(json.dumps(x) for x in agy_entries) + "\n", encoding="utf-8")
+
+            cdx_sess = cdx_root / "sessions" / "2026" / "12" / "10"
+            cdx_sess.mkdir(parents=True)
+            (cdx_sess / "rollout-cdx-1.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 280), "type": "session_meta", "payload": {"id": "cdx-s1"}},
+                        {"timestamp": _iso(now - 275), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(now - 270),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "r-cdx-1",
+                                "usage": {"input_tokens": 20000, "cached_input_tokens": 18000, "output_tokens": 300, "reasoning_output_tokens": 50},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Create Codex state_5.sqlite + Claude stats-cache.json to verify hist cache decoupling
+            state_db = cdx_root / "state_5.sqlite"
+            scon = sqlite3.connect(str(state_db))
+            scon.execute(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, tokens_used INTEGER, thread_source TEXT)"
+            )
+            scon.execute(
+                "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)",
+                ("old-pruned-1", "/nonexistent/old.jsonl", int(now - 40 * 86400), int(now - 40 * 86400 + 60), 123456, "user"),
+            )
+            scon.commit()
+            scon.close()
+
+            cl_root.mkdir(parents=True)
+            (cl_root / "stats-cache.json").write_text(
+                json.dumps({"dailyModelTokens": [{"date": "2026-10-01", "tokensByModel": {"claude-sonnet-4-6": 500000}}]}),
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=agy_root,
+                codex_root=cdx_root,
+                claude_root=cl_root,
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            ctx = ConfluoContext(store=store, demo=False)
+
+            # Warm caches: populate Codex hist, Claude hist, and both pf="Codex" & pf="all" snapshots
+            with mock.patch(
+                "agent_confluo.cache.load_codex_historical_daily_tokens",
+                wraps=__import__("agent_confluo.cache", fromlist=["load_codex_historical_daily_tokens"]).load_codex_historical_daily_tokens,
+            ) as m_cdx_hist, mock.patch(
+                "agent_confluo.cache.load_claude_historical_daily_tokens",
+                wraps=__import__("agent_confluo.cache", fromlist=["load_claude_historical_daily_tokens"]).load_claude_historical_daily_tokens,
+            ) as m_cl_hist:
+                b_all_1 = ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, include_turns=False)
+                b_cdx_1 = ctx.get_snapshot_bytes(rng="7d", pf="Codex", client="all", mod=None, include_turns=False)
+                self.assertEqual(m_cdx_hist.call_count, 1)
+                self.assertEqual(m_cl_hist.call_count, 1)
+
+                # Mutate ONLY Antigravity log -> bumps revision + platform_revisions["Antigravity"], NOT Codex!
+                prev_rev = store.revision
+                prev_cdx_rev = store.platform_revisions["Codex"]
+                prev_agy_rev = store.platform_revisions["Antigravity"]
+                agy_entries.append(
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(now - 60),
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 1200,
+                        "cache_read_tokens": 10000,
+                        "output_tokens": 250,
+                        "tool_calls": [],
+                    }
+                )
+                agy_log.write_text("\n".join(json.dumps(x) for x in agy_entries) + "\n", encoding="utf-8")
+                st = agy_log.stat()
+                os.utime(agy_log, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                store.last_scan_ts = now - 30.0
+
+                # Default blocking=True picks up new AGY call synchronously
+                ctx.ensure_fresh_logs(max_age_sec=2.0)
+                self.assertGreater(store.revision, prev_rev)
+                self.assertGreater(store.platform_revisions["Antigravity"], prev_agy_rev)
+                self.assertEqual(store.platform_revisions["Codex"], prev_cdx_rev)
+
+                # pf="all" recomputes with 3 calls (2 AGY + 1 CDX), yet Codex & Claude hist caches STILL hit!
+                b_all_2 = ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, include_turns=False)
+                self.assertEqual(json.loads(b_all_1)["kpi"]["calls"], 2)
+                self.assertEqual(json.loads(b_all_2)["kpi"]["calls"], 3)
+                self.assertEqual(m_cdx_hist.call_count, 1)
+                self.assertEqual(m_cl_hist.call_count, 1)
+
+                # pf="Codex" snapshot hits _snap_cache directly (identical bytes object, 0 rebuild!)
+                with mock.patch("agent_confluo.server.build_live_snapshot", side_effect=AssertionError("should hit cache")):
+                    b_cdx_2 = ctx.get_snapshot_bytes(rng="7d", pf="Codex", client="all", mod=None, include_turns=False)
+                self.assertIs(b_cdx_1, b_cdx_2)
+
+            # Non-blocking SWR: ensure_fresh_logs(blocking=False) returns immediately while slow sync runs in bg
+            gate = threading.Event()
+            entered = threading.Event()
+            orig_sync = store.sync
+            sync_calls = 0
+
+            def gated_sync():
+                nonlocal sync_calls
+                sync_calls += 1
+                entered.set()
+                gate.wait(timeout=5.0)
+                return orig_sync()
+
+            store.sync = gated_sync  # type: ignore[method-assign]
+            try:
+                store.last_scan_ts = time.time() - 60.0
+                t0 = time.perf_counter()
+                ctx.ensure_fresh_logs(max_age_sec=2.0, blocking=False)
+                ctx.ensure_fresh_logs(max_age_sec=2.0, blocking=False)  # deduped while bg sync running
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 100.0)
+                self.assertTrue(entered.wait(timeout=2.0))
+                self.assertEqual(sync_calls, 1)
+            finally:
+                gate.set()
+                if ctx._bg_sync_thread is not None:
+                    ctx._bg_sync_thread.join(timeout=5.0)
+                store.sync = orig_sync  # type: ignore[method-assign]
+
+            # LRU capacity bound evicts oldest without wiping all entries
+            with ctx._cache_lock:
+                ctx._snap_cache.clear()
+                for i in range(_SNAPSHOT_CACHE_MAX + 5):
+                    ctx._snap_cache[(i,)] = b"{}"
+                    ctx._snap_cache.move_to_end((i,))
+                    while len(ctx._snap_cache) > _SNAPSHOT_CACHE_MAX:
+                        ctx._snap_cache.popitem(last=False)
+                self.assertEqual(len(ctx._snap_cache), _SNAPSHOT_CACHE_MAX)
+                self.assertNotIn((0,), ctx._snap_cache)
+                self.assertIn((_SNAPSHOT_CACHE_MAX + 4,), ctx._snap_cache)
+
+    def test_n_plus_1_elimination_annual_cache_and_include_turns_parity(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+
+            # Build 12 sessions fully inside 7d + 3 cross-boundary sessions (started 12d ago, active today)
+            for idx in range(15):
+                sid = f"00000000-0000-0000-0000-{idx:012d}"
+                is_cross = idx < 3
+                lines = [
+                    {"timestamp": _iso(now - (12 * 86400 if is_cross else 2 * 3600)), "type": "session_meta", "payload": {"id": sid}},
+                    {"timestamp": _iso(now - (12 * 86400 if is_cross else 2 * 3600) + 1), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                ]
+                if is_cross:
+                    for k in range(3):
+                        ts_old = now - 12 * 86400 + k * 45
+                        lines.append(
+                            {
+                                "timestamp": _iso(ts_old),
+                                "type": "token_usage_record",
+                                "payload": {
+                                    "response_id": f"old_{idx}_{k}",
+                                    "usage": {"input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 150 + k * 20, "reasoning_output_tokens": 30},
+                                },
+                            }
+                        )
+                for k in range(4):
+                    ts_cur = now - 1800 + idx * 30 + k * 15
+                    lines.append(
+                        {
+                            "timestamp": _iso(ts_cur),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": f"cur_{idx}_{k}",
+                                "usage": {"input_tokens": 20000, "cached_input_tokens": 18000, "output_tokens": 200 + k * 50, "reasoning_output_tokens": 40},
+                            },
+                        }
+                    )
+                (sess_dir / f"rollout-{idx:02d}-{sid}.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in lines) + "\n",
+                    encoding="utf-8",
+                )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+
+            # Trace SQL queries across 7d (3 cross-boundary) and 30d (0 cross-boundary)
+            orig_connect = store._connect
+            sql_7d: list[str] = []
+            sql_30d: list[str] = []
+
+            def make_traced(bucket: list[str]):
+                def _conn(*, readonly: bool = False):
+                    c = orig_connect(readonly=readonly)
+                    c.set_trace_callback(bucket.append)
+                    return c
+                return _conn
+
+            store._connect = make_traced(sql_7d)  # type: ignore[method-assign]
+            snap_7d_full = build_live_snapshot(store, rng="7d", now_ts=now, include_turns=True)
+            store._connect = make_traced(sql_30d)  # type: ignore[method-assign]
+            snap_30d_full = build_live_snapshot(store, rng="30d", now_ts=now, include_turns=True)
+            store._connect = orig_connect  # type: ignore[method-assign]
+
+            # ZERO per-session N+1 queries! 7d has 1 batched `session_id IN (...)` query; 30d has 0!
+            self.assertEqual(
+                sum(1 for q in sql_7d if "WHERE platform = " in q and "AND session_id = " in q),
+                0,
+            )
+            self.assertEqual(sum(1 for q in sql_7d if "session_id IN (" in q), 1)
+            self.assertEqual(sum(1 for q in sql_30d if "session_id IN (" in q), 0)
+            # Annual activity GROUP BY executed on 7d, cached (0 SQL!) on 30d!
+            self.assertEqual(sum(1 for q in sql_7d if "GROUP BY d_iso, platform" in q), 1)
+            self.assertEqual(sum(1 for q in sql_30d if "GROUP BY d_iso, platform" in q), 0)
+
+            # Exact parity between include_turns=True and include_turns=False
+            snap_7d_slim = build_live_snapshot(store, rng="7d", now_ts=now, include_turns=False)
+            for field in ("kpi", "harnesses", "models", "series", "diagnostics", "actDays", "actMonthCols"):
+                self.assertEqual(snap_7d_full[field], snap_7d_slim[field], f"Mismatch in {field}")
+
+            self.assertEqual(len(snap_7d_full["sessions"]), 15)
+            self.assertEqual(len(snap_7d_slim["sessions"]), 15)
+            for sf, ss in zip(snap_7d_full["sessions"], snap_7d_slim["sessions"]):
+                self.assertEqual(sf["rawId"], ss["rawId"])
+                self.assertEqual(sf["calls"], ss["calls"])
+                self.assertEqual(sf["mainCalls"], ss["mainCalls"])
+                self.assertEqual(sf["winCalls"], ss["winCalls"])
+                self.assertEqual(sf["rollup"], ss["rollup"])
+                self.assertIn("idleSec", ss["rollup"])
+                self.assertEqual(ss["turns"], [])
+                self.assertEqual(ss["gapBins"], [])
+                self.assertTrue(ss["truncated"])
+                self.assertGreater(len(sf["turns"]), 0)
+
+            # Verify cross-boundary session reports mainCalls=7 (3 old + 4 recent) and winCalls=4
+            cross_s = next(s for s in snap_7d_slim["sessions"] if s["rawId"].endswith("000000000000"))
+            self.assertEqual(cross_s["mainCalls"], 7)
+            self.assertEqual(cross_s["winCalls"], 4)
+
+            # Verify HTTP /api/snapshot defaults to slim turns=[] and supports ?turns=1 opt-in
+            srv, ctx = create_server(host="127.0.0.1", port=0, store=store, demo=False)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _get_json(path: str) -> dict:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    conn.close()
+                    self.assertEqual(resp.status, 200)
+                    return json.loads(raw.decode("utf-8"))
+
+                http_slim = _get_json("/api/snapshot?rng=7d&pf=all&client=all")
+                self.assertEqual(http_slim["sessions"][0]["turns"], [])
+                self.assertTrue(http_slim["sessions"][0]["truncated"])
+
+                http_full = _get_json("/api/snapshot?rng=7d&pf=all&client=all&turns=1")
+                self.assertGreater(len(http_full["sessions"][0]["turns"]), 0)
+
+                # Verify cloud packs remain valid CFP1 & deterministic with include_turns=False
+                meta, packs1 = build_cloud_packs(ctx, host_label="PerfTest")
+                _, packs2 = build_cloud_packs(ctx, host_label="PerfTest")
+                self.assertIn("pack:snaps", packs1)
+                self.assertIn("pack:turns", packs1)
+                self.assertEqual(packs1["pack:snaps"][1], packs2["pack:snaps"][1])
+                snaps_unpacked = unpack_binary_entries(packs1["pack:snaps"][0])
+                k7 = make_snapshot_key("7d", "all", "all")
+                self.assertIn(k7, snaps_unpacked)
+                self.assertEqual(json.loads(snaps_unpacked[k7].decode("utf-8"))["sessions"][0]["turns"], [])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

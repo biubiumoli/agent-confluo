@@ -6,6 +6,7 @@ Stores normalized CallEvents and SessionMeta under ~/.cache/agent-confluo/index.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import sqlite3
@@ -48,7 +49,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 
@@ -116,10 +117,17 @@ class TelemetryStore:
         self.last_scan_ms: float = 0.0
         self.last_scan_ts: float = 0.0
         self.revision: int = 0
+        self.platform_revisions: dict[str, int] = {h["id"]: 0 for h in HARNESS_REGISTRY}
+        self.meta_revision: int = 0
         self.t3_detected: bool = False
+        self._has_synced_once: bool = False
+        self._known_installed_pfs: set[str] | None = None
         self._aux_sig: tuple[tuple[str, int, int], ...] | None = None
         self._codex_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._claude_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
+        self._annual_activity_cache: OrderedDict[
+            tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]
+        ] = OrderedDict()
         self._discovered_codex_paths: set[str] = set()
         self._unindexed_codex_zst_count: int = 0
         self._init_db()
@@ -223,6 +231,9 @@ class TelemetryStore:
                         is_compaction INTEGER NOT NULL DEFAULT 0,
                         has_native_timing INTEGER NOT NULL DEFAULT 0,
                         turn_index INTEGER NOT NULL DEFAULT 1,
+                        retry_count INTEGER NOT NULL DEFAULT 0,
+                        decode_sec REAL,
+                        thinking_sec REAL,
                         PRIMARY KEY (platform, call_id)
                     );
 
@@ -282,8 +293,11 @@ class TelemetryStore:
             new_aux_sig = self._aux_metadata_signature()
             aux_changed = self._aux_sig is not None and new_aux_sig != self._aux_sig
 
+            prev_t3_detected = self.t3_detected
             t3_detected, t3_map = load_t3_session_map(self.t3_db_paths)
             self.t3_detected = t3_detected
+            changed_platforms: set[str] = set()
+            meta_global_changed = self._has_synced_once and (t3_detected != prev_t3_detected)
 
             unreadable_pfs: set[str] = set()
             agy_root_eff = self.agy_root or default_agy_root()
@@ -381,7 +395,7 @@ class TelemetryStore:
                     if prev is None or prev[1] != bst.st_mtime_ns or prev[2] != bst.st_size:
                         bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size))
 
-                removed: list[str] = []
+                removed: list[tuple[str, str]] = []
                 preserved_codex_jsonl: set[str] = set()
                 for fp, (pf_old, _m, _s) in existing.items():
                     if fp in current_paths or pf_old in unreadable_pfs:
@@ -396,7 +410,7 @@ class TelemetryStore:
                         if is_safe_regular_file(zst_sibling, root=codex_root):
                             preserved_codex_jsonl.add(fp)
                             continue
-                    removed.append(fp)
+                    removed.append((fp, pf_old))
                 if preserved_codex_jsonl:
                     self._discovered_codex_paths.update(preserved_codex_jsonl)
                 self._unindexed_codex_zst_count = (
@@ -408,10 +422,11 @@ class TelemetryStore:
                     )
                 )
                 if removed:
-                    for fp in removed:
+                    for fp, pf_old in removed:
                         con.execute("DELETE FROM calls WHERE file_path = ?", (fp,))
                         con.execute("DELETE FROM sessions WHERE file_path = ?", (fp,))
                         con.execute("DELETE FROM indexed_files WHERE file_path = ?", (fp,))
+                        changed_platforms.add(pf_old)
 
                 agy_titles = (
                     load_agy_titles(self.agy_root)
@@ -464,7 +479,7 @@ class TelemetryStore:
                             continue
                         con.execute("SAVEPOINT sp_file")
                         try:
-                            self._upsert_file_result(con, res)
+                            data_changed = self._upsert_file_result(con, res)
                         except Exception:
                             con.execute("ROLLBACK TO SAVEPOINT sp_file")
                             con.execute("RELEASE SAVEPOINT sp_file")
@@ -472,20 +487,26 @@ class TelemetryStore:
                         else:
                             con.execute("RELEASE SAVEPOINT sp_file")
                         parsed_count += 1
+                        if data_changed or res.rate_limit_json is not None:
+                            changed_platforms.add(pf)
                     except Exception:
                         # Isolate single corrupt/rotated file so other harnesses still sync cleanly
                         continue
 
                 # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
                 # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
-                real_codex_sids = {
-                    str(r[0]).lower()
-                    for r in con.execute(
-                        "SELECT session_id FROM sessions WHERE platform = 'Codex' AND file_path NOT LIKE 'codex-bridge:%'"
-                    ).fetchall()
-                }
+                # Skip the expensive UNION scan on warm no-op syncs when no real Codex files changed.
+                need_bridge_prune = (not self._has_synced_once) or ("Codex" in changed_platforms)
                 bridge_pruned = 0
-                if real_codex_sids:
+                real_codex_sids: set[str] = set()
+                if need_bridge_prune or bridge_to_parse:
+                    real_codex_sids = {
+                        str(r[0]).lower()
+                        for r in con.execute(
+                            "SELECT session_id FROM sessions WHERE platform = 'Codex' AND file_path NOT LIKE 'codex-bridge:%'"
+                        ).fetchall()
+                    }
+                if need_bridge_prune and real_codex_sids:
                     existing_bridge_sids = [
                         str(r[0])
                         for r in con.execute(
@@ -509,6 +530,8 @@ class TelemetryStore:
                             (stale_sid,),
                         )
                         bridge_pruned += c1.rowcount + c2.rowcount
+                    if bridge_pruned > 0:
+                        changed_platforms.add("Codex")
 
                 if bridge_to_parse:
                     reparsing_vpaths = {vp for _, _, vp, _, _ in bridge_to_parse}
@@ -534,7 +557,7 @@ class TelemetryStore:
                                 continue
                             con.execute("SAVEPOINT sp_bridge")
                             try:
-                                self._upsert_file_result(con, bres)
+                                bridge_data_changed = self._upsert_file_result(con, bres)
                             except Exception:
                                 con.execute("ROLLBACK TO SAVEPOINT sp_bridge")
                                 con.execute("RELEASE SAVEPOINT sp_bridge")
@@ -546,6 +569,8 @@ class TelemetryStore:
                             for xs in bres.extra_sessions:
                                 covered_sids.add(xs.session_id.lower())
                             parsed_count += 1
+                            if bridge_data_changed:
+                                changed_platforms.add("Codex")
                         except Exception:
                             continue
 
@@ -558,7 +583,9 @@ class TelemetryStore:
                                 "UPDATE sessions SET title = ? WHERE platform = 'Antigravity' AND session_id = ? AND title != ?",
                                 (t_txt, sid, t_txt),
                             )
-                            meta_updated += cur.rowcount
+                            if cur.rowcount:
+                                meta_updated += cur.rowcount
+                                changed_platforms.add("Antigravity")
                     for sid, raw_t_txt in codex_titles.items():
                         t_txt = clean_title(raw_t_txt, fallback="")
                         if t_txt:
@@ -566,7 +593,9 @@ class TelemetryStore:
                                 "UPDATE sessions SET title = ? WHERE platform = 'Codex' AND session_id = ? AND title != ?",
                                 (t_txt, sid, t_txt),
                             )
-                            meta_updated += cur.rowcount
+                            if cur.rowcount:
+                                meta_updated += cur.rowcount
+                                changed_platforms.add("Codex")
                     for cid, pid in codex_parents.items():
                         if not pid:
                             continue
@@ -579,7 +608,9 @@ class TelemetryStore:
                             """,
                             (pid, cid, pid),
                         )
-                        meta_updated += cur.rowcount
+                        if cur.rowcount:
+                            meta_updated += cur.rowcount
+                            changed_platforms.add("Codex")
                     # Reconcile T3 attribution bidirectionally (including subagent child sessions!)
                     cur_t3_rows = [
                         (str(r[0]), str(r[1]), str(r[2] or ""))
@@ -612,6 +643,8 @@ class TelemetryStore:
                                     (mpf, msid),
                                 )
                                 meta_updated += cur.rowcount
+                                changed_platforms.add(mpf)
+                                meta_global_changed = True
                         safe_t3_title = clean_title(t3_title, fallback="") if t3_title else ""
                         if safe_t3_title:
                             cur_t = con.execute(
@@ -624,7 +657,9 @@ class TelemetryStore:
                                 """,
                                 (safe_t3_title, t3_key, safe_t3_title),
                             )
-                            meta_updated += cur_t.rowcount
+                            if cur_t.rowcount:
+                                meta_updated += cur_t.rowcount
+                                meta_global_changed = True
                     for stale_pf, stale_sid, stale_pid in cur_t3_rows:
                         if stale_sid.lower() not in t3_lower and (not stale_pid or stale_pid.lower() not in t3_lower):
                             cur = con.execute(
@@ -637,13 +672,29 @@ class TelemetryStore:
                                     (stale_pf, stale_sid),
                                 )
                                 meta_updated += cur.rowcount
+                                changed_platforms.add(stale_pf)
+                                meta_global_changed = True
 
                 if removed or parsed_count or meta_updated:
                     con.commit()
+                if removed or changed_platforms or meta_updated:
                     self.revision += 1
+                    for cpf in changed_platforms:
+                        self.platform_revisions[cpf] = self.platform_revisions.get(cpf, 0) + 1
+                    cur_installed = {str(r[0]) for r in con.execute("SELECT DISTINCT platform FROM calls")}
+                    if self._known_installed_pfs is not None and cur_installed != self._known_installed_pfs:
+                        meta_global_changed = True
+                    self._known_installed_pfs = cur_installed
+                    self._annual_activity_cache.clear()
+                elif self._known_installed_pfs is None:
+                    self._known_installed_pfs = {str(r[0]) for r in con.execute("SELECT DISTINCT platform FROM calls")}
+
+                if meta_global_changed:
+                    self.meta_revision += 1
 
                 # Advance aux signature strictly AFTER transaction commit succeeds
                 self._aux_sig = new_aux_sig
+                self._has_synced_once = True
 
                 total_files = con.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0]
                 total_calls = con.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
@@ -662,9 +713,9 @@ class TelemetryStore:
                 "t3Detected": self.t3_detected,
             }
 
-    def _upsert_file_result(self, con: sqlite3.Connection, res: ParsedFileResult) -> None:
-        con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
-        con.execute("DELETE FROM sessions WHERE file_path = ?", (res.file_path,))
+    def _upsert_file_result(self, con: sqlite3.Connection, res: ParsedFileResult) -> bool:
+        del_c = con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
+        del_s = con.execute("DELETE FROM sessions WHERE file_path = ?", (res.file_path,))
         con.execute(
             """
             INSERT OR REPLACE INTO indexed_files
@@ -746,6 +797,9 @@ class TelemetryStore:
                         1 if c.is_compaction else 0,
                         1 if c.has_native_timing else 0,
                         c.turn_index,
+                        int(c.retry_count or 0),
+                        c.decode_sec,
+                        c.thinking_sec,
                     )
                 )
             con.executemany(
@@ -756,31 +810,73 @@ class TelemetryStore:
                     uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
                     total_input, total_tokens, cost_usd, saved_usd,
                     duration_sec, ttft_sec, tool_sec, gap_sec,
-                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index
+                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
+                    retry_count, decode_sec, thinking_sec
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?
                 )
                 """,
                 rows,
             )
+        return bool((del_c.rowcount or 0) > 0 or (del_s.rowcount or 0) > 0 or all_sessions or res.calls)
 
-    def get_codex_historical_daily_tokens(self, existing_session_ids: set[str]) -> dict[tuple[int, int, int], int]:
-        """Cached zero-side-effect read of pruned Codex historical daily tokens."""
+    def codex_hist_file_sig(self) -> tuple[tuple[str, int, int], ...]:
         cdx_root = self.codex_root or default_codex_home()
-        sig_parts: list[Any] = [self.revision]
+        parts: list[tuple[str, int, int]] = []
         for fname in ("state_5.sqlite", "state_5.sqlite-wal"):
             p = cdx_root / fname
             try:
                 st = p.stat()
-                sig_parts.append((fname, st.st_mtime_ns, st.st_size))
+                parts.append((fname, st.st_mtime_ns, st.st_size))
             except OSError:
-                sig_parts.append((fname, 0, 0))
-        sig_key = tuple(sig_parts)
+                parts.append((fname, 0, 0))
+        return tuple(parts)
+
+    def claude_hist_file_sig(self) -> tuple[tuple[str, int, int], ...]:
+        parts: list[tuple[str, int, int]] = []
+        for cr in claude_config_roots(self.claude_root):
+            p = cr / "stats-cache.json"
+            try:
+                st = p.stat()
+                parts.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                parts.append((str(p), 0, 0))
+        return tuple(parts)
+
+    def get_cached_annual_activity(
+        self,
+        key: tuple[Any, ...],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool] | None:
+        with self._lock:
+            hit = self._annual_activity_cache.get(key)
+            if hit is not None:
+                self._annual_activity_cache.move_to_end(key)
+            return hit
+
+    def put_cached_annual_activity(
+        self,
+        key: tuple[Any, ...],
+        value: tuple[list[dict[str, Any]], list[dict[str, Any]], bool],
+    ) -> None:
+        with self._lock:
+            self._annual_activity_cache[key] = value
+            self._annual_activity_cache.move_to_end(key)
+            while len(self._annual_activity_cache) > 8:
+                self._annual_activity_cache.popitem(last=False)
+
+    def get_codex_historical_daily_tokens(self, existing_session_ids: set[str]) -> dict[tuple[int, int, int], int]:
+        """Cached zero-side-effect read of pruned Codex historical daily tokens (decoupled from non-Codex revisions)."""
+        sig_key = (
+            self.platform_revisions.get("Codex", 0),
+            len(existing_session_ids),
+            self.codex_hist_file_sig(),
+        )
         with self._lock:
             if self._codex_hist_cache is not None and self._codex_hist_cache[0] == sig_key:
                 return self._codex_hist_cache[1]
@@ -795,16 +891,8 @@ class TelemetryStore:
         return res
 
     def get_claude_historical_daily_tokens(self) -> dict[tuple[int, int, int], int]:
-        """Cached read of Claude Code `stats-cache.json` historical daily tokens (zero network)."""
-        sig_parts: list[Any] = [self.revision]
-        for cr in claude_config_roots(self.claude_root):
-            p = cr / "stats-cache.json"
-            try:
-                st = p.stat()
-                sig_parts.append((str(p), st.st_mtime_ns, st.st_size))
-            except OSError:
-                sig_parts.append((str(p), 0, 0))
-        sig_key = tuple(sig_parts)
+        """Cached read of Claude Code `stats-cache.json` historical daily tokens (decoupled from SQLite revision)."""
+        sig_key = self.claude_hist_file_sig()
         with self._lock:
             if self._claude_hist_cache is not None and self._claude_hist_cache[0] == sig_key:
                 return self._claude_hist_cache[1]
