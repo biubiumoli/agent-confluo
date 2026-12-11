@@ -5,6 +5,7 @@ Uses 100% synthetic temporary fixtures — ZERO real user data.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
@@ -18,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from agent_confluo import __version__
 from agent_confluo.aggregator import build_live_snapshot
 from agent_confluo.cache import TelemetryStore
 from agent_confluo.cloud_sync import build_cloud_packs, make_snapshot_key, unpack_binary_entries
@@ -464,6 +466,406 @@ class TestBackendPerformance(unittest.TestCase):
             self.assertEqual(len(ctx._turns_cache), 0)
             self.assertEqual(ctx._turns_cache_bytes, 0)
             self.assertEqual(len(ctx._model_fit_cache), 0)
+
+    def test_sync_lock_decoupled_from_mem_caches_and_snapshot_reads(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+            (sess_dir / "rollout-lk.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 120), "type": "session_meta", "payload": {"id": "lk-s1"}},
+                        {"timestamp": _iso(now - 119), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(now - 100),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "lk_r1",
+                                "usage": {"input_tokens": 12000, "cached_input_tokens": 10000, "output_tokens": 180, "reasoning_output_tokens": 20},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            # Pre-seed annual activity & source summary caches
+            ctx = ConfluoContext(store=store, demo=False)
+            ctx.get_snapshot_entry(rng="7d", pf="all", client="all", mod=None, include_turns=False)
+            store.put_cached_annual_activity(("lock-probe",), ([], [], False))
+            store.last_scan_ts = time.time() + 9999.0
+
+            gate = threading.Event()
+            acquired = threading.Event()
+
+            def _hold_sync_lock() -> None:
+                with store._sync_lock:
+                    acquired.set()
+                    gate.wait(timeout=3.0)
+
+            holder = threading.Thread(target=_hold_sync_lock, daemon=True)
+            holder.start()
+            self.assertTrue(acquired.wait(timeout=2.0))
+            try:
+                t0 = time.perf_counter()
+                self.assertIsNotNone(store.get_cached_annual_activity(("lock-probe",)))
+                installed, _ = store.get_source_summary()
+                self.assertTrue(installed.get("Codex"))
+                # Cold range miss (1h) must also complete without waiting on _sync_lock
+                raw_1h, _gz_1h, _etag_1h = ctx.get_snapshot_entry(
+                    rng="1h", pf="all", client="all", mod=None, include_turns=False
+                )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertLess(elapsed_ms, 500.0)
+                self.assertEqual(json.loads(raw_1h.decode("utf-8"))["kpi"]["calls"], 1)
+            finally:
+                gate.set()
+                holder.join(timeout=3.0)
+
+    def test_non_call_file_append_preserves_revision_and_annual_cache(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+            fp = sess_dir / "rollout-noncall.jsonl"
+            fp.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 90), "type": "session_meta", "payload": {"id": "nc-s1"}},
+                        {"timestamp": _iso(now - 89), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(now - 80),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "nc_r1",
+                                "usage": {"input_tokens": 10000, "cached_input_tokens": 9000, "output_tokens": 150, "reasoning_output_tokens": 25},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            rev_before = store.revision
+            cdx_rev_before = store.platform_revisions["Codex"]
+            store.put_cached_annual_activity(("sentinel",), ([], [], False))
+
+            # Append a non-call progress/reasoning record and bump file mtime
+            with fp.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"timestamp": _iso(now - 20), "type": "agent_reasoning", "payload": {"text": "progress"}})
+                    + "\n"
+                )
+            st = fp.stat()
+            os.utime(fp, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+            res = store.sync()
+            self.assertEqual(res["parsedFiles"], 1)
+            self.assertEqual(store.revision, rev_before)
+            self.assertEqual(store.platform_revisions["Codex"], cdx_rev_before)
+            self.assertIsNotNone(store.get_cached_annual_activity(("sentinel",)))
+
+    def test_http11_keepalive_gzip_etag_304_and_version_metadata(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+            (sess_dir / "rollout-http.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 120), "type": "session_meta", "payload": {"id": "http-s1"}},
+                        {"timestamp": _iso(now - 119), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(now - 100),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "http_r1",
+                                "usage": {"input_tokens": 15000, "cached_input_tokens": 12000, "output_tokens": 220, "reasoning_output_tokens": 40},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            srv, ctx = create_server(host="127.0.0.1", port=0, store=store, demo=False)
+            store.last_scan_ts = time.time() + 9999.0
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                # 1. /api/version over HTTP/1.1 keep-alive includes version & htmlEtag
+                conn.request("GET", "/api/version", headers={"Host": f"127.0.0.1:{port}", "Connection": "keep-alive"})
+                r_ver = conn.getresponse()
+                ver_body = json.loads(r_ver.read().decode("utf-8"))
+                self.assertEqual(r_ver.status, 200)
+                self.assertEqual(r_ver.version, 11)
+                self.assertEqual(ver_body["version"], __version__)
+                self.assertTrue(str(ver_body.get("htmlEtag") or "").startswith('"'))
+                first_sock = conn.sock
+                self.assertIsNotNone(first_sock)
+
+                # 2. /api/snapshot with Accept-Encoding: gzip reuses keep-alive socket, returns gzip + ETag + meta.revision/quotaRev
+                conn.request(
+                    "GET",
+                    "/api/snapshot?rng=7d&pf=all&client=all",
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Accept-Encoding": "gzip",
+                        "Connection": "keep-alive",
+                    },
+                )
+                r_snap = conn.getresponse()
+                gz_body = r_snap.read()
+                self.assertEqual(r_snap.status, 200)
+                self.assertEqual(r_snap.version, 11)
+                self.assertIs(conn.sock, first_sock)
+                self.assertEqual(r_snap.getheader("Content-Encoding"), "gzip")
+                self.assertIn("Accept-Encoding", r_snap.getheader("Vary") or "")
+                self.assertEqual(r_snap.getheader("Cache-Control"), "no-cache")
+                etag = r_snap.getheader("ETag")
+                self.assertTrue(etag and etag.startswith('"'))
+                snap_obj = json.loads(gzip.decompress(gz_body).decode("utf-8"))
+                self.assertEqual(snap_obj["meta"]["revision"], store.revision)
+                self.assertEqual(snap_obj["meta"]["quotaRev"], ctx._quota_rev)
+
+                # 3. Revalidation with matching ETag (exact & weak) returns 304 Not Modified on same keep-alive socket
+                for inm_val in (etag, f"W/{etag}"):
+                    conn.request(
+                        "GET",
+                        "/api/snapshot?rng=7d&pf=all&client=all",
+                        headers={
+                            "Host": f"127.0.0.1:{port}",
+                            "Accept-Encoding": "gzip",
+                            "If-None-Match": inm_val,
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    r_304 = conn.getresponse()
+                    b_304 = r_304.read()
+                    self.assertEqual(r_304.status, 304)
+                    self.assertEqual(b_304, b"")
+                    self.assertEqual(r_304.getheader("Content-Length"), "0")
+                    self.assertEqual(r_304.getheader("ETag"), etag)
+                    self.assertIs(conn.sock, first_sock)
+            finally:
+                conn.close()
+                srv.shutdown()
+                srv.server_close()
+
+    def test_sync_quotas_cooldown_preserves_snapshot_cache(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+            (sess_dir / "rollout-q.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 120), "type": "session_meta", "payload": {"id": "q-s1"}},
+                        {"timestamp": _iso(now - 119), "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "effort": "high"}},
+                        {
+                            "timestamp": _iso(now - 100),
+                            "type": "token_usage_record",
+                            "payload": {
+                                "response_id": "q_r1",
+                                "usage": {"input_tokens": 12000, "cached_input_tokens": 9000, "output_tokens": 160, "reasoning_output_tokens": 20},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=cdx_root,
+                claude_root=root / "no_cl",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            store.last_scan_ts = time.time() + 9999.0
+            ctx = ConfluoContext(store=store, demo=False)
+            b_before = ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, include_turns=False)
+            self.assertEqual(len(ctx._snap_cache), 1)
+            qrev_before = ctx._quota_rev
+
+            with (
+                mock.patch("agent_confluo.server.sync_agy_quota", return_value=([], now, "cooldown_15s")),
+                mock.patch.object(store, "sync", side_effect=AssertionError("should not sync on cooldown")),
+            ):
+                res = ctx.sync_quotas(force=True, policy="open15m")
+            self.assertEqual(res["status"], "cooldown_15s")
+            self.assertFalse(res["refreshed"])
+            self.assertEqual(ctx._quota_rev, qrev_before)
+            self.assertEqual(len(ctx._snap_cache), 1)
+            b_after = ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, include_turns=False)
+            self.assertIs(b_before, b_after)
+
+    def test_cross_range_mod_fit_cache_reuse_and_slim_skips_cross_boundary_turns(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cl_root = root / "claude"
+            proj_dir = cl_root / "projects" / "p-fit"
+            proj_dir.mkdir(parents=True)
+
+            # Build a non-native Claude Code cross-boundary session (24 older turns 12d ago + 3 recent turns within 1h)
+            lines = []
+            sid = "cl-cross-fit-001"
+            for i in range(24):
+                out_t = 80 + i * 75
+                dur = round(1.5 + out_t / 60.0, 2)
+                tu = now - 12 * 86400 + i * 90
+                ta = tu + dur
+                lines.append({"type": "user", "sessionId": sid, "timestamp": _iso(tu), "message": {"role": "user", "content": f"old {i}"}})
+                lines.append(
+                    {
+                        "type": "assistant",
+                        "sessionId": sid,
+                        "timestamp": _iso(ta),
+                        "requestId": f"old_req_{i}",
+                        "message": {
+                            "id": f"old_msg_{i}",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-6",
+                            "usage": {
+                                "input_tokens": 1000,
+                                "cache_read_input_tokens": 25000,
+                                "cache_creation_input_tokens": 200,
+                                "output_tokens": out_t,
+                            },
+                            "content": [{"type": "text", "text": "ok"}],
+                        },
+                    }
+                )
+            for i in range(3):
+                out_t = 120 + i * 200
+                dur = round(1.5 + out_t / 60.0, 2)
+                tu = now - 600 + i * 60
+                ta = tu + dur
+                lines.append({"type": "user", "sessionId": sid, "timestamp": _iso(tu), "message": {"role": "user", "content": f"new {i}"}})
+                lines.append(
+                    {
+                        "type": "assistant",
+                        "sessionId": sid,
+                        "timestamp": _iso(ta),
+                        "requestId": f"new_req_{i}",
+                        "message": {
+                            "id": f"new_msg_{i}",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-6",
+                            "usage": {
+                                "input_tokens": 1000,
+                                "cache_read_input_tokens": 30000,
+                                "cache_creation_input_tokens": 100,
+                                "output_tokens": out_t,
+                            },
+                            "content": [{"type": "text", "text": "ok"}],
+                        },
+                    }
+                )
+            (proj_dir / f"{sid}.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=root / "no_cdx",
+                claude_root=cl_root,
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+
+            orig_connect = store._connect
+            shared_fit: dict = {}
+
+            def _run_traced(rng: str, *, include_turns: bool) -> tuple[dict, list[str]]:
+                bucket: list[str] = []
+
+                def _conn(*, readonly: bool = False):
+                    c = orig_connect(readonly=readonly)
+                    c.set_trace_callback(bucket.append)
+                    return c
+
+                store._connect = _conn  # type: ignore[method-assign]
+                try:
+                    snap = build_live_snapshot(
+                        store,
+                        rng=rng,
+                        pf="all",
+                        client="all",
+                        now_ts=now,
+                        include_turns=include_turns,
+                        mod_fit_cache=shared_fit,
+                    )
+                finally:
+                    store._connect = orig_connect  # type: ignore[method-assign]
+                return snap, bucket
+
+            # 1h slim: triggers 30d model-fit fallback once (only 3 turns in 1h) AND skips cross-boundary full turn fetch
+            snap_1h, sql_1h = _run_traced("1h", include_turns=False)
+            self.assertEqual(len(snap_1h["sessions"]), 1)
+            s1h = snap_1h["sessions"][0]
+            self.assertEqual(s1h["winCalls"], 3)
+            self.assertEqual(s1h["mainCalls"], 27)
+            self.assertEqual(s1h["turns"], [])
+            self.assertTrue(s1h["truncated"])
+            self.assertEqual(sum(1 for q in sql_1h if "session_id IN (" in q), 0)
+            self.assertGreaterEqual(len(shared_fit), 1)
+
+            # 7d slim: reuses shared_fit -> ZERO 30d model-fit fallback SQL queries and ZERO cross-boundary turn fetches!
+            snap_7d, sql_7d = _run_traced("7d", include_turns=False)
+            self.assertEqual(sum(1 for q in sql_7d if "session_id IN (" in q), 0)
+            self.assertEqual(sum(1 for q in sql_7d if "model_display =" in q), 0)
+            self.assertEqual(snap_7d["sessions"][0]["mainCalls"], 27)
+
+            # 7d full (turns=True): DOES fetch cross-boundary full turns
+            snap_7d_full, sql_7d_full = _run_traced("7d", include_turns=True)
+            self.assertEqual(sum(1 for q in sql_7d_full if "session_id IN (" in q), 1)
+            self.assertEqual(len(snap_7d_full["sessions"][0]["turns"]), 27)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import math
 import os
@@ -50,13 +51,14 @@ def safe_int(val: object, default: int = 0, *, non_negative: bool = True) -> int
     return res
 
 
-def _find_zstd_cli() -> tuple[str, list[str]] | None:
+@lru_cache(maxsize=1)
+def _find_zstd_cli() -> tuple[str, tuple[str, ...]] | None:
     """Locate an official zstd decompression CLI if installed (zero required dependencies)."""
-    candidates: list[tuple[str, list[str]]] = [
-        ("zstd", ["-dc", "--"]),
-        ("unzstd", ["-c", "--"]),
-        ("zstdcat", ["--"]),
-    ]
+    candidates: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("zstd", ("-dc", "--")),
+        ("unzstd", ("-c", "--")),
+        ("zstdcat", ("--",)),
+    )
     for name, args in candidates:
         found = shutil.which(name)
         if found:
@@ -64,10 +66,11 @@ def _find_zstd_cli() -> tuple[str, list[str]] | None:
     if os.name != "nt":
         for static_bin in ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"):
             if os.path.isfile(static_bin) and os.access(static_bin, os.X_OK):
-                return static_bin, ["-dc", "--"]
+                return static_bin, ("-dc", "--")
     return None
 
 
+@lru_cache(maxsize=1)
 def zstd_decoder_name() -> str | None:
     """Return the active Zstandard decoder backend name, or None if unavailable."""
     try:
@@ -387,6 +390,20 @@ def scandir_safe_regular_files(
 def sqlite_ro_uri(path: Path) -> str:
     """Build a safe RFC-3986 file:// URI with ?mode=ro (immune to #, ?, % in path)."""
     return f"{path.resolve().as_uri()}?mode=ro"
+
+
+def sqlite_header_change_counter(path: Path) -> bytes:
+    """Read SQLite's 4-byte file-change counter (header bytes 24..28) with zero locks or sidecars.
+
+    Catches in-place SQLite writes even on coarse-mtime filesystems where file size and mtime
+    remain unchanged. Returns `b""` if unavailable or shorter than 28 bytes.
+    """
+    try:
+        with path.open("rb") as f:
+            hdr = f.read(28)
+        return hdr[24:28] if len(hdr) >= 28 else b""
+    except OSError:
+        return b""
 
 
 @contextmanager

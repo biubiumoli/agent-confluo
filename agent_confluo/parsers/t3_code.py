@@ -9,13 +9,15 @@ NEVER double-counting tokens or cost.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
-from .common import is_safe_regular_file, open_third_party_sqlite_ro
+from .common import is_safe_regular_file, open_third_party_sqlite_ro, sqlite_header_change_counter
 
 
 _UUID_RE = re.compile(
@@ -161,18 +163,64 @@ def _is_eligible_table(tbl: str) -> bool:
     return True
 
 
+_T3_CACHE_LOCK = threading.Lock()
+_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, bytes], ...], tuple[bool, dict[str, str]]] = OrderedDict()
+_T3_MAP_CACHE_MAX = 8
+
+
+def t3_db_paths_signature(
+    db_paths: list[Path] | None = None,
+) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, bytes], ...]]:
+    """Resolve safe T3 SQLite DB paths and compute a lightweight `(mtime_ns, size, wal, change_counter)` signature."""
+    paths = default_t3_db_paths() if db_paths is None else [p for p in db_paths if is_safe_regular_file(p)]
+    sig_parts: list[tuple[str, int, int, int, int, bytes]] = []
+    valid_paths: list[Path] = []
+    for db_path in paths:
+        try:
+            st = db_path.stat()
+        except OSError:
+            continue
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        wal_mtime = 0
+        wal_size = 0
+        try:
+            wst = wal_path.stat()
+            wal_mtime = wst.st_mtime_ns
+            wal_size = wst.st_size
+        except OSError:
+            pass
+        valid_paths.append(db_path)
+        sig_parts.append(
+            (
+                str(db_path),
+                st.st_mtime_ns,
+                st.st_size,
+                wal_mtime,
+                wal_size,
+                sqlite_header_change_counter(db_path),
+            )
+        )
+    return valid_paths, tuple(sig_parts)
+
+
 def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[str, str]]:
     """Return `(detected, {session_id_lower: thread_title})`.
 
-    Performs a 2-pass read over isolated read-only SQLite snapshots:
+    Performs a 2-pass read over isolated read-only SQLite snapshots (mtime/size cached in memory):
       1. Collects `thread_id -> title` from thread tables (e.g. `orchestration_v2_projection_threads`).
       2. Extracts provider session IDs from direct columns AND JSON cursor/payload columns
          (e.g. `orchestration_v2_projection_provider_sessions`, `resume_cursor_json`), joining
          thread titles via `thread_id` so normalized v2 schemas preserve both attribution and titles.
     """
-    paths = default_t3_db_paths() if db_paths is None else [p for p in db_paths if is_safe_regular_file(p)]
+    paths, sig = t3_db_paths_signature(db_paths)
     if not paths:
         return False, {}
+
+    with _T3_CACHE_LOCK:
+        cached = _T3_MAP_CACHE.get(sig)
+        if cached is not None:
+            _T3_MAP_CACHE.move_to_end(sig)
+            return cached[0], dict(cached[1])
 
     mapping: dict[str, str] = {}
     opened_any = False
@@ -305,4 +353,10 @@ def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[
                                 mapping[sid_key] = row_title
         except Exception:
             continue
+    if opened_any:
+        with _T3_CACHE_LOCK:
+            _T3_MAP_CACHE[sig] = (opened_any, dict(mapping))
+            _T3_MAP_CACHE.move_to_end(sig)
+            while len(_T3_MAP_CACHE) > _T3_MAP_CACHE_MAX:
+                _T3_MAP_CACHE.popitem(last=False)
     return opened_any, mapping

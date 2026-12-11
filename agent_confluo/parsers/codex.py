@@ -16,8 +16,9 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from .common import (
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
+    sqlite_header_change_counter,
 )
 
 
@@ -88,6 +90,51 @@ def _codex_zst_max_age_days(override: float | None = None) -> float:
     return _DEFAULT_CODEX_ZST_DAYS
 
 
+def discover_codex_files_with_meta(
+    root: Path | None = None,
+    *,
+    include_zst: bool | None = None,
+    zst_max_age_days: float | None = None,
+) -> tuple[list[tuple[Path, os.stat_result]], list[Path]]:
+    """Single-pass discovery returning `(files_with_stats, recent_unpaired_zst_paths)`.
+
+    When `include_zst` is False, `recent_unpaired_zst_paths` captures recent `.jsonl.zst` archives
+    lacking an uncompressed `.jsonl` sibling in the same directory walk — eliminating a 2nd full
+    recursive scan of `~/.codex/sessions` and `~/.codex/archived_sessions`.
+    """
+    base = root or default_codex_home()
+    want_zst = has_zstd_decoder() if include_zst is None else bool(include_zst)
+    max_days = _codex_zst_max_age_days(zst_max_age_days)
+    cutoff_ts = (time.time() - max_days * 86400.0) if max_days > 0 else 0.0
+
+    files: list[tuple[Path, os.stat_result]] = []
+    plain_paths: set[str] = set()
+    zst_cands: list[tuple[Path, os.stat_result]] = []
+    for sub in ("sessions", "archived_sessions"):
+        d = base / sub
+        for p, st in scandir_safe_regular_files(d, (".jsonl", ".jsonl.zst"), recursive=True):
+            sp = str(p)
+            if sp.endswith(".jsonl"):
+                files.append((p, st))
+                plain_paths.add(sp)
+            else:
+                zst_cands.append((p, st))
+
+    unindexed_recent_zst: list[Path] = []
+    for p, st in zst_cands:
+        # Prefer uncompressed sibling if both exist simultaneously during rotation
+        if str(p)[:-4] in plain_paths:
+            continue
+        if cutoff_ts > 0.0 and st.st_mtime < cutoff_ts:
+            continue
+        if want_zst:
+            files.append((p, st))
+        else:
+            unindexed_recent_zst.append(p)
+    files.sort(key=lambda item: item[0])
+    return files, unindexed_recent_zst
+
+
 def discover_codex_files(
     root: Path | None = None,
     *,
@@ -95,33 +142,12 @@ def discover_codex_files(
     zst_max_age_days: float | None = None,
 ) -> list[Path]:
     """Discover Codex rollout JSONL files (plus recent `.jsonl.zst` archives when a zstd decoder is available)."""
-    base = root or default_codex_home()
-    want_zst = has_zstd_decoder() if include_zst is None else bool(include_zst)
-    max_days = _codex_zst_max_age_days(zst_max_age_days)
-    cutoff_ts = (time.time() - max_days * 86400.0) if max_days > 0 else 0.0
-    suffixes: tuple[str, ...] = (".jsonl", ".jsonl.zst") if want_zst else (".jsonl",)
-
-    files: list[Path] = []
-    plain_paths: set[str] = set()
-    zst_cands: list[tuple[Path, os.stat_result]] = []
-    for sub in ("sessions", "archived_sessions"):
-        d = base / sub
-        for p, st in scandir_safe_regular_files(d, suffixes, recursive=True):
-            sp = str(p)
-            if sp.endswith(".jsonl"):
-                files.append(p)
-                plain_paths.add(sp)
-            else:
-                zst_cands.append((p, st))
-
-    for p, st in zst_cands:
-        # Prefer uncompressed sibling if both exist simultaneously during rotation
-        if str(p)[:-4] in plain_paths:
-            continue
-        if cutoff_ts > 0.0 and st.st_mtime < cutoff_ts:
-            continue
-        files.append(p)
-    return sorted(files)
+    files_with_stats, _ = discover_codex_files_with_meta(
+        root,
+        include_zst=include_zst,
+        zst_max_age_days=zst_max_age_days,
+    )
+    return [p for p, _ in files_with_stats]
 
 
 def count_recent_codex_zst_files(
@@ -148,67 +174,195 @@ def count_recent_codex_zst_files(
     return cnt
 
 
+_CODEX_META_LOCK = threading.Lock()
+_CODEX_STATE_DB_CACHE: OrderedDict[tuple[str, int, int, int, int, bytes], dict[str, Any]] = OrderedDict()
+_CODEX_SESSION_INDEX_CACHE: OrderedDict[tuple[str, int, int], dict[str, str]] = OrderedDict()
+_CODEX_META_CACHE_MAX = 8
+
+
+def _load_codex_session_index_titles(base: Path) -> dict[str, str]:
+    """Read thread_id -> thread_name from ~/.codex/session_index.jsonl with mtime/size caching."""
+    idx_path = base / "session_index.jsonl"
+    if not is_safe_regular_file(idx_path, root=base):
+        return {}
+    try:
+        st = idx_path.stat()
+    except OSError:
+        return {}
+    sig = (str(idx_path), st.st_mtime_ns, st.st_size)
+    with _CODEX_META_LOCK:
+        cached = _CODEX_SESSION_INDEX_CACHE.get(sig)
+        if cached is not None:
+            _CODEX_SESSION_INDEX_CACHE.move_to_end(sig)
+            return dict(cached)
+
+    out: dict[str, str] = {}
+    try:
+        with idx_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                sid = obj.get("id")
+                tname = obj.get("thread_name")
+                if isinstance(sid, str) and isinstance(tname, str) and tname.strip():
+                    out[sid] = tname.strip()
+    except OSError:
+        return out
+
+    with _CODEX_META_LOCK:
+        _CODEX_SESSION_INDEX_CACHE[sig] = dict(out)
+        _CODEX_SESSION_INDEX_CACHE.move_to_end(sig)
+        while len(_CODEX_SESSION_INDEX_CACHE) > _CODEX_META_CACHE_MAX:
+            _CODEX_SESSION_INDEX_CACHE.popitem(last=False)
+    return out
+
+
+def _load_codex_state_db_snapshot(base: Path) -> dict[str, Any] | None:
+    """Read titles, spawn edges, and historical threads from `state_5.sqlite` in ONE cached snapshot.
+
+    Deduplicates what previously took up to 3 separate `shutil.copyfile()` + SQLite opens across
+    `load_codex_titles`, `load_codex_parent_edges`, and `load_codex_historical_daily_tokens`.
+    """
+    state_db = base / "state_5.sqlite"
+    if not is_safe_regular_file(state_db, root=base):
+        return None
+    try:
+        st = state_db.stat()
+    except OSError:
+        return None
+    wal_path = base / "state_5.sqlite-wal"
+    wal_mtime = 0
+    wal_size = 0
+    try:
+        wst = wal_path.stat()
+        wal_mtime = wst.st_mtime_ns
+        wal_size = wst.st_size
+    except OSError:
+        pass
+    sig = (
+        str(state_db),
+        st.st_mtime_ns,
+        st.st_size,
+        wal_mtime,
+        wal_size,
+        sqlite_header_change_counter(state_db),
+    )
+    with _CODEX_META_LOCK:
+        cached = _CODEX_STATE_DB_CACHE.get(sig)
+        if cached is not None:
+            _CODEX_STATE_DB_CACHE.move_to_end(sig)
+            return cached
+
+    titles: dict[str, str] = {}
+    parent_edges: dict[str, str] = {}
+    all_spawn_edges: dict[str, str] = {}
+    hist_threads: list[tuple[str, Any, Any, Any, int, Any]] = []
+    opened = False
+
+    try:
+        with open_third_party_sqlite_ro(state_db, root=base) as con:
+            if con is None:
+                return None
+            opened = True
+            try:
+                thread_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(threads)").fetchall()}
+            except sqlite3.OperationalError:
+                thread_cols = set()
+
+            if "id" in thread_cols:
+                want_cols = (
+                    "id",
+                    "rollout_path",
+                    "created_at",
+                    "updated_at",
+                    "tokens_used",
+                    "thread_source",
+                    "title",
+                    "agent_nickname",
+                    "agent_path",
+                )
+                sel_sql = ", ".join(c if c in thread_cols else "NULL" for c in want_cols)
+                has_hist_cols = "tokens_used" in thread_cols and "created_at" in thread_cols
+                has_title_cols = bool(thread_cols.intersection({"title", "agent_nickname", "agent_path"}))
+                try:
+                    for (
+                        tid,
+                        rpath,
+                        created_at,
+                        updated_at,
+                        tokens_used,
+                        tsrc,
+                        title,
+                        nickname,
+                        apath,
+                    ) in con.execute(f"SELECT {sel_sql} FROM threads"):
+                        if not tid:
+                            continue
+                        tid_s = str(tid)
+                        if has_title_cols and tid_s not in titles:
+                            if nickname and apath:
+                                titles[tid_s] = f"{nickname} · {apath}"
+                            elif title and str(title).strip():
+                                titles[tid_s] = str(title).strip()
+                        if has_hist_cols:
+                            tok = safe_int(tokens_used)
+                            if tok > 0:
+                                hist_threads.append((tid_s, rpath, created_at, updated_at, tok, tsrc))
+                except sqlite3.OperationalError:
+                    pass
+
+            try:
+                for parent_id, child_id in con.execute(
+                    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"
+                ):
+                    if parent_id and child_id:
+                        ps, cs = str(parent_id), str(child_id)
+                        all_spawn_edges[cs] = ps
+                        if ps != cs:
+                            parent_edges[cs] = ps
+            except sqlite3.OperationalError:
+                pass
+    except Exception:
+        return None
+
+    if not opened:
+        return None
+
+    snap = {
+        "titles": titles,
+        "parent_edges": parent_edges,
+        "all_spawn_edges": all_spawn_edges,
+        "hist_threads": hist_threads,
+    }
+    with _CODEX_META_LOCK:
+        _CODEX_STATE_DB_CACHE[sig] = snap
+        _CODEX_STATE_DB_CACHE.move_to_end(sig)
+        while len(_CODEX_STATE_DB_CACHE) > _CODEX_META_CACHE_MAX:
+            _CODEX_STATE_DB_CACHE.popitem(last=False)
+    return snap
+
+
 def load_codex_titles(root: Path | None = None) -> dict[str, str]:
     """Load thread_id -> thread_name from ~/.codex/session_index.jsonl & state_5.sqlite (zero source side effects)."""
     base = root or default_codex_home()
-    out: dict[str, str] = {}
-    idx_path = base / "session_index.jsonl"
-    if is_safe_regular_file(idx_path, root=base):
-        try:
-            with idx_path.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if not line.strip():
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    sid = obj.get("id")
-                    tname = obj.get("thread_name")
-                    if isinstance(sid, str) and isinstance(tname, str) and tname.strip():
-                        out[sid] = tname.strip()
-        except OSError:
-            pass
-
-    state_db = base / "state_5.sqlite"
-    if is_safe_regular_file(state_db, root=base):
-        try:
-            with open_third_party_sqlite_ro(state_db, root=base) as con:
-                if con is not None:
-                    for tid, title, nickname, apath in con.execute(
-                        "SELECT id, title, agent_nickname, agent_path FROM threads"
-                    ):
-                        if not tid:
-                            continue
-                        if tid not in out:
-                            if nickname and apath:
-                                out[str(tid)] = f"{nickname} · {apath}"
-                            elif title and str(title).strip():
-                                out[str(tid)] = str(title).strip()
-        except Exception:
-            pass
+    out = _load_codex_session_index_titles(base)
+    snap = _load_codex_state_db_snapshot(base)
+    if snap is not None:
+        for tid, tval in snap["titles"].items():
+            if tid not in out:
+                out[tid] = tval
     return out
 
 
 def load_codex_parent_edges(root: Path | None = None) -> dict[str, str]:
     """Load child_thread_id -> parent_thread_id from ~/.codex/state_5.sqlite (zero source side effects)."""
     base = root or default_codex_home()
-    state_db = base / "state_5.sqlite"
-    if not is_safe_regular_file(state_db, root=base):
-        return {}
-    out: dict[str, str] = {}
-    try:
-        with open_third_party_sqlite_ro(state_db, root=base) as con:
-            if con is None:
-                return out
-            for parent_id, child_id in con.execute(
-                "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"
-            ):
-                if parent_id and child_id and parent_id != child_id:
-                    out[str(child_id)] = str(parent_id)
-    except Exception:
-        return out
-    return out
+    snap = _load_codex_state_db_snapshot(base)
+    return dict(snap["parent_edges"]) if snap is not None else {}
 
 
 def load_codex_historical_daily_tokens(
@@ -223,8 +377,8 @@ def load_codex_historical_daily_tokens(
     deduplication and exact remainder distribution so zero tokens are lost.
     """
     base = root or default_codex_home()
-    state_db = base / "state_5.sqlite"
-    if not is_safe_regular_file(state_db, root=base):
+    snap = _load_codex_state_db_snapshot(base)
+    if snap is None:
         return {}
 
     daily_toks: dict[tuple[int, int, int], int] = defaultdict(int)
@@ -256,60 +410,44 @@ def load_codex_historical_daily_tokens(
                 pass
 
     try:
-        with open_third_party_sqlite_ro(state_db, root=base) as con:
-            if con is None:
-                return daily_toks
-            parent_map: dict[str, str] = {}
-            try:
-                for pid, cid in con.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"):
-                    if pid and cid:
-                        parent_map[str(cid)] = str(pid)
-            except sqlite3.OperationalError:
-                pass
+        parent_map: dict[str, str] = snap["all_spawn_edges"]
+        rows = snap["hist_threads"]
+        tok_by_id: dict[str, int] = {r[0]: r[4] for r in rows}
+        existing_lower = {s.lower() for s in existing_session_ids}
 
-            rows = con.execute(
-                "SELECT id, rollout_path, created_at, updated_at, tokens_used, thread_source "
-                "FROM threads WHERE tokens_used > 0"
-            ).fetchall()
+        for sid, rpath, created_at, updated_at, tok, tsrc in rows:
+            if sid in existing_session_ids or sid.lower() in existing_lower:
+                continue
+            # Never probe arbitrary DB strings on disk/UNC — check strictly against discovered_paths!
+            if rpath and str(rpath) in known_resolved:
+                continue
 
-            tok_by_id: dict[str, int] = {str(r[0]): safe_int(r[4]) for r in rows}
-            existing_lower = {s.lower() for s in existing_session_ids}
+            if tok <= 0:
+                continue
+            c_ts = parse_ts(created_at)
+            u_ts = parse_ts(updated_at) or c_ts
+            if c_ts <= 0:
+                continue
+            span_s = max(60.0, u_ts - c_ts)
 
-            for tid, rpath, created_at, updated_at, tokens_used, tsrc in rows:
-                sid = str(tid)
-                if sid in existing_session_ids or sid.lower() in existing_lower:
-                    continue
-                # Never probe arbitrary DB strings on disk/UNC — check strictly against discovered_paths!
-                if rpath and str(rpath) in known_resolved:
-                    continue
+            is_sub = str(tsrc or "").lower() in ("subagent", "guardian_review")
+            if is_sub:
+                pid = parent_map.get(sid)
+                p_tok = tok_by_id.get(pid, 0) if pid else 0
+                if p_tok >= 50_000_000 and tok >= p_tok * 0.45:
+                    tok = min(tok, int(max(300_000, min(4_000_000, span_s * 6_000))))
 
-                tok = safe_int(tokens_used)
-                if tok <= 0:
-                    continue
-                c_ts = parse_ts(created_at)
-                u_ts = parse_ts(updated_at) or c_ts
-                if c_ts <= 0:
-                    continue
-                span_s = max(60.0, u_ts - c_ts)
-
-                is_sub = str(tsrc or "").lower() in ("subagent", "guardian_review")
-                if is_sub:
-                    pid = parent_map.get(sid)
-                    p_tok = tok_by_id.get(pid, 0) if pid else 0
-                    if p_tok >= 50_000_000 and tok >= p_tok * 0.45:
-                        tok = min(tok, int(max(300_000, min(4_000_000, span_s * 6_000))))
-
-                # Attribute historical tokens cleanly across DST-aware local calendar days (zero remainder loss)
-                d_start = datetime.fromtimestamp(c_ts).astimezone().date()
-                d_end = datetime.fromtimestamp(u_ts).astimezone().date()
-                n_days = (d_end - d_start).days + 1
-                if n_days <= 1 or n_days > 14:
-                    daily_toks[(d_start.year, d_start.month, d_start.day)] += tok
-                else:
-                    per_day, rem = divmod(tok, n_days)
-                    for i in range(n_days):
-                        d = d_start + timedelta(days=i)
-                        daily_toks[(d.year, d.month, d.day)] += per_day + (1 if i < rem else 0)
+            # Attribute historical tokens cleanly across DST-aware local calendar days (zero remainder loss)
+            d_start = datetime.fromtimestamp(c_ts).astimezone().date()
+            d_end = datetime.fromtimestamp(u_ts).astimezone().date()
+            n_days = (d_end - d_start).days + 1
+            if n_days <= 1 or n_days > 14:
+                daily_toks[(d_start.year, d_start.month, d_start.day)] += tok
+            else:
+                per_day, rem = divmod(tok, n_days)
+                for i in range(n_days):
+                    d = d_start + timedelta(days=i)
+                    daily_toks[(d.year, d.month, d.day)] += per_day + (1 if i < rem else 0)
     except Exception:
         return daily_toks
     return daily_toks
@@ -1023,9 +1161,30 @@ def _extract_bridge_payload_from_content(content: str) -> dict[str, Any] | None:
     return parsed
 
 
+def file_contains_bytes(path: Path, needle: bytes, *, start_offset: int = 0, chunk_size: int = 65_536) -> bool:
+    """Fast O(1)-RAM C-level substring scan over a file (optionally from `start_offset`)."""
+    if not needle:
+        return True
+    overlap = max(0, len(needle) - 1)
+    with path.open("rb") as f:
+        if start_offset > 0:
+            f.seek(start_offset)
+        prev = b""
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                return False
+            buf = prev + chunk if prev else chunk
+            if needle in buf:
+                return True
+            prev = buf[-overlap:] if overlap and len(buf) >= overlap else buf
+
+
 def discover_codex_bridge_files(
     codex_root: Path | None = None,
     agy_root: Path | None = None,
+    *,
+    include_agy_transcripts: bool = True,
 ) -> list[tuple[str, Path]]:
     """Discover read-only codex-bridge ledger files and Antigravity transcripts for ephemeral Codex recovery."""
     from .antigravity import default_agy_root
@@ -1039,6 +1198,9 @@ def discover_codex_bridge_files(
         p = cdx_base / fname
         if is_safe_regular_file(p, root=cdx_base):
             out.append((kind, p))
+
+    if not include_agy_transcripts:
+        return out
 
     agy_base = agy_root or default_agy_root()
     brain_dir = agy_base / "brain"
@@ -1246,6 +1408,13 @@ def parse_codex_bridge_file(
                     raw_title=str(entry.get("label") or entry.get("summary") or "").strip(),
                 )
         elif kind == "agy_transcript":
+            if not file_contains_bytes(file_path, b"show_in_codex_app"):
+                return ParsedFileResult(
+                    platform="Codex",
+                    file_path=vpath,
+                    mtime_ns=st.st_mtime_ns,
+                    size_bytes=st.st_size,
+                )
             for raw_line, _tail, is_oversized in iter_jsonl_bounded(
                 file_path,
                 max_line_bytes=_LARGE_LINE_BYTES,

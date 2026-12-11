@@ -1079,7 +1079,7 @@ def run_self_update(*, check_only: bool = False, force: bool = False, no_restart
     if method != "git":
         _warn_if_path_shadowed(after_ver)
 
-    from .service import is_service_installed, restart_service
+    from .service import is_service_installed, read_server_pid_file, restart_service
 
     if is_service_installed():
         if not no_restart:
@@ -1091,7 +1091,21 @@ def run_self_update(*, check_only: bool = False, force: bool = False, no_restart
                 f"run `confluo service restart` to load v{after_ver}."
             )
     else:
-        running = probe_local_running_server()
+        pid_info = read_server_pid_file()
+        probe_candidates: list[tuple[str, int]] = []
+        if pid_info is not None:
+            probe_candidates.append((str(pid_info["host"]), int(pid_info["port"])))
+        default_ep = (LOCAL_HEALTH_PROBE_HOST, LOCAL_HEALTH_PROBE_PORT)
+        if default_ep not in probe_candidates:
+            probe_candidates.append(default_ep)
+        running: dict[str, Any] | None = None
+        for cand_host, cand_port in probe_candidates:
+            if cand_host == LOCAL_HEALTH_PROBE_HOST and cand_port == LOCAL_HEALTH_PROBE_PORT:
+                running = probe_local_running_server()
+            else:
+                running = probe_local_running_server(host=cand_host, port=cand_port)
+            if running is not None:
+                break
         if running is not None:
             print(
                 f"[Agent Confluo] Note: an unmanaged Agent Confluo process (v{running['version']}) "

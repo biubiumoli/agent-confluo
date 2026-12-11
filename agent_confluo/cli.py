@@ -13,7 +13,7 @@ from . import __version__
 from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
 from .parsers import sync_agy_quota
 from .server import create_server
-from .service import run_service_cli
+from .service import clear_server_pid_file, run_service_cli, write_server_pid_file
 from .updater import run_update_cli
 
 
@@ -120,16 +120,37 @@ def main(argv: list[str] | None = None) -> int:
     if ext_themes:
         print(f"[Agent Confluo] Loaded {len(ext_themes)} external theme(s) from {ctx.themes_dir}", flush=True)
 
-    # Pre-warm slim HTML/art cache and default 7d snapshot asynchronously so first open/refresh is instant
+    # Pre-warm slim HTML/art cache and all 5 primary local ranges asynchronously (`include_turns=False`)
     def _warm_cache() -> None:
         try:
             ctx.get_index_html_bundle()
             if not args.demo and ctx.store is not None:
-                ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, mod_pf=None)
+                ctx.get_snapshot_bytes(
+                    rng="7d",
+                    pf="all",
+                    client="all",
+                    mod=None,
+                    mod_pf=None,
+                    include_turns=False,
+                )
+                ctx.warm_primary_ranges_async(ranges=("1d", "today", "1h", "30d"))
         except Exception:
             pass
 
     threading.Thread(target=_warm_cache, name="confluo-warm", daemon=True).start()
+
+    pid_written = False
+    if not args.demo and actual_port > 0:
+        pid_host = "127.0.0.1" if args.host == "localhost" else args.host
+        pid_written = (
+            write_server_pid_file(
+                host=pid_host,
+                port=actual_port,
+                mode="live",
+                version=__version__,
+            )
+            is not None
+        )
 
     cloud_worker: CloudSyncWorker | None = None
     if not args.demo:
@@ -156,6 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if cloud_worker is not None:
             cloud_worker.stop()
+        if pid_written:
+            clear_server_pid_file(expected_pid=os.getpid())
         server.server_close()
     return 0
 

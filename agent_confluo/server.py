@@ -6,10 +6,13 @@ import base64
 from collections import OrderedDict
 from collections.abc import Callable
 import errno
+import gzip
 import hashlib
+import inspect
 import json
 import re
 import socket
+import socketserver
 import threading
 import time
 from http import HTTPStatus
@@ -47,10 +50,112 @@ _ADDR_IN_USE_ERRNOS = frozenset(
 )
 _AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
-_SNAPSHOT_CACHE_MAX = 32
+_SNAPSHOT_CACHE_MAX = 96
+_PRIMARY_RANGES: tuple[str, ...] = ("7d", "1d", "today", "1h", "30d")
 _TURNS_CACHE_MAX = 48
 _TURNS_CACHE_MAX_BYTES = 24 * 1024 * 1024
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
+
+
+def _etag_matches(inm_header: str, etag: str) -> bool:
+    """Return True if an `If-None-Match` header matches `etag` (handles weak tags and lists)."""
+    raw = (inm_header or "").strip()
+    if not raw or not etag:
+        return False
+    if raw == "*":
+        return True
+    target = etag[2:] if etag.startswith("W/") else etag
+    for part in raw.split(","):
+        tok = part.strip()
+        if tok.startswith("W/"):
+            tok = tok[2:]
+        if tok == target:
+            return True
+    return False
+
+
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """Return True if an `Accept-Encoding` header allows gzip with q > 0."""
+    if not accept_encoding:
+        return False
+    for part in accept_encoding.lower().split(","):
+        item = part.strip()
+        if not item:
+            continue
+        enc, *params = [p.strip() for p in item.split(";")]
+        if enc != "gzip":
+            continue
+        q = 1.0
+        for p in params:
+            if p.startswith("q="):
+                try:
+                    q = float(p[2:])
+                except ValueError:
+                    q = 0.0
+        if q > 0.0:
+            return True
+    return False
+
+
+def _pack_snapshot_entry(raw_bytes: bytes) -> tuple[bytes, bytes, str]:
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+    etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+    return raw_bytes, gz_bytes, etag
+
+
+def _unpack_snapshot_entry(entry: Any) -> tuple[bytes, bytes, str]:
+    if isinstance(entry, tuple) and len(entry) == 3:
+        return entry
+    if isinstance(entry, (bytes, bytearray)):
+        return _pack_snapshot_entry(bytes(entry))
+    raise TypeError(f"Unsupported snapshot cache entry type: {type(entry)!r}")
+
+
+_BUILD_SNAP_SIG_CACHE: tuple[Any, bool, bool] | None = None
+
+
+def _invoke_build_live_snapshot(
+    store: TelemetryStore,
+    *,
+    rng: str,
+    pf: str,
+    client: str,
+    mod: str | None,
+    mod_pf: str | None,
+    include_turns: bool,
+    quota_rev: int,
+    mod_fit_cache: dict[tuple[str, str], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Call `build_live_snapshot`, forwarding `quota_rev`/`mod_fit_cache` when supported."""
+    global _BUILD_SNAP_SIG_CACHE
+    fn = build_live_snapshot
+    cached = _BUILD_SNAP_SIG_CACHE
+    if cached is not None and cached[0] is fn:
+        has_qrev, has_fit = cached[1], cached[2]
+    else:
+        try:
+            params = inspect.signature(fn).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            has_qrev = has_var_kw or ("quota_rev" in params)
+            has_fit = has_var_kw or ("mod_fit_cache" in params)
+        except (TypeError, ValueError):
+            has_qrev = False
+            has_fit = False
+        _BUILD_SNAP_SIG_CACHE = (fn, has_qrev, has_fit)
+
+    kwargs: dict[str, Any] = {
+        "rng": rng,
+        "pf": pf,
+        "client": client,
+        "mod": mod,
+        "mod_pf": mod_pf,
+        "include_turns": include_turns,
+    }
+    if has_qrev:
+        kwargs["quota_rev"] = quota_rev
+    if has_fit:
+        kwargs["mod_fit_cache"] = mod_fit_cache
+    return fn(store, **kwargs)
 
 
 def _compute_html_csp(html_bytes: bytes) -> str:
@@ -135,21 +240,29 @@ class ConfluoContext:
         self._bg_sync_lock = threading.Lock()
         self._bg_sync_running: bool = False
         self._bg_sync_thread: threading.Thread | None = None
+        self._warm_lock = threading.Lock()
+        self._warm_running: bool = False
+        self._warm_pending: tuple[tuple[int, int, int], tuple[str, ...]] | None = None
+        self._warm_thread: threading.Thread | None = None
         self._quota_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._fit_lock = threading.Lock()
+        self._snap_fit_lock = threading.Lock()
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
         self._quota_rev: int = 0
-        self._snap_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._snap_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._turns_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
         self._turns_cache_bytes: int = 0
         self._turns_inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._model_fit_rev: dict[str, tuple[Any, ...]] = {}
         self._model_fit_cache: dict[str, dict[tuple[str, str, int], dict[str, Any] | None]] = {}
-        self._html_cache: tuple[int, int, bytes, str, str] | None = None
+        self._snap_fit_rev: tuple[int, int] = (-1, -1)
+        self._snap_fit_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+        self._html_cache: tuple[int, int, bytes, bytes, str, str] | None = None
+        self._html_etag: str = ""
         self._art_assets: dict[str, tuple[bytes, str, str]] = {}
         self._cn_asset_cache: dict[str, tuple[int, int, bytes, str]] = {}
         self._theme_asset_roots: dict[str, Path] = {}
@@ -215,12 +328,23 @@ class ConfluoContext:
                 roots = dict(fresh_roots)
         return read_theme_asset(roots, theme_id, rel_path)
 
+    def get_html_etag(self) -> str:
+        """Return cached ETag for the served UI bundle without disk I/O after first load."""
+        with self._html_lock:
+            if self._html_etag:
+                return self._html_etag
+        bundle = self.get_index_html_bundle()
+        return bundle[1] if bundle is not None else ""
+
     def get_version_info(self) -> dict[str, Any]:
-        """Ultra-lightweight (~100B) change-detection heartbeat for near-real-time UI updates."""
+        """Ultra-lightweight (~140B) change-detection heartbeat for near-real-time UI updates."""
+        html_etag = self.get_html_etag()
         if self.demo or self.store is None:
             return {
                 "ok": True,
                 "mode": "demo",
+                "version": __version__,
+                "htmlEtag": html_etag,
                 "revision": 0,
                 "quotaRev": 0,
                 "scanMs": 0.0,
@@ -230,26 +354,23 @@ class ConfluoContext:
         return {
             "ok": True,
             "mode": "live",
+            "version": __version__,
+            "htmlEtag": html_etag,
             "revision": self.store.revision,
             "quotaRev": self._quota_rev,
             "scanMs": self.store.last_scan_ms,
             "lastScanTs": self.store.last_scan_ts,
         }
 
-    def get_index_html_bundle(self) -> tuple[bytes, str, str] | None:
-        """Return cached slim (html_bytes, etag, strict_csp), auto-extracting inline base64 art into RAM.
-
-        Extracting the 73 inline data:image/* illustrations into `/assets/art/<hash>.<ext>` shrinks
-        the HTML served on localhost from ~6.7 MB down to ~600 KB (11x faster browser parse on refresh)
-        while keeping `agent_confluo/web/index.html` 100% self-contained single-file on disk.
-        """
+    def get_index_html_bundle_with_gzip(self) -> tuple[bytes, bytes, str, str] | None:
+        """Return cached slim `(html_bytes, html_gz_bytes, etag, strict_csp)`, auto-extracting inline art."""
         try:
             st = WEB_INDEX_PATH.stat()
         except OSError:
             return None
         with self._html_lock:
             if self._html_cache is not None and self._html_cache[0] == st.st_mtime_ns and self._html_cache[1] == st.st_size:
-                return self._html_cache[2], self._html_cache[3], self._html_cache[4]
+                return self._html_cache[2], self._html_cache[3], self._html_cache[4], self._html_cache[5]
         try:
             raw = WEB_INDEX_PATH.read_bytes()
         except OSError:
@@ -269,12 +390,26 @@ class ConfluoContext:
             return f"/assets/art/{fname}".encode("ascii")
 
         slim = _INLINE_ART_DATA_URI_RE.sub(_extract, raw)
+        slim_gz = gzip.compress(slim, compresslevel=5)
         etag = f'"{hashlib.sha256(slim).hexdigest()[:16]}"'
         csp = _compute_html_csp(slim)
         with self._html_lock:
             self._art_assets = extracted_art
-            self._html_cache = (st.st_mtime_ns, st.st_size, slim, etag, csp)
-        return slim, etag, csp
+            self._html_etag = etag
+            self._html_cache = (st.st_mtime_ns, st.st_size, slim, slim_gz, etag, csp)
+        return slim, slim_gz, etag, csp
+
+    def get_index_html_bundle(self) -> tuple[bytes, str, str] | None:
+        """Return cached slim (html_bytes, etag, strict_csp), auto-extracting inline base64 art into RAM.
+
+        Extracting the 73 inline data:image/* illustrations into `/assets/art/<hash>.<ext>` shrinks
+        the HTML served on localhost from ~6.7 MB down to ~600 KB (11x faster browser parse on refresh)
+        while keeping `agent_confluo/web/index.html` 100% self-contained single-file on disk.
+        """
+        bundle = self.get_index_html_bundle_with_gzip()
+        if bundle is None:
+            return None
+        return bundle[0], bundle[2], bundle[3]
 
     def get_index_html(self) -> bytes:
         bundle = self.get_index_html_bundle()
@@ -292,7 +427,110 @@ class ConfluoContext:
         with self._fit_lock:
             self._model_fit_rev.clear()
             self._model_fit_cache.clear()
+        with self._snap_fit_lock:
+            self._snap_fit_rev = (-1, -1)
+            self._snap_fit_cache = {}
         return res
+
+    def _get_snap_fit_cache(self) -> dict[tuple[str, str], dict[str, Any] | None]:
+        """Return a revision-scoped `mod_fit_cache` dict shared across all time ranges."""
+        if self.store is None:
+            return {}
+        rev_sig = (self.store.revision, self.store.meta_revision)
+        with self._snap_fit_lock:
+            if self._snap_fit_rev != rev_sig:
+                self._snap_fit_rev = rev_sig
+                self._snap_fit_cache = {}
+            return self._snap_fit_cache
+
+    @staticmethod
+    def _is_protected_primary_key(
+        key: Any,
+        cur_rev: int,
+        cur_meta_rev: int,
+        cur_qrev: int,
+    ) -> bool:
+        """Protect current-revision primary local range slices from eviction by CloudSyncWorker."""
+        return (
+            isinstance(key, tuple)
+            and len(key) == 9
+            and key[0] == ("all", cur_rev, cur_meta_rev)
+            and key[1] == cur_qrev
+            and key[3] in _PRIMARY_RANGES
+            and key[4] == "all"
+            and key[5] == "all"
+            and key[6] == ""
+            and key[7] == ""
+            and key[8] is False
+        )
+
+    def _evict_snap_cache_locked(self) -> None:
+        cur_rev = self.store.revision if self.store is not None else 0
+        cur_meta_rev = self.store.meta_revision if self.store is not None else 0
+        cur_qrev = self._quota_rev
+        while len(self._snap_cache) > _SNAPSHOT_CACHE_MAX:
+            evict_key = None
+            for cand in self._snap_cache:
+                if not self._is_protected_primary_key(cand, cur_rev, cur_meta_rev, cur_qrev):
+                    evict_key = cand
+                    break
+            if evict_key is None:
+                self._snap_cache.popitem(last=False)
+            else:
+                del self._snap_cache[evict_key]
+
+    def warm_primary_ranges_async(self, *, ranges: tuple[str, ...] = _PRIMARY_RANGES) -> None:
+        """Coalesced single-flight background warmer for primary local time ranges (`include_turns=False`)."""
+        if self.demo or self.store is None:
+            return
+        target_rev = (self.store.revision, self.store.meta_revision, self._quota_rev)
+        with self._warm_lock:
+            self._warm_pending = (target_rev, ranges)
+            if self._warm_running:
+                return
+            self._warm_running = True
+
+        def _warm_worker() -> None:
+            try:
+                while True:
+                    with self._warm_lock:
+                        pending = self._warm_pending
+                        self._warm_pending = None
+                    if pending is None or self.store is None:
+                        break
+                    work_rev, work_ranges = pending
+                    for rng in work_ranges:
+                        if self.store is None:
+                            return
+                        cur_rev = (self.store.revision, self.store.meta_revision, self._quota_rev)
+                        if cur_rev != work_rev:
+                            with self._warm_lock:
+                                if self._warm_pending is None:
+                                    self._warm_pending = (cur_rev, _PRIMARY_RANGES)
+                            break
+                        try:
+                            self.get_snapshot_entry(
+                                rng=rng,
+                                pf="all",
+                                client="all",
+                                mod=None,
+                                mod_pf=None,
+                                include_turns=False,
+                                blocking_sync=False,
+                            )
+                        except Exception:
+                            continue
+            finally:
+                with self._warm_lock:
+                    self._warm_running = False
+
+        try:
+            t = threading.Thread(target=_warm_worker, name="confluo-warm-ranges", daemon=True)
+            self._warm_thread = t
+            t.start()
+        except Exception:
+            with self._warm_lock:
+                self._warm_running = False
 
     def ensure_fresh_logs(self, max_age_sec: float = 2.0, *, blocking: bool = True) -> None:
         """Auto-run incremental local disk scan if stale.
@@ -318,15 +556,21 @@ class ConfluoContext:
             self._bg_sync_running = True
 
         def _bg_worker() -> None:
+            rev_changed = False
             try:
                 with self._sync_lock:
                     if self.store is not None and (time.time() - self.store.last_scan_ts) >= max_age_sec:
+                        prev_rev = (self.store.revision, self.store.meta_revision)
                         self.store.sync()
+                        cur_rev = (self.store.revision, self.store.meta_revision)
+                        rev_changed = cur_rev != prev_rev
             except Exception:
                 pass
             finally:
                 with self._bg_sync_lock:
                     self._bg_sync_running = False
+            if rev_changed:
+                self.warm_primary_ranges_async()
 
         try:
             t = threading.Thread(target=_bg_worker, name="confluo-bg-sync", daemon=True)
@@ -336,7 +580,7 @@ class ConfluoContext:
             with self._bg_sync_lock:
                 self._bg_sync_running = False
 
-    def get_snapshot_bytes(
+    def get_snapshot_entry(
         self,
         *,
         rng: str,
@@ -346,11 +590,12 @@ class ConfluoContext:
         mod_pf: str | None = None,
         include_turns: bool = True,
         blocking_sync: bool = False,
-    ) -> bytes:
-        """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
+    ) -> tuple[bytes, bytes, str]:
+        """Return cached `(raw_utf8_json, gzip_json, etag)` with single-flight deduplication and protected LRU."""
         if self.demo or self.store is None:
             snap = build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
-            return json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            raw = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            return _pack_snapshot_entry(raw)
 
         self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
@@ -359,9 +604,10 @@ class ConfluoContext:
             rev_scope: tuple[Any, ...] = (pf, self.store.platform_revisions[pf], self.store.meta_revision)
         else:
             rev_scope = ("all", self.store.revision, self.store.meta_revision)
+        qrev = self._quota_rev
         key = (
             rev_scope,
-            self._quota_rev,
+            qrev,
             int(now // slot_sec),
             rng,
             pf,
@@ -377,7 +623,7 @@ class ConfluoContext:
                 cached = self._snap_cache.get(key)
                 if cached is not None:
                     self._snap_cache.move_to_end(key)
-                    return cached
+                    return _unpack_snapshot_entry(cached)
                 wait_ev = self._inflight.get(key)
                 if wait_ev is None:
                     my_ev = threading.Event()
@@ -386,7 +632,8 @@ class ConfluoContext:
             wait_ev.wait(timeout=15.0)
 
         try:
-            snap = build_live_snapshot(
+            snap_fit_cache = self._get_snap_fit_cache()
+            snap = _invoke_build_live_snapshot(
                 self.store,
                 rng=rng,
                 pf=pf,
@@ -394,19 +641,43 @@ class ConfluoContext:
                 mod=mod,
                 mod_pf=mod_pf,
                 include_turns=include_turns,
+                quota_rev=qrev,
+                mod_fit_cache=snap_fit_cache,
             )
             encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            entry = _pack_snapshot_entry(encoded)
             with self._cache_lock:
-                self._snap_cache[key] = encoded
+                self._snap_cache[key] = entry
                 self._snap_cache.move_to_end(key)
-                while len(self._snap_cache) > _SNAPSHOT_CACHE_MAX:
-                    self._snap_cache.popitem(last=False)
-            return encoded
+                self._evict_snap_cache_locked()
+            return entry
         finally:
             with self._cache_lock:
                 ev = self._inflight.pop(key, None)
                 if ev is not None:
                     ev.set()
+
+    def get_snapshot_bytes(
+        self,
+        *,
+        rng: str,
+        pf: str,
+        client: str,
+        mod: str | None,
+        mod_pf: str | None = None,
+        include_turns: bool = True,
+        blocking_sync: bool = False,
+    ) -> bytes:
+        """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
+        return self.get_snapshot_entry(
+            rng=rng,
+            pf=pf,
+            client=client,
+            mod=mod,
+            mod_pf=mod_pf,
+            include_turns=include_turns,
+            blocking_sync=blocking_sync,
+        )[0]
 
     def get_session_turns_bytes(self, pf: str, sid: str, *, blocking_sync: bool = False) -> bytes:
         """Return pre-encoded UTF-8 JSON bytes for a single session's turns with LRU & single-flight caching."""
@@ -531,7 +802,7 @@ class ConfluoContext:
             did_refresh = note == "synced"
             if did_refresh:
                 self._quota_rev += 1
-        if did_refresh or force:
+        if did_refresh:
             with self._sync_lock:
                 self.store.sync()
             with self._cache_lock:
@@ -549,10 +820,22 @@ class ConfluoContext:
 
 def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
     class ConfluoHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
         timeout = 15
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            self.close_connection = True
+            super().send_error(code, message, explain)
 
         def _check_host(self) -> bool:
             hosts = self.headers.get_all("Host") or []
@@ -587,14 +870,26 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             *,
             etag: str | None = None,
             csp: str | None = None,
+            content_encoding: str | None = None,
+            vary: str | None = None,
+            close_conn: bool = False,
         ) -> None:
             try:
+                if close_conn or int(status) >= 400:
+                    self.close_connection = True
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", cache_ctl)
                 if etag:
                     self.send_header("ETag", etag)
+                if content_encoding:
+                    self.send_header("Content-Encoding", content_encoding)
+                if vary:
+                    self.send_header("Vary", vary)
+                self.send_header("Connection", "close" if self.close_connection else "keep-alive")
+                if not self.close_connection:
+                    self.send_header("Keep-Alive", "timeout=15")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header(
@@ -604,7 +899,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
                 return
 
         def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
@@ -620,7 +916,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                 qs = parse_qs(parsed.query)
 
                 if path in ("/", "/index.html"):
-                    bundle = ctx.get_index_html_bundle()
+                    bundle = ctx.get_index_html_bundle_with_gzip()
                     if bundle is None:
                         self._send_bytes(
                             b"<h1>Agent Confluo UI asset missing</h1>",
@@ -628,9 +924,9 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             status=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
                         return
-                    raw_html, etag, csp = bundle
+                    raw_html, gz_html, etag, csp = bundle
                     inm = (self.headers.get("If-None-Match") or "").strip()
-                    if inm and inm == etag:
+                    if _etag_matches(inm, etag):
                         self._send_bytes(
                             b"",
                             "text/html; charset=utf-8",
@@ -638,16 +934,30 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             cache_ctl="no-cache",
                             etag=etag,
                             csp=csp,
+                            vary="Accept-Encoding",
                         )
                         return
-                    self._send_bytes(
-                        raw_html,
-                        "text/html; charset=utf-8",
-                        status=HTTPStatus.OK,
-                        cache_ctl="no-cache",
-                        etag=etag,
-                        csp=csp,
-                    )
+                    if _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                        self._send_bytes(
+                            gz_html,
+                            "text/html; charset=utf-8",
+                            status=HTTPStatus.OK,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            csp=csp,
+                            content_encoding="gzip",
+                            vary="Accept-Encoding",
+                        )
+                    else:
+                        self._send_bytes(
+                            raw_html,
+                            "text/html; charset=utf-8",
+                            status=HTTPStatus.OK,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            csp=csp,
+                            vary="Accept-Encoding",
+                        )
                     return
 
                 if path == "/api/health":
@@ -680,7 +990,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         return
                     raw_img, mime, etag = asset
                     inm = (self.headers.get("If-None-Match") or "").strip()
-                    if inm and inm == etag:
+                    if _etag_matches(inm, etag):
                         self._send_bytes(
                             b"",
                             mime,
@@ -706,7 +1016,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         return
                     raw_webp, etag = asset
                     inm = (self.headers.get("If-None-Match") or "").strip()
-                    if inm and inm == etag:
+                    if _etag_matches(inm, etag):
                         self._send_bytes(
                             b"",
                             "image/webp",
@@ -747,7 +1057,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     mod = (qs.get("mod") or [""])[0] or None
                     mod_pf = (qs.get("mod_pf") or [""])[0] or None
                     want_turns = (qs.get("turns") or ["0"])[0] == "1"
-                    body = ctx.get_snapshot_bytes(
+                    raw_body, gz_body, etag = ctx.get_snapshot_entry(
                         rng=rng,
                         pf=pf,
                         client=client,
@@ -756,7 +1066,36 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         include_turns=want_turns,
                         blocking_sync=False,
                     )
-                    self._send_bytes(body, "application/json; charset=utf-8")
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if _etag_matches(inm, etag):
+                        self._send_bytes(
+                            b"",
+                            "application/json; charset=utf-8",
+                            status=HTTPStatus.NOT_MODIFIED,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            vary="Accept-Encoding",
+                        )
+                        return
+                    if _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                        self._send_bytes(
+                            gz_body,
+                            "application/json; charset=utf-8",
+                            status=HTTPStatus.OK,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            content_encoding="gzip",
+                            vary="Accept-Encoding",
+                        )
+                    else:
+                        self._send_bytes(
+                            raw_body,
+                            "application/json; charset=utf-8",
+                            status=HTTPStatus.OK,
+                            cache_ctl="no-cache",
+                            etag=etag,
+                            vary="Accept-Encoding",
+                        )
                     return
 
                 if path == "/api/session/turns":
@@ -766,11 +1105,20 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         self._send_json({"ok": False, "error": "missing_params"}, status=HTTPStatus.BAD_REQUEST)
                         return
                     body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
-                    self._send_bytes(body, "application/json; charset=utf-8")
+                    if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                        self._send_bytes(
+                            gzip.compress(body, compresslevel=5),
+                            "application/json; charset=utf-8",
+                            content_encoding="gzip",
+                            vary="Accept-Encoding",
+                        )
+                    else:
+                        self._send_bytes(body, "application/json; charset=utf-8", vary="Accept-Encoding")
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
                 return
             except Exception as exc:
                 self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -866,6 +1214,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/refresh":
                     res = ctx.refresh_logs()
+                    ctx.warm_primary_ranges_async()
                     self._send_json({"ok": True, **res})
                     return
 
@@ -873,6 +1222,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     force = bool(body_obj.get("force", True))
                     policy = str(body_obj.get("policy") or "open15m")
                     res = ctx.sync_quotas(force=force, policy=policy)
+                    if res.get("refreshed"):
+                        ctx.warm_primary_ranges_async()
                     self._send_json({"ok": True, **res})
                     return
 
@@ -884,7 +1235,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
                 return
             except Exception as exc:
                 self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -892,7 +1244,20 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
     return ConfluoHandler
 
 
-class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+class _ConfluoThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
+    request_queue_size = 64
+
+    def server_bind(self) -> None:
+        """Bind listening socket directly without `socket.getfqdn()` startup DNS stalls."""
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
+class _IPv6ThreadingHTTPServer(_ConfluoThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
@@ -937,7 +1302,7 @@ def create_server(
     bind_host = "127.0.0.1" if host == "localhost" else host
     ctx = ConfluoContext(store=None, demo=demo, bound_port=port, themes_dir=themes_dir)
     ctx.requested_port = port
-    server_cls = _IPv6ThreadingHTTPServer if ":" in bind_host else ThreadingHTTPServer
+    server_cls = _IPv6ThreadingHTTPServer if ":" in bind_host else _ConfluoThreadingHTTPServer
     handler_cls = _make_handler(ctx)
 
     candidates: list[int] = [port]
