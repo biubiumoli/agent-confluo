@@ -728,18 +728,28 @@ export default {
       const mod = url.searchParams.get("mod") || "";
       const modPf = url.searchParams.get("mod_pf") || "";
 
-      const candidates = [
-        `snap:${rng}|${pf}|${client}|${mod}|${modPf}`,
+      const rawCandidates = [];
+      if (mod) {
+        rawCandidates.push(`snap:${rng}|${pf}|${client}|${mod}|${modPf}`);
+        if (pf !== "all") {
+          rawCandidates.push(`snap:${rng}|all|${client}|${mod}|${modPf}`);
+        }
+        if (client !== "all") {
+          rawCandidates.push(`snap:${rng}|all|all|${mod}|${modPf}`);
+        }
+        if (!modPf && pf !== "all") {
+          rawCandidates.push(`snap:${rng}|all|all|${mod}|${pf}`);
+        }
+      }
+      rawCandidates.push(
         `snap:${rng}|${pf}|${client}||`,
         `snap:${rng}|all|all||`,
         "snap:7d|all|all||",
-      ];
+      );
+      const candidates = [...new Set(rawCandidates)];
       const packedSnap = await readFromPack(env, "pack:snaps", candidates);
       if (packedSnap) return streamJsonResp(packedSnap, "no-store");
-      const tried = new Set();
       for (const k of candidates) {
-        if (tried.has(k)) continue;
-        tried.add(k);
         const s = await env.CONFLUO_KV.get(k, "stream");
         if (s) return streamJsonResp(s, "no-store");
       }

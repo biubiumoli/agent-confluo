@@ -1548,6 +1548,16 @@ class TestParsersAndReconciliation(unittest.TestCase):
             unpacked = unpack_binary_entries(packs1["pack:snaps"][0])
             self.assertIn("meta", unpacked)
             self.assertIn(k7, unpacked)
+            # Every range (1h, today, 1d, 7d, 30d) with models must pre-build model slices so cloud model selection works across all ranges
+            for rng in ("1h", "today", "1d", "7d", "30d"):
+                rk = make_snapshot_key(rng, "all", "all")
+                self.assertIn(rk, unpacked)
+                rsnap = json.loads(unpacked[rk].decode("utf-8"))
+                for m in (rsnap.get("models") or [])[:12]:
+                    mk = make_snapshot_key(rng, "all", "all", str(m["id"]), str(m.get("pf") or ""))
+                    self.assertIn(mk, unpacked, f"missing cloud model slice {mk}")
+                    msnap = json.loads(unpacked[mk].decode("utf-8"))
+                    self.assertEqual(msnap["meta"].get("mod"), m["id"])
             self.assertEqual(json.loads(unpacked["meta"].decode("utf-8"))["mode"], "cloud")
             self.assertEqual(packs1["pack:snaps"][1], packs2["pack:snaps"][1])
         finally:

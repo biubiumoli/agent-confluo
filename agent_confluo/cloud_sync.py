@@ -47,7 +47,7 @@ from .updater import load_cached_update_status
 
 
 _MAX_TURNS_SESSIONS = 160
-_MAX_TOP_MODELS_PER_RANGE = 6
+_MAX_TOP_MODELS_PER_RANGE = 12
 _RANGES = ("1h", "today", "1d", "7d", "30d")
 
 
@@ -321,7 +321,7 @@ def build_cloud_entries(
             all_slice = _add_slice(rng, "all", client)
             for pf in active_pfs:
                 _add_slice(rng, pf, client)
-            if client == "all" and rng in ("7d", "30d"):
+            if client == "all":
                 top_models = (all_slice.get("models") or [])[:_MAX_TOP_MODELS_PER_RANGE]
                 for m in top_models:
                     if isinstance(m, dict) and m.get("id"):

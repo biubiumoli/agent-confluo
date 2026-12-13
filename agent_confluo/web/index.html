@@ -473,7 +473,7 @@
     #app .kpi-tab:hover { background: var(--hov); }
     #app .kpi-tab.active { background: var(--well); }
     #app .kpi-tab.active::after { content:""; position:absolute; left:12px; right:12px; bottom:0; height:2px; border-radius:99px; background:var(--c); }
-    #app .row-h { transition: background 110ms, opacity 120ms; cursor: pointer; }
+    #app .row-h { transition: background 110ms, opacity 120ms; cursor: pointer; touch-action: manipulation; }
     #app .row-h:hover { background: var(--hov); }
     #app .row-h.sel { background: color-mix(in srgb, var(--sel-col, var(--c)) 15%, var(--well)); }
     #app tr.row-h.sel td {
@@ -5723,7 +5723,15 @@ function _prefetchLocalRangeSlice(rng, pf, client, mod, modPf, gen) {
       const respEtag = resp.headers?.get?.('etag') || null;
       const data = await resp.json();
       if (ctrl?.signal?.aborted) return false;
-      _putSnapMemCache(scopeKey, data, respEtag);
+      const retMod = data.meta?.mod ?? null;
+      const retModPf = retMod ? (data.meta?.modPf ?? null) : null;
+      const modMatchesReq = (!mod && !retMod) || (mod && retMod === mod && (!modPf || !retModPf || retModPf === modPf));
+      if (modMatchesReq) {
+        _putSnapMemCache(scopeKey, data, respEtag);
+      } else {
+        const actualKey = `${data.meta?.rng || rng}|${data.meta?.pf || pf}|${data.meta?.client || client}|${retMod || ''}|${retModPf || ''}`;
+        _putSnapMemCache(actualKey, data, respEtag);
+      }
       return true;
     } catch (_) {
       return false;
@@ -5960,7 +5968,12 @@ function _applySnapshotData(data, opts = {}) {
     }
   }
   if (data.meta?.quotaSyncTime) ST.quotaSyncTime = data.meta.quotaSyncTime;
-  if (data.meta?.pf && data.meta.pf !== ST.pf) ST.pf = data.meta.pf;
+  const isCloudCanonicalModSlice = Boolean(
+    ST.isCloud && ST.pf !== 'all' && ST.mod &&
+    data.meta?.pf === 'all' && data.meta?.mod === ST.mod &&
+    (!data.meta?.modPf || data.meta.modPf === ST.pf)
+  );
+  if (data.meta?.pf && data.meta.pf !== ST.pf && !isCloudCanonicalModSlice) ST.pf = data.meta.pf;
   if (data.meta?.mod !== undefined && data.meta.mod !== ST.mod) ST.mod = data.meta.mod;
   if (data.meta?.modPf !== undefined) ST.modPf = data.meta.modPf;
   if (!ST.mod) ST.modPf = null;
@@ -6152,7 +6165,15 @@ async function fetchSnapshot(opts = {}) {
       ((respEtag && existingEntry.etag && respEtag === existingEntry.etag) ||
        (nextRev !== null && existingEntry.rev === nextRev && existingEntry.quotaRev === nextQuotaRev && existingEntry.slot === nextSlot && existingEntry.data?.meta?.rng === data?.meta?.rng))
     );
-    _putSnapMemCache(scopeKey, data, respEtag);
+    const retMod = data.meta?.mod ?? null;
+    const retModPf = retMod ? (data.meta?.modPf ?? null) : null;
+    const modMatchesReq = (!ST.mod && !retMod) || (ST.mod && retMod === ST.mod && (!ST.modPf || !retModPf || retModPf === ST.modPf));
+    if (modMatchesReq) {
+      _putSnapMemCache(scopeKey, data, respEtag);
+    } else {
+      const actualKey = `${data.meta?.rng || ST.rng}|${data.meta?.pf || ST.pf}|${data.meta?.client || ST.client}|${retMod || ''}|${retModPf || ''}`;
+      _putSnapMemCache(actualKey, data, respEtag);
+    }
     if (isSameAsRendered) {
       ST.snap = data;
       if (nextRev !== null) ST.lastRev = nextRev;
