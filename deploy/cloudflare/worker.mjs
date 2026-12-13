@@ -712,7 +712,7 @@ export default {
       if (packedMeta) return streamJsonResp(packedMeta, "no-store");
       const metaStream = await env.CONFLUO_KV.get("meta", "stream");
       if (!metaStream) {
-        return jsonResp({ ok: true, mode: "cloud", cloud: true, revision: "0", quotaRev: 0, syncedAt: 0 });
+        return jsonResp({ ok: true, mode: "cloud", cloud: true, revision: 0, quotaRev: 0, syncedAt: 0 });
       }
       return streamJsonResp(metaStream, "no-store");
     }
@@ -731,29 +731,31 @@ export default {
       const rawCandidates = [];
       if (mod) {
         rawCandidates.push(`snap:${rng}|${pf}|${client}|${mod}|${modPf}`);
-        if (pf !== "all") {
-          rawCandidates.push(`snap:${rng}|all|${client}|${mod}|${modPf}`);
+        if (pf !== "all" && (modPf === pf || !modPf)) {
+          rawCandidates.push(`snap:${rng}|all|${client}|${mod}|${modPf || pf}`);
         }
-        if (client !== "all") {
-          rawCandidates.push(`snap:${rng}|all|all|${mod}|${modPf}`);
-        }
-        if (!modPf && pf !== "all") {
-          rawCandidates.push(`snap:${rng}|all|all|${mod}|${pf}`);
-        }
+      } else {
+        rawCandidates.push(`snap:${rng}|${pf}|${client}||`);
       }
-      rawCandidates.push(
-        `snap:${rng}|${pf}|${client}||`,
-        `snap:${rng}|all|all||`,
-        "snap:7d|all|all||",
-      );
       const candidates = [...new Set(rawCandidates)];
-      const packedSnap = await readFromPack(env, "pack:snaps", candidates);
-      if (packedSnap) return streamJsonResp(packedSnap, "no-store");
+      const requested = { rng, pf, client, mod, modPf };
+
+      const parsedPack = await getParsedPack(env, "pack:snaps");
+      if (parsedPack) {
+        const packedSnap = sliceParsedPack(parsedPack, candidates);
+        if (packedSnap) return streamJsonResp(packedSnap, "no-store");
+        return jsonResp({ ok: false, error: "scope_unavailable", requested }, 404);
+      }
+
+      const legacyMeta = await env.CONFLUO_KV.get("meta", "text");
+      if (!legacyMeta) {
+        return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
+      }
       for (const k of candidates) {
         const s = await env.CONFLUO_KV.get(k, "stream");
         if (s) return streamJsonResp(s, "no-store");
       }
-      return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
+      return jsonResp({ ok: false, error: "scope_unavailable", requested }, 404);
     }
 
     if (path === "/api/session/turns") {

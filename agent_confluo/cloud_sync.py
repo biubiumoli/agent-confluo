@@ -47,8 +47,12 @@ from .updater import load_cached_update_status
 
 
 _MAX_TURNS_SESSIONS = 160
-_MAX_TOP_MODELS_PER_RANGE = 12
+MAX_PACK_RAW_BYTES = 18 * 1024 * 1024
+MAX_PACK_GZ_BYTES = 7 * 1024 * 1024
 _RANGES = ("1h", "today", "1d", "7d", "30d")
+_RANGE_PRIORITY = {"7d": 0, "1d": 1, "today": 2, "1h": 3, "30d": 4}
+_CLIENT_PRIORITY = {"all": 0, "native": 1, "t3": 2}
+_SLIM_MODEL_STRIP_KEYS = ("actDays", "quotas", "sources")
 
 
 def default_cloud_config_path() -> Path:
@@ -192,8 +196,19 @@ def _json_bytes(obj: dict[str, Any]) -> bytes:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+def _canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+
+
 def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _as_int_revision(val: Any) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
 
 
 _VOLATILE_HASH_KEYS = frozenset(
@@ -202,6 +217,7 @@ _VOLATILE_HASH_KEYS = frozenset(
         "lastScanTs",
         "scanMs",
         "ageH",
+        "ageSec",
         "ageHours",
         "when",
         "rel",
@@ -215,49 +231,161 @@ _VOLATILE_HASH_KEYS = frozenset(
         "quotaRev",
     }
 )
+_TURN_VOLATILE_HASH_KEYS = frozenset({"ageSec", "ageH"})
+
+
+def _strip_keys(obj: Any, drop_keys: frozenset[str]) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_keys(v, drop_keys) for k, v in obj.items() if k not in drop_keys}
+    if isinstance(obj, list):
+        return [_strip_keys(x, drop_keys) for x in obj]
+    return obj
 
 
 def _strip_volatile(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {k: _strip_volatile(v) for k, v in obj.items() if k not in _VOLATILE_HASH_KEYS}
-    if isinstance(obj, list):
-        return [_strip_volatile(x) for x in obj]
-    return obj
+    return _strip_keys(obj, _VOLATILE_HASH_KEYS)
 
 
 def _semantic_hash(key: str, obj: dict[str, Any]) -> str:
     """Stable content hash ignoring wall-clock relative fields so unchanged slices/turns skip KV writes."""
     if key.startswith("turn:"):
-        turns = obj.get("turns") or []
-        last_t = turns[-1] if turns and isinstance(turns[-1], dict) else {}
-        sig = {
-            "pf": obj.get("pf"),
-            "sid": obj.get("sid"),
-            "n": len(turns),
-            "lastTs": last_t.get("tsFull") or last_t.get("tsStr") or "",
-            "lastOut": last_t.get("out") or 0,
-            "lastTot": last_t.get("tot") or 0,
-        }
-        return _sha256_hex(_json_bytes(sig))
-    return _sha256_hex(_json_bytes(_strip_volatile(obj)))
+        return _sha256_hex(_canonical_json_bytes(_strip_keys(obj, _TURN_VOLATILE_HASH_KEYS)))
+    return _sha256_hex(_canonical_json_bytes(_strip_keys(obj, _VOLATILE_HASH_KEYS)))
 
 
-def build_cloud_entries(
+def _estimate_pack_raw_bytes(items: dict[str, bytes]) -> int:
+    """Compute exact CFP1 raw byte length for `items` without copying payload bytes."""
+    if not items:
+        return 10  # 4 magic + 4 len + b"{}"
+    index: dict[str, list[int]] = {}
+    offset = 0
+    for key in sorted(items.keys()):
+        ln = len(items[key])
+        index[key] = [offset, ln]
+        offset += ln
+    header_len = len(json.dumps(index, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return 8 + header_len + offset
+
+
+def _gzip_len(data: bytes) -> int:
+    return len(gzip.compress(data, compresslevel=6))
+
+
+def _fit_turns_within_budgets(
+    turn_entries: list[tuple[str, bytes, str]],
+    *,
+    max_raw: int,
+    max_gz: int,
+) -> tuple[list[tuple[str, bytes, str]], bytes | None]:
+    """Return the longest recency-ordered prefix of `turn_entries` fitting both raw and gzip budgets."""
+    if not turn_entries:
+        return [], None
+
+    def _pack_prefix(k: int) -> tuple[bytes, int]:
+        if k <= 0:
+            return b"", 0
+        items = {key: payload for key, payload, _ in turn_entries[:k]}
+        blob = pack_binary_entries(items)
+        return blob, _gzip_len(blob)
+
+    full_blob, full_gz = _pack_prefix(len(turn_entries))
+    if len(full_blob) <= max_raw and full_gz <= max_gz:
+        return turn_entries, full_blob
+
+    lo, hi = 0, len(turn_entries)
+    best_k = 0
+    best_blob: bytes | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if mid == 0:
+            lo = 1
+            continue
+        blob, gz_sz = _pack_prefix(mid)
+        if len(blob) <= max_raw and gz_sz <= max_gz:
+            best_k = mid
+            best_blob = blob
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return turn_entries[:best_k], best_blob
+
+
+def _fit_snaps_within_budgets(
+    base_snaps: list[tuple[str, bytes, str]],
+    model_snaps: list[tuple[str, bytes, str]],
+    *,
+    total_model_candidates: int,
+    build_meta_bytes: Any,
+    max_raw: int,
+    max_gz: int,
+) -> tuple[list[tuple[str, bytes, str]], bytes, int]:
+    """Always keep `meta` + all base slices; greedily pack the highest-priority prefix of slim model slices."""
+
+    def _pack_prefix(k: int) -> tuple[bytes, int, int]:
+        dropped = max(0, total_model_candidates - k)
+        slice_cnt = len(base_snaps) + k
+        items: dict[str, bytes] = {"meta": build_meta_bytes(slice_cnt, dropped)}
+        for key, payload, _ in base_snaps:
+            items[key] = payload
+        for key, payload, _ in model_snaps[:k]:
+            items[key] = payload
+        blob = pack_binary_entries(items)
+        return blob, _gzip_len(blob), dropped
+
+    if model_snaps:
+        full_blob, full_gz, full_dropped = _pack_prefix(len(model_snaps))
+        if len(full_blob) <= max_raw and full_gz <= max_gz:
+            return model_snaps, full_blob, full_dropped
+
+    base_blob, base_gz, base_dropped = _pack_prefix(0)
+    raw_len = len(base_blob)
+    if raw_len > max_raw or base_gz > max_gz:
+        raise ValueError(
+            f"Base cloud snapshot pack exceeds Worker budget ({raw_len} B raw / {base_gz} B gz)"
+        )
+    if not model_snaps:
+        return [], base_blob, base_dropped
+
+    lo, hi = 1, len(model_snaps) - 1
+    best_k = 0
+    best_blob = base_blob
+    best_dropped = base_dropped
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        blob, gz_sz, dropped = _pack_prefix(mid)
+        if len(blob) <= max_raw and gz_sz <= max_gz:
+            best_k = mid
+            best_blob = blob
+            best_dropped = dropped
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return model_snaps[:best_k], best_blob, best_dropped
+
+
+def _build_cloud_snapshot_bundle(
     ctx: ConfluoContext,
     *,
     host_label: str = "Mac",
     include_titles: bool = True,
-) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
-    """Build ready-to-serve JSON byte entries + stable semantic hashes keyed for edge KV streaming."""
+    max_pack_raw_bytes: int | None = None,
+    max_pack_gz_bytes: int | None = None,
+) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]], dict[str, tuple[bytes, str]]]:
+    """Build budget-bounded cloud entries AND packed CFP1 blobs in one pass."""
+    raw_limit = MAX_PACK_RAW_BYTES if max_pack_raw_bytes is None else max(1, int(max_pack_raw_bytes))
+    gz_limit = MAX_PACK_GZ_BYTES if max_pack_gz_bytes is None else max(1, int(max_pack_gz_bytes))
+
     ctx.ensure_fresh_logs()
     ver = ctx.get_version_info()
     synced_at = int(time.time())
+    rev_int = _as_int_revision(ver.get("revision"))
+    quota_rev_int = int(ver.get("quotaRev") or 0)
     cloud_meta_block = {
         "enabled": True,
         "hostLabel": host_label,
         "syncedAt": synced_at,
-        "revision": str(ver.get("revision") or ""),
-        "quotaRev": int(ver.get("quotaRev") or 0),
+        "revision": rev_int,
+        "quotaRev": quota_rev_int,
     }
 
     base_7d = json.loads(
@@ -271,17 +399,47 @@ def build_cloud_entries(
         ).decode("utf-8")
     )
     installed = base_7d.get("installed") or {}
-    active_pfs = [k for k, v in installed.items() if v and k != "T3 Code"]
-    has_t3 = bool(installed.get("T3 Code"))
+    has_t3 = bool(installed.get("T3"))
+    active_pfs = [k for k, v in installed.items() if v and k != "T3"]
     clients = ("all", "native", "t3") if has_t3 else ("all",)
 
-    entries: dict[str, tuple[bytes, str]] = {}
-    session_refs: list[tuple[str, str]] = []
-    seen_refs: set[tuple[str, str]] = set()
-    slice_count = 0
+    base_snaps: list[tuple[str, bytes, str]] = []
+    seen_snap_keys: set[str] = set()
+    session_recency: dict[tuple[str, str], tuple[float, int]] = {}
+    first_seen_counter = 0
 
-    def _add_slice(rng: str, pf: str, client: str, mod: str | None = None, mod_pf: str | None = None) -> dict[str, Any]:
-        nonlocal slice_count
+    def _record_sessions(raw: dict[str, Any]) -> None:
+        nonlocal first_seen_counter
+        for s in raw.get("sessions") or []:
+            if not isinstance(s, dict):
+                continue
+            if s.get("pf") and s.get("rawId"):
+                ref = (str(s["pf"]), str(s["rawId"]))
+                last_ts = float(s.get("lastTs") or 0.0)
+                prev = session_recency.get(ref)
+                if prev is None:
+                    session_recency[ref] = (last_ts, first_seen_counter)
+                    first_seen_counter += 1
+                elif last_ts > prev[0]:
+                    session_recency[ref] = (last_ts, prev[1])
+            for ch in s.get("children") or ():
+                if isinstance(ch, dict) and ch.get("pf") and ch.get("rawId"):
+                    cref = (str(ch["pf"]), str(ch["rawId"]))
+                    c_last_ts = float(ch.get("lastTs") or s.get("lastTs") or 0.0)
+                    cprev = session_recency.get(cref)
+                    if cprev is None:
+                        session_recency[cref] = (c_last_ts, first_seen_counter)
+                        first_seen_counter += 1
+                    elif c_last_ts > cprev[0]:
+                        session_recency[cref] = (c_last_ts, cprev[1])
+
+    def _render_slice(
+        rng: str,
+        pf: str,
+        client: str,
+        mod: str | None = None,
+        mod_pf: str | None = None,
+    ) -> tuple[str, dict[str, Any], bytes, str]:
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
         raw = json.loads(
             ctx.get_snapshot_bytes(
@@ -297,80 +455,231 @@ def build_cloud_entries(
             _redact_snapshot_titles(raw)
         if not ctx.demo:
             _strip_embedded_turns_for_cloud(raw)
+        is_slim = mod is not None
+        if is_slim:
+            for strip_key in _SLIM_MODEL_STRIP_KEYS:
+                raw.pop(strip_key, None)
         if isinstance(raw.get("meta"), dict):
-            raw["meta"]["cloud"] = cloud_meta_block
-        if key not in entries:
-            entries[key] = (_json_bytes(raw), _semantic_hash(key, raw))
-            slice_count += 1
-        for s in raw.get("sessions") or []:
-            if isinstance(s, dict) and s.get("pf") and s.get("rawId"):
-                ref = (str(s["pf"]), str(s["rawId"]))
-                if ref not in seen_refs:
-                    seen_refs.add(ref)
-                    session_refs.append(ref)
-            for ch in (s.get("children") or []) if isinstance(s, dict) else ():
-                if isinstance(ch, dict) and ch.get("pf") and ch.get("rawId"):
-                    cref = (str(ch["pf"]), str(ch["rawId"]))
-                    if cref not in seen_refs:
-                        seen_refs.add(cref)
-                        session_refs.append(cref)
-        return raw
+            raw["meta"]["cloud"] = (
+                {**cloud_meta_block, "slimSlice": True} if is_slim else dict(cloud_meta_block)
+            )
+        _record_sessions(raw)
+        return key, raw, _json_bytes(raw), _semantic_hash(key, raw)
+
+    # 1. Always build ALL base (rng, all/pf, client) slices first (100% full and self-contained).
+    model_candidates: list[tuple[str, str, str, str, float, int]] = []
+    seen_model_keys: set[str] = set()
+    quota_ts_bucket = 0
 
     for rng in _RANGES:
         for client in clients:
-            all_slice = _add_slice(rng, "all", client)
+            key, all_slice, payload, sem_hash = _render_slice(rng, "all", client)
+            if key not in seen_snap_keys:
+                seen_snap_keys.add(key)
+                base_snaps.append((key, payload, sem_hash))
+            if rng == "7d" and client == "all":
+                try:
+                    q_ts = float((all_slice.get("meta") or {}).get("quotaSyncedTs") or 0.0)
+                    if q_ts > 0:
+                        quota_ts_bucket = int(q_ts // 1800)
+                except Exception:
+                    quota_ts_bucket = 0
+            for m in all_slice.get("models") or []:
+                if not isinstance(m, dict) or not m.get("id"):
+                    continue
+                mod_id = str(m["id"])
+                mod_pf = str(m.get("pf") or "")
+                mkey = make_snapshot_key(rng, "all", client, mod_id, mod_pf)
+                if mkey in seen_model_keys:
+                    continue
+                seen_model_keys.add(mkey)
+                tot_tok = float(m.get("totTok") or 0.0)
+                calls = int(m.get("calls") or 0)
+                model_candidates.append((rng, client, mod_id, mod_pf, tot_tok, calls))
             for pf in active_pfs:
-                _add_slice(rng, pf, client)
-            if client == "all":
-                top_models = (all_slice.get("models") or [])[:_MAX_TOP_MODELS_PER_RANGE]
-                for m in top_models:
-                    if isinstance(m, dict) and m.get("id"):
-                        _add_slice(rng, "all", "all", str(m["id"]), str(m.get("pf") or ""))
+                pf_key, _, pf_payload, pf_hash = _render_slice(rng, pf, client)
+                if pf_key not in seen_snap_keys:
+                    seen_snap_keys.add(pf_key)
+                    base_snaps.append((pf_key, pf_payload, pf_hash))
 
-    turns_count = 0
-    if not ctx.demo and ctx.store is not None:
-        for pf_id, sid in session_refs[:_MAX_TURNS_SESSIONS]:
-            try:
-                t_data = get_session_all_turns(ctx.store, pf_id, sid)
-                if isinstance(t_data, dict) and t_data.get("ok"):
-                    tkey = make_turn_key(pf_id, sid)
-                    entries[tkey] = (_json_bytes(t_data), _semantic_hash(tkey, t_data))
-                    turns_count += 1
-            except Exception:
-                continue
+    # 2. Sort candidate model slices globally by usage (tokens/calls descending) across all platforms.
+    model_candidates.sort(
+        key=lambda c: (
+            -c[4],
+            -c[5],
+            _RANGE_PRIORITY.get(c[0], 9),
+            _CLIENT_PRIORITY.get(c[1], 9),
+            c[3].lower(),
+            c[2].lower(),
+        )
+    )
+    total_model_candidates = len(model_candidates)
 
     upd = load_cached_update_status(
         (ctx.store.cache_dir / "update_cache.json") if (not ctx.demo and ctx.store is not None) else None
     )
-    meta = {
-        "ok": True,
-        "mode": "cloud",
-        "cloud": True,
-        "schema": "confluo-cloud-v1",
-        "version": __version__,
-        "revision": str(ver.get("revision") or ""),
-        "quotaRev": int(ver.get("quotaRev") or 0),
-        "lastScanTs": float(ver.get("lastScanTs") or synced_at),
-        "syncedAt": synced_at,
-        "hostLabel": host_label,
-        "sliceCount": slice_count,
-        "turnsCount": turns_count,
-        "update": {
-            "currentVersion": str(upd.get("currentVersion") or __version__),
-            "currentCommit": str(upd.get("currentCommit") or ""),
-            "checked": bool(upd.get("checked")),
-            "checkedAt": float(upd.get("checkedAt") or 0.0),
-            "hasUpdate": bool(upd.get("hasUpdate")),
-            "source": str(upd.get("source") or ""),
-            "latestVersion": str(upd.get("latestVersion") or ""),
-            "latestCommit": str(upd.get("latestCommit") or ""),
-            "summary": str(upd.get("summary") or ""),
-            "publishedAt": str(upd.get("publishedAt") or ""),
-            "releaseUrl": str(upd.get("releaseUrl") or "https://github.com/biubiumoli/agent-confluo"),
-            "installMethod": str(upd.get("installMethod") or ""),
-            "upgradeCommand": str(upd.get("upgradeCommand") or "confluo update"),
-        },
-    }
+
+    def _make_meta_dict(slice_count: int, turns_count: int, dropped_models: int) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": "cloud",
+            "cloud": True,
+            "schema": "confluo-cloud-v1",
+            "version": __version__,
+            "revision": rev_int,
+            "quotaRev": quota_rev_int,
+            "lastScanTs": float(ver.get("lastScanTs") or synced_at),
+            "syncedAt": synced_at,
+            "hostLabel": host_label,
+            "sliceCount": slice_count,
+            "turnsCount": turns_count,
+            "droppedModelSlices": dropped_models,
+            "update": {
+                "currentVersion": str(upd.get("currentVersion") or __version__),
+                "currentCommit": str(upd.get("currentCommit") or ""),
+                "checked": bool(upd.get("checked")),
+                "checkedAt": float(upd.get("checkedAt") or 0.0),
+                "hasUpdate": bool(upd.get("hasUpdate")),
+                "source": str(upd.get("source") or ""),
+                "latestVersion": str(upd.get("latestVersion") or ""),
+                "latestCommit": str(upd.get("latestCommit") or ""),
+                "summary": str(upd.get("summary") or ""),
+                "publishedAt": str(upd.get("publishedAt") or ""),
+                "releaseUrl": str(upd.get("releaseUrl") or "https://github.com/biubiumoli/agent-confluo"),
+                "installMethod": str(upd.get("installMethod") or ""),
+                "upgradeCommand": str(upd.get("upgradeCommand") or "confluo update"),
+            },
+        }
+
+    # 3. Build slim model slices greedily in priority order while respecting raw byte budget.
+    probe_meta_bytes = _json_bytes(_make_meta_dict(len(base_snaps) + total_model_candidates, _MAX_TURNS_SESSIONS, total_model_candidates))
+    snap_raw_items: dict[str, bytes] = {"meta": probe_meta_bytes}
+    for key, payload, _ in base_snaps:
+        snap_raw_items[key] = payload
+    running_snap_raw = _estimate_pack_raw_bytes(snap_raw_items)
+
+    model_snaps_raw: list[tuple[str, bytes, str]] = []
+    for rng, client, mod_id, mod_pf, _tot_tok, _calls in model_candidates:
+        mkey = make_snapshot_key(rng, "all", client, mod_id, mod_pf)
+        if mkey in seen_snap_keys:
+            continue
+        if running_snap_raw >= raw_limit:
+            break
+        _, _, m_payload, m_hash = _render_slice(rng, "all", client, mod_id, mod_pf)
+        # Upper bound for one CFP1 index entry: ,"key":[offset,len] (~len(key)+28 bytes)
+        est_add = len(m_payload) + len(mkey.encode("utf-8")) + 32
+        if running_snap_raw + est_add > raw_limit:
+            # Verify exact raw size before deciding to stop
+            snap_raw_items[mkey] = m_payload
+            exact_raw = _estimate_pack_raw_bytes(snap_raw_items)
+            if exact_raw > raw_limit:
+                del snap_raw_items[mkey]
+                break
+            running_snap_raw = exact_raw
+        else:
+            snap_raw_items[mkey] = m_payload
+            running_snap_raw += est_add
+        seen_snap_keys.add(mkey)
+        model_snaps_raw.append((mkey, m_payload, m_hash))
+
+    # 4. Build `pack:turns` greedily in true session recency order under both raw & gzip budgets.
+    ordered_refs = sorted(
+        session_recency.keys(),
+        key=lambda ref: (-session_recency[ref][0], session_recency[ref][1]),
+    )
+    turn_entries_raw: list[tuple[str, bytes, str]] = []
+    if not ctx.demo and ctx.store is not None:
+        turn_raw_items: dict[str, bytes] = {}
+        running_turn_raw = 10
+        for pf_id, sid in ordered_refs[:_MAX_TURNS_SESSIONS]:
+            if running_turn_raw >= raw_limit:
+                break
+            try:
+                t_data = get_session_all_turns(ctx.store, pf_id, sid)
+                if isinstance(t_data, dict) and t_data.get("ok"):
+                    tkey = make_turn_key(pf_id, sid)
+                    t_payload = _json_bytes(t_data)
+                    est_add = len(t_payload) + len(tkey.encode("utf-8")) + 32
+                    if running_turn_raw + est_add > raw_limit:
+                        turn_raw_items[tkey] = t_payload
+                        exact_raw = _estimate_pack_raw_bytes(turn_raw_items)
+                        if exact_raw > raw_limit:
+                            del turn_raw_items[tkey]
+                            break
+                        running_turn_raw = exact_raw
+                    else:
+                        turn_raw_items[tkey] = t_payload
+                        running_turn_raw += est_add
+                    turn_entries_raw.append((tkey, t_payload, _semantic_hash(tkey, t_data)))
+            except Exception:
+                continue
+
+    kept_turns, turns_pack_blob = _fit_turns_within_budgets(
+        turn_entries_raw,
+        max_raw=raw_limit,
+        max_gz=gz_limit,
+    )
+    turns_count = len(kept_turns)
+
+    # 5. Finalize `pack:snaps` enforcing BOTH raw & gzip budgets strictly with exact final `meta`.
+    kept_models, snaps_pack_blob, dropped_model_slices = _fit_snaps_within_budgets(
+        base_snaps,
+        model_snaps_raw,
+        total_model_candidates=total_model_candidates,
+        build_meta_bytes=lambda sc, dr: _json_bytes(_make_meta_dict(sc, turns_count, dr)),
+        max_raw=raw_limit,
+        max_gz=gz_limit,
+    )
+
+    final_slice_count = len(base_snaps) + len(kept_models)
+    meta = _make_meta_dict(final_slice_count, turns_count, dropped_model_slices)
+
+    entries: dict[str, tuple[bytes, str]] = {}
+    snap_sig_parts: list[tuple[str, str]] = [
+        ("quotaTsBucket", str(quota_ts_bucket)),
+        ("droppedModelSlices", str(dropped_model_slices)),
+    ]
+    for key, payload, sem_hash in base_snaps:
+        entries[key] = (payload, sem_hash)
+        snap_sig_parts.append((key, sem_hash))
+    for key, payload, sem_hash in kept_models:
+        entries[key] = (payload, sem_hash)
+        snap_sig_parts.append((key, sem_hash))
+
+    turn_sig_parts: list[tuple[str, str]] = []
+    for key, payload, sem_hash in kept_turns:
+        entries[key] = (payload, sem_hash)
+        turn_sig_parts.append((key, sem_hash))
+
+    packs: dict[str, tuple[bytes, str]] = {}
+    snap_sig_parts.sort()
+    snap_hash = _sha256_hex(_canonical_json_bytes({"s": snap_sig_parts}))
+    packs["pack:snaps"] = (snaps_pack_blob, snap_hash)
+
+    if kept_turns and turns_pack_blob is not None:
+        turn_sig_parts.sort()
+        turn_hash = _sha256_hex(_canonical_json_bytes({"t": turn_sig_parts}))
+        packs["pack:turns"] = (turns_pack_blob, turn_hash)
+
+    return meta, entries, packs
+
+
+def build_cloud_entries(
+    ctx: ConfluoContext,
+    *,
+    host_label: str = "Mac",
+    include_titles: bool = True,
+    max_pack_raw_bytes: int | None = None,
+    max_pack_gz_bytes: int | None = None,
+) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
+    """Build ready-to-serve JSON byte entries + stable semantic hashes keyed for edge KV streaming."""
+    meta, entries, _ = _build_cloud_snapshot_bundle(
+        ctx,
+        host_label=host_label,
+        include_titles=include_titles,
+        max_pack_raw_bytes=max_pack_raw_bytes,
+        max_pack_gz_bytes=max_pack_gz_bytes,
+    )
     return meta, entries
 
 
@@ -423,43 +732,17 @@ def build_cloud_packs(
     *,
     host_label: str = "Mac",
     include_titles: bool = True,
+    max_pack_raw_bytes: int | None = None,
+    max_pack_gz_bytes: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, tuple[bytes, str]]]:
-    """Build at most TWO KV keys (`pack:turns` and `pack:snaps`) to minimize KV writes."""
-    meta, entries = build_cloud_entries(ctx, host_label=host_label, include_titles=include_titles)
-
-    snap_items: dict[str, bytes] = {"meta": _json_bytes(meta)}
-    # Include a 30-min quota-sync freshness bucket so cloud quotaSyncTime stays fresh even if % didn't change,
-    # while any actual quota % change updates immediately via the slice payloads themselves.
-    quota_ts_bucket = 0
-    base_snap_raw = entries.get(make_snapshot_key("7d", "all", "all"))
-    if base_snap_raw:
-        try:
-            q_ts = float((json.loads(base_snap_raw[0].decode("utf-8")).get("meta") or {}).get("quotaSyncedTs") or 0.0)
-            if q_ts > 0:
-                quota_ts_bucket = int(q_ts // 1800)
-        except Exception:
-            quota_ts_bucket = 0
-    snap_sig_parts: list[tuple[str, str]] = [("quotaTsBucket", str(quota_ts_bucket))]
-    turn_items: dict[str, bytes] = {}
-    turn_sig_parts: list[tuple[str, str]] = []
-
-    for key, (payload, sem_hash) in entries.items():
-        if key.startswith("turn:"):
-            turn_items[key] = payload
-            turn_sig_parts.append((key, sem_hash))
-        else:
-            snap_items[key] = payload
-            snap_sig_parts.append((key, sem_hash))
-
-    packs: dict[str, tuple[bytes, str]] = {}
-    if turn_items:
-        turn_sig_parts.sort()
-        turn_hash = _sha256_hex(_json_bytes({"t": turn_sig_parts}))
-        packs["pack:turns"] = (pack_binary_entries(turn_items), turn_hash)
-
-    snap_sig_parts.sort()
-    snap_hash = _sha256_hex(_json_bytes({"s": snap_sig_parts}))
-    packs["pack:snaps"] = (pack_binary_entries(snap_items), snap_hash)
+    """Build at most TWO KV keys (`pack:snaps` and `pack:turns`) strictly within raw/gzip byte budgets."""
+    meta, _, packs = _build_cloud_snapshot_bundle(
+        ctx,
+        host_label=host_label,
+        include_titles=include_titles,
+        max_pack_raw_bytes=max_pack_raw_bytes,
+        max_pack_gz_bytes=max_pack_gz_bytes,
+    )
     return meta, packs
 
 
@@ -554,13 +837,23 @@ def push_cloud_snapshot(
     state_path: Path | None = None,
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
-    """Build packed blobs (`pack:turns`, `pack:snaps`) and upload ONLY changed packs (max 2 KV writes)."""
+    """Build packed blobs (`pack:snaps`, `pack:turns`) and upload ONLY changed packs (max 2 KV writes).
+
+    Uploads `pack:snaps` FIRST so dashboard snapshots are never blocked by `pack:turns` failures,
+    and persists `pack:snaps`'s hash before attempting `pack:turns`.
+    """
     validate_cloud_endpoint(cfg.endpoint)
-    meta, packs = build_cloud_packs(
-        ctx,
-        host_label=cfg.host_label,
-        include_titles=cfg.include_titles,
-    )
+    try:
+        meta, packs = build_cloud_packs(
+            ctx,
+            host_label=cfg.host_label,
+            include_titles=cfg.include_titles,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if "exceeds Worker budget" in msg or "exceeds budget" in msg.lower():
+            return False, f"base pack exceeds budget ({msg})"
+        raise
     sp = state_path if state_path is not None else default_cloud_state_path()
     host = cfg.endpoint_host()
     prev_hashes = {} if force_all else _load_pushed_hashes(sp, host)
@@ -570,26 +863,50 @@ def push_cloud_snapshot(
     uploaded = 0
     skipped = 0
     total_gz = 0
-    # Upload `pack:turns` first, then `pack:snaps` (which atomically carries `meta`) last.
-    for key in ("pack:turns", "pack:snaps"):
-        if key not in packs:
-            continue
-        payload, h = packs[key]
-        if not force_all and prev_hashes.get(key) == h:
+    snaps_ok = True
+    turns_err = ""
+
+    # 1. Upload `pack:snaps` FIRST (carries `meta` + all dashboard slices) and persist its hash immediately.
+    if "pack:snaps" in packs:
+        payload, h = packs["pack:snaps"]
+        if not force_all and prev_hashes.get("pack:snaps") == h:
             skipped += 1
-            continue
-        ok, gz_len, err = _upload_single_key(opener, cfg, key, payload, timeout=timeout)
-        if not ok:
+        else:
+            ok, gz_len, err = _upload_single_key(opener, cfg, "pack:snaps", payload, timeout=timeout)
+            if not ok:
+                _save_pushed_hashes(sp, host, next_hashes)
+                return False, f"key=pack:snaps failed ({err})"
+            next_hashes["pack:snaps"] = h
             _save_pushed_hashes(sp, host, next_hashes)
-            return False, f"key={key} failed ({err})"
-        next_hashes[key] = h
-        uploaded += 1
-        total_gz += gz_len
+            uploaded += 1
+            total_gz += gz_len
+
+    # 2. Upload `pack:turns` SECOND — isolated so transient errors/limits never block `pack:snaps`.
+    if "pack:turns" in packs:
+        payload, h = packs["pack:turns"]
+        if not force_all and prev_hashes.get("pack:turns") == h:
+            skipped += 1
+        else:
+            ok, gz_len, err = _upload_single_key(opener, cfg, "pack:turns", payload, timeout=timeout)
+            if ok:
+                next_hashes["pack:turns"] = h
+                uploaded += 1
+                total_gz += gz_len
+            else:
+                turns_err = err
 
     _save_pushed_hashes(sp, host, next_hashes)
-    return True, (
+    dropped = int(meta.get("droppedModelSlices") or 0)
+    dropped_sfx = f", droppedModels={dropped}" if dropped > 0 else ""
+    if turns_err:
+        return False, (
+            f"partial: uploaded {uploaded} pack(s) ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged; "
+            f"key=pack:turns failed ({turns_err}) "
+            f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}]"
+        )
+    return snaps_ok, (
         f"uploaded {uploaded} pack(s) ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged "
-        f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}]"
+        f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}]"
     )
 
 
@@ -601,8 +918,8 @@ class CloudSyncWorker(threading.Thread):
         self._ctx = ctx
         self._cfg = cfg
         self._stop = threading.Event()
-        self._last_sig: tuple[str, int] | None = None
-        self._pending_sig: tuple[str, int] | None = None
+        self._last_sig: tuple[int, int] | None = None
+        self._pending_sig: tuple[int, int] | None = None
         self._pending_since: float = 0.0
         self._last_push_ts: float = 0.0
         self._backoff_until: float = 0.0
@@ -636,7 +953,7 @@ class CloudSyncWorker(threading.Thread):
                     continue
                 self._maybe_refresh_quotas(now)
                 ver = self._ctx.get_version_info()
-                sig = (str(ver.get("revision") or ""), int(ver.get("quotaRev") or 0))
+                sig = (_as_int_revision(ver.get("revision")), int(ver.get("quotaRev") or 0))
                 need_push = self._last_sig is None or sig != self._last_sig
                 if need_push and (self._last_push_ts == 0.0 or (now - self._last_push_ts) >= self._cfg.min_interval_sec):
                     # Brief trailing settle (15s quiet or 45s max) so a multi-call Agent turn lands in ONE complete push.

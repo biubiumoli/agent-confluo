@@ -13,7 +13,12 @@ from . import __version__
 from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
 from .parsers import sync_agy_quota
 from .server import create_server
-from .service import clear_server_pid_file, run_service_cli, write_server_pid_file
+from .service import (
+    MANAGED_SERVICE_ENV_KEY,
+    clear_server_pid_file,
+    run_service_cli,
+    write_server_pid_file,
+)
 from .updater import run_update_cli
 
 
@@ -75,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     if cache_dir is not None:
         os.environ["AGENT_CONFLUO_CACHE_DIR"] = str(cache_dir)
 
+    is_managed_service = (os.environ.get(MANAGED_SERVICE_ENV_KEY) or "").strip() == "1"
+
     def _on_port_fallback(req_port: int, new_port: int) -> None:
         print(
             f"[Agent Confluo] Port {req_port} is already in use; automatically switched to free port {new_port} "
@@ -89,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
             demo=args.demo,
             cache_dir=cache_dir,
             themes_dir=themes_dir,
-            auto_fallback_port=True,
+            auto_fallback_port=not is_managed_service,
             on_port_fallback=_on_port_fallback,
         )
     except (ValueError, OSError, RuntimeError) as exc:
@@ -140,14 +147,15 @@ def main(argv: list[str] | None = None) -> int:
     threading.Thread(target=_warm_cache, name="confluo-warm", daemon=True).start()
 
     pid_written = False
+    pid_host = "127.0.0.1" if args.host == "localhost" else args.host
     if not args.demo and actual_port > 0:
-        pid_host = "127.0.0.1" if args.host == "localhost" else args.host
         pid_written = (
             write_server_pid_file(
                 host=pid_host,
                 port=actual_port,
                 mode="live",
                 version=__version__,
+                managed=is_managed_service,
             )
             is not None
         )
@@ -178,7 +186,12 @@ def main(argv: list[str] | None = None) -> int:
         if cloud_worker is not None:
             cloud_worker.stop()
         if pid_written:
-            clear_server_pid_file(expected_pid=os.getpid())
+            clear_server_pid_file(
+                expected_pid=os.getpid(),
+                managed=is_managed_service,
+                host=pid_host,
+                port=actual_port,
+            )
         server.server_close()
     return 0
 

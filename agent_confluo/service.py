@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -41,8 +42,17 @@ MACOS_PROCESS_NAME = "Agent Confluo"
 SYSTEMD_UNIT_NAME = "agent-confluo.service"
 WINDOWS_STARTUP_FILENAME = "agent-confluo.vbs"
 SERVER_PID_FILENAME = "server.pid.json"
+FOREGROUND_PID_FILENAME = "server-fg.pid.json"
+MANAGED_SERVICE_PID_FILENAME = "managed_service.pid.json"
+MANAGED_SERVICE_ENV_KEY = "AGENT_CONFLUO_MANAGED_SERVICE"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SERVICE_PORT_SCAN_LIMIT = 50
+_WIN_PYTHON_EXE_RE = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_WIN_PYTHONW_EXE_RE = re.compile(r"^pythonw(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_WIN_CONFLUO_EXE_RE = re.compile(r"^(?:agent-confluo|confluo)(?:\.exe|\.cmd|\.bat)?$", re.IGNORECASE)
+_WIN_CONFLUO_SCRIPT_RE = re.compile(r"^(?:agent-confluo|confluo)(?:-script\.pyw?|\.pyw?)?$", re.IGNORECASE)
+_NON_SERVER_SUBCOMMANDS = frozenset({"service", "cloud", "update", "-h", "--help", "--version"})
+_PYTHON_FLAGS_WITH_ARG = frozenset({"-W", "-X"})
 # Strictly non-secret directory/config path overrides forwarded to background services.
 # Credentials/API tokens are NEVER serialized into service files.
 SERVICE_PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
@@ -60,7 +70,7 @@ SERVICE_PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
 )
-_RESERVED_SERVICE_ENV_KEYS = frozenset({"HOME", "PATH", "PYTHONPATH"})
+_RESERVED_SERVICE_ENV_KEYS = frozenset({"HOME", "PATH", "PYTHONPATH", MANAGED_SERVICE_ENV_KEY})
 
 
 def _has_control_chars(s: str) -> bool:
@@ -291,50 +301,63 @@ def windows_startup_path(appdata: str | None = None, home_dir: Path | None = Non
     return base / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / WINDOWS_STARTUP_FILENAME
 
 
-def server_pid_path(*, home_dir: Path | None = None) -> Path:
-    """Return the runtime PID/state file path under `~/.config/agent-confluo/server.pid.json`."""
+def _pid_state_dir(*, home_dir: Path | None = None) -> Path:
+    home = home_dir if home_dir is not None else Path.home()
+    return home / ".config" / "agent-confluo"
+
+
+def managed_service_pid_path(
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Return the managed background service PID/state file path.
+
+    When `(host, port)` is provided, returns `~/.config/agent-confluo/service-{safe_host}-{port}.pid.json`;
+    otherwise returns the managed pointer file `~/.config/agent-confluo/managed_service.pid.json`.
+    """
+    base_dir = _pid_state_dir(home_dir=home_dir)
+    if host is not None and port is not None:
+        norm_host = _normalize_loopback_host(host)
+        safe_host = re.sub(r"[^a-zA-Z0-9.-]", "_", norm_host)
+        return base_dir / f"service-{safe_host}-{int(port)}.pid.json"
+    return base_dir / MANAGED_SERVICE_PID_FILENAME
+
+
+def foreground_pid_path(*, home_dir: Path | None = None) -> Path:
+    """Return the foreground CLI PID/state file path (`~/.config/agent-confluo/server-fg.pid.json`)."""
+    return _pid_state_dir(home_dir=home_dir) / FOREGROUND_PID_FILENAME
+
+
+def server_pid_path(
+    *,
+    home_dir: Path | None = None,
+    managed: bool | None = None,
+    host: str | None = None,
+    port: int | None = None,
+) -> Path:
+    """Return the runtime PID/state file path (separated for managed services vs foreground CLI)."""
     if home_dir is None:
         env_p = (os.environ.get("AGENT_CONFLUO_PID_FILE") or "").strip()
         if env_p and not _has_control_chars(env_p):
             return Path(env_p).expanduser()
-    home = home_dir if home_dir is not None else Path.home()
-    return home / ".config" / "agent-confluo" / SERVER_PID_FILENAME
+    if managed is True:
+        return managed_service_pid_path(host=host, port=port, home_dir=home_dir)
+    if managed is False:
+        return foreground_pid_path(home_dir=home_dir)
+    return _pid_state_dir(home_dir=home_dir) / SERVER_PID_FILENAME
 
 
-def write_server_pid_file(
-    *,
-    host: str,
-    port: int,
-    mode: str = "live",
-    version: str = "",
-    pid: int | None = None,
-    pid_path: Path | None = None,
-    home_dir: Path | None = None,
-) -> Path | None:
-    """Atomically record the running Agent Confluo server PID & loopback endpoint (mode 0600)."""
-    clean_host = (host or "").strip()
-    if clean_host not in _LOOPBACK_HOSTS or not isinstance(port, int) or not (1 <= port <= 65535):
-        return None
-    eff_pid = os.getpid() if pid is None else int(pid)
-    if eff_pid <= 0:
-        return None
-    path = pid_path if pid_path is not None else server_pid_path(home_dir=home_dir)
+def _write_pid_payload_atomic(path: Path, payload: dict[str, Any], eff_pid: int) -> bool:
     try:
         if path.is_symlink() or path.parent.is_symlink():
-            return None
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-        payload = {
-            "pid": eff_pid,
-            "host": clean_host,
-            "port": port,
-            "mode": str(mode or "live"),
-            "version": str(version or ""),
-            "startedAt": round(time.time(), 3),
-        }
         tmp = path.with_name(f".{path.name}.{eff_pid}.{time.time_ns()}.tmp")
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -345,20 +368,72 @@ def write_server_pid_file(
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-            return None
+            return False
         os.replace(tmp, path)
-        return path
+        return True
     except OSError:
-        return None
+        return False
 
 
-def read_server_pid_file(
+def write_server_pid_file(
     *,
+    host: str,
+    port: int,
+    mode: str = "live",
+    version: str = "",
+    pid: int | None = None,
+    managed: bool | None = None,
+    started_at: float | None = None,
     pid_path: Path | None = None,
     home_dir: Path | None = None,
-) -> dict[str, Any] | None:
-    """Safely read & validate the runtime server PID/state file (rejects symlinks/non-loopback)."""
-    path = pid_path if pid_path is not None else server_pid_path(home_dir=home_dir)
+) -> Path | None:
+    """Atomically record the running Agent Confluo server PID, managed flag, & loopback endpoint (mode 0600).
+
+    Managed services (`AGENT_CONFLUO_MANAGED_SERVICE=1`) write `service-{safe_host}-{port}.pid.json`
+    (and update `managed_service.pid.json`); foreground CLI invocations write ONLY `server-fg.pid.json`
+    so they never overwrite or clear managed service PID state.
+    """
+    clean_host = (host or "").strip()
+    if clean_host not in _LOOPBACK_HOSTS or not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    eff_pid = os.getpid() if pid is None else int(pid)
+    if eff_pid <= 0:
+        return None
+    eff_managed = (
+        ((os.environ.get(MANAGED_SERVICE_ENV_KEY) or "").strip() == "1")
+        if managed is None
+        else bool(managed)
+    )
+    eff_started = round(time.time(), 3) if started_at is None else round(float(started_at), 3)
+    payload = {
+        "pid": eff_pid,
+        "host": clean_host,
+        "port": port,
+        "mode": str(mode or "live"),
+        "version": str(version or ""),
+        "managed": eff_managed,
+        "started_at": eff_started,
+        "startedAt": eff_started,
+    }
+    if pid_path is not None:
+        return pid_path if _write_pid_payload_atomic(pid_path, payload, eff_pid) else None
+    if home_dir is None:
+        env_p = (os.environ.get("AGENT_CONFLUO_PID_FILE") or "").strip()
+        if env_p and not _has_control_chars(env_p):
+            env_path = Path(env_p).expanduser()
+            return env_path if _write_pid_payload_atomic(env_path, payload, eff_pid) else None
+    if eff_managed:
+        ep_path = managed_service_pid_path(host=clean_host, port=port, home_dir=home_dir)
+        ok_ep = _write_pid_payload_atomic(ep_path, payload, eff_pid)
+        ptr_path = managed_service_pid_path(home_dir=home_dir)
+        _write_pid_payload_atomic(ptr_path, payload, eff_pid)
+        return ep_path if ok_ep else None
+    fg_path = foreground_pid_path(home_dir=home_dir)
+    return fg_path if _write_pid_payload_atomic(fg_path, payload, eff_pid) else None
+
+
+def _read_single_pid_file(path: Path) -> dict[str, Any] | None:
+    """Safely read & validate a single runtime PID/state file (rejects symlinks/non-loopback)."""
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -378,16 +453,126 @@ def read_server_pid_file(
             or not (1 <= port_val <= 65535)
         ):
             return None
+        raw_started = raw.get("started_at") if raw.get("started_at") is not None else raw.get("startedAt")
+        started_val = float(raw_started or 0.0)
         return {
             "pid": pid_val,
             "host": host_val,
             "port": port_val,
             "mode": str(raw.get("mode") or ""),
             "version": str(raw.get("version") or ""),
-            "startedAt": float(raw.get("startedAt") or 0.0),
+            "managed": bool(raw.get("managed", False)),
+            "started_at": started_val,
+            "startedAt": started_val,
         }
     except Exception:
         return None
+
+
+def read_server_pid_file(
+    *,
+    pid_path: Path | None = None,
+    home_dir: Path | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    managed_only: bool = False,
+    foreground_only: bool = False,
+) -> dict[str, Any] | None:
+    """Safely read & validate runtime server PID/state files with strict managed vs foreground isolation."""
+    if managed_only and foreground_only:
+        return None
+
+    norm_host = _normalize_loopback_host(host) if host is not None else None
+
+    def _matches(info: dict[str, Any] | None) -> bool:
+        if info is None:
+            return False
+        if managed_only and info.get("managed") is not True:
+            return False
+        if foreground_only and info.get("managed") is not False:
+            return False
+        if norm_host is not None and _normalize_loopback_host(str(info["host"])) != norm_host:
+            return False
+        if port is not None and int(info["port"]) != int(port):
+            return False
+        return True
+
+    if pid_path is not None:
+        info = _read_single_pid_file(pid_path)
+        return info if _matches(info) else None
+
+    if home_dir is None:
+        env_p = (os.environ.get("AGENT_CONFLUO_PID_FILE") or "").strip()
+        if env_p and not _has_control_chars(env_p):
+            info = _read_single_pid_file(Path(env_p).expanduser())
+            return info if _matches(info) else None
+
+    state_dir = _pid_state_dir(home_dir=home_dir)
+    legacy_path = state_dir / SERVER_PID_FILENAME
+
+    if foreground_only:
+        for cand in (foreground_pid_path(home_dir=home_dir), legacy_path):
+            info = _read_single_pid_file(cand)
+            if _matches(info):
+                return info
+        return None
+
+    if managed_only:
+        candidates: list[Path] = []
+        if host is not None and port is not None:
+            candidates.append(managed_service_pid_path(host=host, port=port, home_dir=home_dir))
+        candidates.append(managed_service_pid_path(home_dir=home_dir))
+        for cand in candidates:
+            info = _read_single_pid_file(cand)
+            if _matches(info):
+                return info
+        if host is None and port is None and state_dir.is_dir():
+            best_info: dict[str, Any] | None = None
+            for cand in sorted(state_dir.glob("service-*.pid.json")):
+                info = _read_single_pid_file(cand)
+                if _matches(info):
+                    assert info is not None
+                    if best_info is None or float(info.get("started_at") or 0.0) > float(best_info.get("started_at") or 0.0):
+                        best_info = info
+            if best_info is not None:
+                return best_info
+        legacy_info = _read_single_pid_file(legacy_path)
+        return legacy_info if _matches(legacy_info) else None
+
+    candidates = []
+    if host is not None and port is not None:
+        candidates.append(managed_service_pid_path(host=host, port=port, home_dir=home_dir))
+    candidates.extend(
+        [
+            managed_service_pid_path(home_dir=home_dir),
+            foreground_pid_path(home_dir=home_dir),
+            legacy_path,
+        ]
+    )
+    for cand in candidates:
+        info = _read_single_pid_file(cand)
+        if _matches(info):
+            return info
+    return None
+
+
+def _unlink_pid_file_if_matches(
+    path: Path,
+    expected_pid: int | None,
+    *,
+    require_managed: bool | None = None,
+) -> None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        cur = _read_single_pid_file(path)
+        if expected_pid is not None and cur is not None and cur["pid"] != expected_pid:
+            return
+        if require_managed is not None and cur is not None and bool(cur.get("managed")) is not require_managed:
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
 
 
 def clear_server_pid_file(
@@ -395,19 +580,47 @@ def clear_server_pid_file(
     expected_pid: int | None = None,
     pid_path: Path | None = None,
     home_dir: Path | None = None,
+    managed: bool | None = None,
+    host: str | None = None,
+    port: int | None = None,
 ) -> None:
-    """Remove the runtime PID/state file (only if it still matches `expected_pid` when given)."""
-    path = pid_path if pid_path is not None else server_pid_path(home_dir=home_dir)
-    try:
-        if path.is_symlink() or not path.is_file():
-            return
-        if expected_pid is not None:
-            cur = read_server_pid_file(pid_path=path)
-            if cur is not None and cur["pid"] != expected_pid:
-                return
-        path.unlink(missing_ok=True)
-    except OSError:
+    """Remove runtime PID/state file(s) strictly scoped to managed service vs foreground CLI."""
+    if pid_path is not None:
+        _unlink_pid_file_if_matches(pid_path, expected_pid)
         return
+    if home_dir is None:
+        env_p = (os.environ.get("AGENT_CONFLUO_PID_FILE") or "").strip()
+        if env_p and not _has_control_chars(env_p):
+            _unlink_pid_file_if_matches(Path(env_p).expanduser(), expected_pid)
+            return
+
+    state_dir = _pid_state_dir(home_dir=home_dir)
+    legacy_path = state_dir / SERVER_PID_FILENAME
+
+    if managed is True:
+        if host is not None and port is not None:
+            _unlink_pid_file_if_matches(
+                managed_service_pid_path(host=host, port=port, home_dir=home_dir),
+                expected_pid,
+            )
+        _unlink_pid_file_if_matches(managed_service_pid_path(home_dir=home_dir), expected_pid)
+        if expected_pid is not None:
+            _unlink_pid_file_if_matches(legacy_path, expected_pid, require_managed=True)
+        return
+
+    if managed is False:
+        _unlink_pid_file_if_matches(foreground_pid_path(home_dir=home_dir), expected_pid)
+        return
+
+    if expected_pid is not None:
+        if host is not None and port is not None:
+            _unlink_pid_file_if_matches(
+                managed_service_pid_path(host=host, port=port, home_dir=home_dir),
+                expected_pid,
+            )
+        _unlink_pid_file_if_matches(managed_service_pid_path(home_dir=home_dir), expected_pid)
+        _unlink_pid_file_if_matches(foreground_pid_path(home_dir=home_dir), expected_pid)
+    _unlink_pid_file_if_matches(legacy_path, expected_pid)
 
 
 def render_macos_plist(
@@ -462,7 +675,9 @@ def render_macos_plist(
         "    <key>HOME</key>\n"
         f"    <string>{home_str}</string>\n"
         "    <key>PATH</key>\n"
-        f"    <string>{path_str}</string>{pypath_block}{extra_xml}\n"
+        f"    <string>{path_str}</string>\n"
+        f"    <key>{MANAGED_SERVICE_ENV_KEY}</key>\n"
+        f"    <string>1</string>{pypath_block}{extra_xml}\n"
         "  </dict>\n\n"
         "  <key>RunAtLoad</key>\n"
         "  <true/>\n\n"
@@ -493,7 +708,10 @@ def render_linux_systemd_unit(
 ) -> str:
     exec_start = " ".join(_systemd_quote(a) for a in program_args)
     wd_line = f"WorkingDirectory={_systemd_quote(working_dir)}\n" if working_dir else ""
-    env_lines = [f"Environment={_systemd_quote(f'PATH={env_path}')}\n"]
+    env_lines = [
+        f"Environment={_systemd_quote(f'PATH={env_path}')}\n",
+        f"Environment={_systemd_quote(f'{MANAGED_SERVICE_ENV_KEY}=1')}\n",
+    ]
     if extra_env:
         for k in sorted(extra_env):
             if k in _RESERVED_SERVICE_ENV_KEYS or _has_control_chars(k):
@@ -530,8 +748,9 @@ def render_windows_vbs(
     lines = [
         "' Agent Confluo optional background login launcher (loopback only)",
         'Set sh = CreateObject("WScript.Shell")',
+        'Set procEnv = sh.Environment("Process")',
+        f'procEnv("{MANAGED_SERVICE_ENV_KEY}") = "1"',
     ]
-    clean_extra: list[tuple[str, str]] = []
     if extra_env:
         for k in sorted(extra_env):
             if k in _RESERVED_SERVICE_ENV_KEYS or _has_control_chars(k):
@@ -539,10 +758,6 @@ def render_windows_vbs(
             v = str(extra_env[k]).strip()
             if not v or _has_control_chars(v):
                 continue
-            clean_extra.append((k, v))
-    if clean_extra:
-        lines.append('Set procEnv = sh.Environment("Process")')
-        for k, v in clean_extra:
             vk = k.replace('"', '""')
             vv = v.replace('"', '""')
             lines.append(f'procEnv("{vk}") = "{vv}"')
@@ -696,6 +911,7 @@ def read_windows_vbs_config(
     cache_dir: str | None = None
     themes_dir: str | None = None
     extra_env: dict[str, str] = {}
+    parsed_argv: list[str] = []
 
     for line in text.splitlines():
         s = line.strip()
@@ -710,6 +926,7 @@ def read_windows_vbs_config(
         if m_run:
             raw_cmd = m_run.group(1).replace('""', '"')
             argv = _split_win_cmdline(raw_cmd)
+            parsed_argv = argv
             ep = extract_endpoint_from_argv(argv)
             if ep is not None:
                 host, port = ep
@@ -741,17 +958,65 @@ def read_windows_vbs_config(
         "cache_dir": cache_dir,
         "themes_dir": themes_dir,
         "extra_env": extra_env,
+        "argv": parsed_argv,
     }
 
 
-def _find_windows_listening_pid(host: str, port: int) -> int | None:
-    """Locate the PID owning a loopback TCP LISTENING socket on `(host, port)` via `netstat -ano`."""
-    if port <= 0:
+def _normalize_loopback_host(host: str) -> str:
+    raw = (host or "").strip()
+    if raw == "localhost":
+        return "127.0.0.1"
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return raw
+
+
+def _parse_windows_netstat_endpoint(local_addr: str) -> tuple[str, int] | None:
+    """Parse Windows `netstat` Local Address (`127.0.0.1:7890` or `[::1]:7890`) into `(norm_ip, port)`."""
+    raw = (local_addr or "").strip()
+    if not raw:
         return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0 or end + 2 > len(raw) or raw[end + 1] != ":":
+            return None
+        host_part = raw[1:end]
+        port_part = raw[end + 2 :]
+    else:
+        if ":" not in raw:
+            return None
+        host_part, port_part = raw.rsplit(":", 1)
+    if "%" in host_part:
+        host_part = host_part.split("%", 1)[0]
+    if not port_part.isdigit():
+        return None
+    port_num = int(port_part)
+    if not (1 <= port_num <= 65535):
+        return None
+    try:
+        norm_ip = str(ipaddress.ip_address(host_part))
+    except ValueError:
+        return None
+    return norm_ip, port_num
+
+
+def _find_windows_listening_pid(host: str, port: int) -> int | None:
+    """Locate the PID owning an exact loopback TCP/TCPv6 LISTENING socket on `(host, port)` via `netstat -ano`."""
+    if port <= 0 or port > 65535:
+        return None
+    bind_host = "127.0.0.1" if host == "localhost" else (host or "").strip()
+    if not bind_host:
+        return None
+    try:
+        target_ip = str(ipaddress.ip_address(bind_host))
+    except ValueError:
+        return None
+    proto_arg = "TCPv6" if ":" in bind_host else "TCP"
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"],
+            ["netstat", "-ano", "-p", proto_arg],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -766,21 +1031,17 @@ def _find_windows_listening_pid(host: str, port: int) -> int | None:
     except Exception:
         return None
 
-    bind_host = "127.0.0.1" if host == "localhost" else host
-    target_addrs = {f"{bind_host}:{port}", f"[{bind_host}]:{port}"}
-    if bind_host == "127.0.0.1":
-        target_addrs.add(f"0.0.0.0:{port}")
-    elif bind_host == "::1":
-        target_addrs.add(f"[::]:{port}")
-
     for line in (proc.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) < 5 or parts[0].upper() != "TCP":
+        if len(parts) < 5 or parts[0].upper() not in ("TCP", "TCPV6"):
             continue
-        local_addr = parts[1]
+        parsed_ep = _parse_windows_netstat_endpoint(parts[1])
+        if parsed_ep is None:
+            continue
+        ep_ip, ep_port = parsed_ep
         state = parts[3].upper()
         pid_str = parts[4]
-        if state != "LISTENING" or local_addr not in target_addrs:
+        if state != "LISTENING" or ep_ip != target_ip or ep_port != port:
             continue
         if pid_str.isdigit():
             pid_val = int(pid_str)
@@ -789,17 +1050,89 @@ def _find_windows_listening_pid(host: str, port: int) -> int | None:
     return None
 
 
-def _is_windows_confluo_process(pid: int) -> bool | None:
-    """Verify `pid` is a running Agent Confluo process on Windows (True/False, or None if unreadable)."""
-    if pid <= 0 or pid == os.getpid():
+def _is_confluo_server_cmdline(cmdline: str, *, require_managed: bool = False) -> bool:
+    """Strictly verify a Windows command line is an Agent Confluo server invocation (never substring matches)."""
+    tokens = _split_win_cmdline((cmdline or "").strip())
+    if not tokens:
         return False
+    exe_base = tokens[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    server_args: list[str] | None = None
+    invocation_kind = ""
+
+    if _WIN_PYTHON_EXE_RE.fullmatch(exe_base):
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-c" or tok.startswith("-c"):
+                return False
+            if tok == "-m" and i + 1 < len(tokens):
+                if tokens[i + 1] == "agent_confluo":
+                    invocation_kind = "module"
+                    server_args = tokens[i + 2 :]
+                    break
+                return False
+            if tok == "-magent_confluo":
+                invocation_kind = "module"
+                server_args = tokens[i + 1 :]
+                break
+            if tok.startswith("-"):
+                if tok in _PYTHON_FLAGS_WITH_ARG:
+                    i += 2
+                elif tok.startswith(("-W", "-X")) or (len(tok) > 1 and set(tok[1:]).issubset(set("bBEdhiIOqRsSuvVP"))):
+                    i += 1
+                else:
+                    return False
+                continue
+            script_base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if _WIN_CONFLUO_SCRIPT_RE.fullmatch(script_base):
+                invocation_kind = "agent-confluo" if script_base.startswith("agent-confluo") else "confluo"
+                server_args = tokens[i + 1 :]
+                break
+            return False
+    elif _WIN_CONFLUO_EXE_RE.fullmatch(exe_base):
+        invocation_kind = "agent-confluo" if exe_base.startswith("agent-confluo") else "confluo"
+        server_args = tokens[1:]
+    else:
+        return False
+
+    if server_args is None:
+        return False
+    if server_args and server_args[0].lower() in _NON_SERVER_SUBCOMMANDS:
+        return False
+    if any(t in ("-h", "--help", "--version") for t in server_args):
+        return False
+
+    has_host = any(t == "--host" or t.startswith("--host=") for t in server_args)
+    has_port = any(t == "--port" or t.startswith("--port=") for t in server_args)
+    has_no_open = "--no-open" in server_args
+    has_server_flag = has_host or has_port or has_no_open
+
+    if require_managed:
+        is_pythonw = bool(_WIN_PYTHONW_EXE_RE.fullmatch(exe_base))
+        return invocation_kind == "module" and is_pythonw and has_host and has_port and has_no_open
+    if invocation_kind in ("module", "agent-confluo"):
+        return True
+    return has_server_flag
+
+
+def _query_windows_process_info(pid: int) -> tuple[str | None, float | None]:
+    """Query `(CommandLine, creation_unix_ts)` for `pid` on Windows (`(None, None)` if unreadable)."""
+    if pid <= 0 or pid == os.getpid():
+        return "", None
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    ps_script = (
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
+        "if ($p) { "
+        "$ts = if ($p.CreationDate) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeSeconds() } else { 0 }; "
+        "@{ cmd = $p.CommandLine; created = $ts } | ConvertTo-Json -Compress "
+        "}"
+    )
     ps_cmd = [
         "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+        ps_script,
     ]
     try:
         proc = subprocess.run(
@@ -814,13 +1147,50 @@ def _is_windows_confluo_process(pid: int) -> bool | None:
             creationflags=creation_flags,
         )
         if proc.returncode == 0:
-            cmdline = (proc.stdout or "").strip().lower()
-            if not cmdline:
-                return False
-            return ("agent_confluo" in cmdline) or ("agent-confluo" in cmdline) or ("confluo" in cmdline)
+            raw = (proc.stdout or "").strip()
+            if not raw:
+                return "", None
+            if raw.startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        cmd = str(parsed.get("cmd") or "").strip()
+                        created_raw = parsed.get("created")
+                        created_ts = float(created_raw) if isinstance(created_raw, (int, float)) and created_raw > 0 else None
+                        return cmd, created_ts
+                except Exception:
+                    pass
+            return raw, None
     except Exception:
         pass
-    return None
+    return None, None
+
+
+def _is_windows_confluo_process(pid: int, *, require_managed: bool = False) -> bool | None:
+    """Strictly verify `pid` is a running Agent Confluo server process on Windows (True/False, or None if unreadable)."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    cmdline, _ = _query_windows_process_info(pid)
+    if cmdline is None:
+        return None
+    if not cmdline:
+        return False
+    return _is_confluo_server_cmdline(cmdline, require_managed=require_managed)
+
+
+def _is_legacy_pid_file_without_managed(
+    *,
+    pid_path: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    path = pid_path if pid_path is not None else server_pid_path(home_dir=home_dir)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(raw, dict) and ("managed" not in raw)
+    except Exception:
+        return False
 
 
 def _terminate_windows_pid(pid: int) -> bool:
@@ -851,48 +1221,296 @@ def _terminate_windows_pid(pid: int) -> bool:
         return False
 
 
+def _query_windows_parent_pid(pid: int) -> int | None:
+    """Query `ParentProcessId` for `pid` on Windows via CIM, or None if unavailable."""
+    if pid <= 0:
+        return None
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    ps_script = (
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
+        "if ($p) { $p.ParentProcessId }"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+            check=False,
+            creationflags=creation_flags,
+        )
+        if proc.returncode == 0:
+            raw = (proc.stdout or "").strip()
+            if raw.isdigit():
+                val = int(raw)
+                return val if val > 0 else None
+    except Exception:
+        pass
+    return None
+
+
+def _is_windows_child_process(child_pid: int, ancestor_pid: int, *, max_depth: int = 4) -> bool:
+    """Return True if `child_pid` has `ancestor_pid` as an ancestor within `max_depth` hops."""
+    if child_pid <= 0 or ancestor_pid <= 0 or child_pid == ancestor_pid:
+        return False
+    cur = child_pid
+    seen: set[int] = {cur}
+    for _ in range(max_depth):
+        ppid = _query_windows_parent_pid(cur)
+        if ppid is None:
+            return False
+        if ppid == ancestor_pid:
+            return True
+        if ppid in seen:
+            return False
+        seen.add(ppid)
+        cur = ppid
+    return False
+
+
+def _matches_installed_windows_vbs_fallback(pid: int, *, home_dir: Path | None = None) -> bool:
+    """Allow exact VBS-configured `python.exe` fallback ONLY when VBS itself does not use `pythonw`."""
+    vbs_cfg = read_windows_vbs_config(home_dir=home_dir)
+    if not vbs_cfg:
+        return False
+    vbs_argv = vbs_cfg.get("argv")
+    if not isinstance(vbs_argv, list) or len(vbs_argv) < 3:
+        return False
+    vbs_exe_base = str(vbs_argv[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if _WIN_PYTHONW_EXE_RE.fullmatch(vbs_exe_base):
+        return False
+    cmdline, _ = _query_windows_process_info(pid)
+    if not cmdline:
+        return False
+    tokens = _split_win_cmdline(cmdline.strip())
+    if len(tokens) != len(vbs_argv):
+        return False
+    if tokens[0].replace("\\", "/").lower() != str(vbs_argv[0]).replace("\\", "/").lower():
+        return False
+    return tokens[1:] == [str(a) for a in vbs_argv[1:]] and _is_confluo_server_cmdline(cmdline, require_managed=False)
+
+
+def _verify_windows_launched_service(
+    *,
+    host: str,
+    port: int,
+    proc: Any,
+    old_pid: int | None = None,
+    launch_ts: float = 0.0,
+    prev_pid_info: dict[str, Any] | None = None,
+    is_wrapper: bool = False,
+    home_dir: Path | None = None,
+) -> tuple[bool, int | None, str]:
+    """Strictly verify a newly spawned Windows managed service is alive, healthy, and owns `(host, port)`."""
+    if not is_wrapper:
+        rc_early = proc.poll()
+        if rc_early is not None:
+            return False, None, f"process exited with code {rc_early}"
+
+    healthy = _wait_health(host, port)
+    if not is_wrapper:
+        rc_child = proc.poll()
+        if rc_child is not None:
+            return False, None, f"process exited with code {rc_child}"
+
+    if not healthy:
+        return False, None, "health check failed"
+
+    new_listen_pid = _find_windows_listening_pid(host, port)
+    if new_listen_pid is None or new_listen_pid <= 0:
+        return False, None, "could not verify listening PID"
+    if old_pid is not None and new_listen_pid == old_pid:
+        return False, new_listen_pid, f"port is still owned by previous process pid={old_pid}"
+
+    if _is_windows_confluo_process(new_listen_pid) is not True:
+        return False, new_listen_pid, f"listening PID {new_listen_pid} is not a verified Agent Confluo server"
+
+    proc_pid = getattr(proc, "pid", None)
+    direct_match = (
+        not is_wrapper
+        and isinstance(proc_pid, int)
+        and not isinstance(proc_pid, bool)
+        and proc_pid > 0
+        and new_listen_pid == proc_pid
+    )
+
+    managed_pid_info = read_server_pid_file(
+        host=host,
+        port=port,
+        home_dir=home_dir,
+        managed_only=True,
+    )
+    pid_file_match = False
+    if managed_pid_info is not None and managed_pid_info.get("managed") is True:
+        file_pid = int(managed_pid_info["pid"])
+        file_started = float(managed_pid_info.get("started_at") or managed_pid_info.get("startedAt") or 0.0)
+        prev_pid = int(prev_pid_info["pid"]) if prev_pid_info is not None else None
+        prev_started = (
+            float(prev_pid_info.get("started_at") or prev_pid_info.get("startedAt") or 0.0)
+            if prev_pid_info is not None
+            else 0.0
+        )
+        is_fresh = (
+            (launch_ts <= 0.0 or file_started <= 0.0 or file_started >= launch_ts - 2.0)
+            and (prev_pid_info is None or file_pid != prev_pid or file_started > prev_started)
+        )
+        if file_pid == new_listen_pid and (old_pid is None or file_pid != old_pid) and is_fresh:
+            pid_file_match = True
+
+    child_match = False
+    if (
+        not direct_match
+        and isinstance(proc_pid, int)
+        and not isinstance(proc_pid, bool)
+        and proc_pid > 0
+    ):
+        child_match = _is_windows_child_process(new_listen_pid, proc_pid)
+
+    owner_ok = bool(child_match or pid_file_match) if is_wrapper else bool(direct_match or child_match)
+    if not owner_ok:
+        return (
+            False,
+            new_listen_pid,
+            f"listening PID {new_listen_pid} does not match newly launched service",
+        )
+
+    if not is_wrapper:
+        rc_final = proc.poll()
+        if rc_final is not None:
+            return False, new_listen_pid, f"process exited with code {rc_final}"
+
+    return True, new_listen_pid, ""
+
+
 def _stop_windows_managed_service(
     *,
     host: str | None = None,
     port: int | None = None,
     pid_path: Path | None = None,
     home_dir: Path | None = None,
+    allow_endpoint_fallback: bool = True,
 ) -> tuple[bool, int | None]:
-    """Stop any verified running Agent Confluo background server on Windows and wait for port release."""
-    pid_info = read_server_pid_file(pid_path=pid_path, home_dir=home_dir)
+    """Stop any verified running Agent Confluo managed server on Windows and confirm port release.
+
+    Never kills unverified or unrelated PIDs, and never kills an explicitly unmanaged foreground CLI.
+    Returns `(stopped_and_released, target_pid)`.
+    """
     installed_ep = read_installed_service_endpoint(platform_name="win32", home_dir=home_dir)
+    lookup_host = host or (installed_ep[0] if installed_ep else None)
+    lookup_port = port or (installed_ep[1] if installed_ep else None)
+    pid_info = read_server_pid_file(
+        pid_path=pid_path,
+        home_dir=home_dir,
+        host=lookup_host,
+        port=lookup_port,
+        managed_only=True,
+    )
+    if pid_info is None and lookup_host is None and lookup_port is None:
+        pid_info = read_server_pid_file(pid_path=pid_path, home_dir=home_dir, managed_only=True)
+    fg_info = read_server_pid_file(home_dir=home_dir, foreground_only=True) if pid_path is None else None
     eff_host = host or (installed_ep[0] if installed_ep else (pid_info["host"] if pid_info else "127.0.0.1"))
     eff_port = port or (installed_ep[1] if installed_ep else (pid_info["port"] if pid_info else 7890))
+    eff_norm_host = _normalize_loopback_host(eff_host)
 
-    # 1. Try PID recorded in `~/.config/agent-confluo/server.pid.json` first
+    # 1. Primary path: strictly managed PID file + verified managed Confluo server identity
+    #    AND exact listening endpoint ownership (plus optional start-time consistency check).
+    rejected_pids: set[int] = set()
     if pid_info is not None:
         cand_pid = int(pid_info["pid"])
         cand_host = str(pid_info["host"])
         cand_port = int(pid_info["port"])
-        same_target = (port is None or cand_port == eff_port)
-        if same_target and cand_pid != os.getpid():
-            verified = _is_windows_confluo_process(cand_pid)
-            if verified is None and _probe_health(cand_host, cand_port):
-                verified = _find_windows_listening_pid(cand_host, cand_port) == cand_pid
-            if verified is True:
+        cand_managed = bool(pid_info.get("managed", False))
+        cand_started = float(pid_info.get("started_at") or pid_info.get("startedAt") or 0.0)
+        same_target = (port is None) or (
+            cand_port == eff_port and _normalize_loopback_host(cand_host) == eff_norm_host
+        )
+        is_recorded_fg = fg_info is not None and int(fg_info["pid"]) == cand_pid
+        if same_target and cand_pid != os.getpid() and cand_managed and not is_recorded_fg:
+            listen_pid_primary = _find_windows_listening_pid(cand_host, cand_port)
+            owns_endpoint = listen_pid_primary == cand_pid
+            verified = _is_windows_confluo_process(cand_pid, require_managed=True)
+            if verified is False and pid_path is None and _matches_installed_windows_vbs_fallback(cand_pid, home_dir=home_dir):
+                verified = True
+            if verified is True and owns_endpoint:
+                started_ok = True
+                if cand_started > 0.0:
+                    _, created_ts = _query_windows_process_info(cand_pid)
+                    if created_ts is not None and abs(created_ts - cand_started) > 120.0:
+                        started_ok = False
+                if not started_ok:
+                    # Explicit creation-time mismatch (likely PID reuse): refuse to kill and
+                    # prevent endpoint fallback from re-accepting this same PID.
+                    rejected_pids.add(cand_pid)
+                    return False, cand_pid
                 stopped = _terminate_windows_pid(cand_pid)
-                if stopped:
-                    _wait_port_released(cand_host, cand_port, attempts=20)
-                    clear_server_pid_file(expected_pid=cand_pid, pid_path=pid_path, home_dir=home_dir)
+                if not stopped:
+                    return False, cand_pid
+                released = _wait_port_released(cand_host, cand_port, attempts=20)
+                if released:
+                    clear_server_pid_file(
+                        expected_pid=cand_pid,
+                        pid_path=pid_path,
+                        home_dir=home_dir,
+                        managed=True,
+                        host=cand_host,
+                        port=cand_port,
+                    )
                     return True, cand_pid
+                return False, cand_pid
+            if owns_endpoint:
+                # Managed PID is still actively listening on the managed endpoint, but identity
+                # could not be verified safely (e.g. python.exe without VBS or unreadable CIM):
+                # refuse to kill an unverified PID, preserve PID file, and report failure.
+                rejected_pids.add(cand_pid)
+                return False, cand_pid
+            if (
+                not allow_endpoint_fallback
+                and listen_pid_primary is not None
+                and listen_pid_primary != os.getpid()
+                and not (fg_info is not None and int(fg_info["pid"]) == listen_pid_primary)
+                and _probe_health(cand_host, cand_port)
+            ):
+                return False, listen_pid_primary
 
-    # 2. Fallback for older versions (e.g. v0.2.3) that predated server.pid.json:
-    #    only act if `/api/health` proves an Agent Confluo server owns `(eff_host, eff_port)`.
-    if _probe_health(eff_host, eff_port):
+    # 2. Legacy fallback (only when an installed VBS launcher exists / fallback enabled):
+    #    confirm `/api/health` + exact listening PID + not foreground + strict managed Confluo command line.
+    if allow_endpoint_fallback and _probe_health(eff_host, eff_port):
         listen_pid = _find_windows_listening_pid(eff_host, eff_port)
         if listen_pid is not None and listen_pid != os.getpid():
-            verified = _is_windows_confluo_process(listen_pid)
-            if verified is not False:
+            if listen_pid in rejected_pids:
+                return False, listen_pid
+            if fg_info is not None and int(fg_info["pid"]) == listen_pid:
+                # Explicitly recorded as an unmanaged foreground CLI — refuse to terminate it!
+                return False, None
+            if pid_path is None:
+                legacy_info = _read_single_pid_file(_pid_state_dir(home_dir=home_dir) / SERVER_PID_FILENAME)
+                if (
+                    legacy_info is not None
+                    and int(legacy_info["pid"]) == listen_pid
+                    and legacy_info.get("managed") is False
+                    and not _is_legacy_pid_file_without_managed(home_dir=home_dir)
+                ):
+                    return False, None
+            verified = _is_windows_confluo_process(listen_pid, require_managed=True)
+            if verified is True:
                 stopped = _terminate_windows_pid(listen_pid)
-                if stopped:
-                    _wait_port_released(eff_host, eff_port, attempts=20)
-                    clear_server_pid_file(expected_pid=listen_pid, pid_path=pid_path, home_dir=home_dir)
+                if not stopped:
+                    return False, listen_pid
+                released = _wait_port_released(eff_host, eff_port, attempts=20)
+                if released:
+                    clear_server_pid_file(
+                        expected_pid=listen_pid,
+                        pid_path=pid_path,
+                        home_dir=home_dir,
+                        managed=True,
+                        host=eff_host,
+                        port=eff_port,
+                    )
                     return True, listen_pid
+                return False, listen_pid
 
     return False, None
 
@@ -924,11 +1542,14 @@ def _format_url(host: str, port: int) -> str:
     return f"http://{host_disp}:{port}"
 
 
-def _wait_port_released(host: str, port: int, attempts: int = 12) -> None:
-    for _ in range(attempts):
+def _wait_port_released(host: str, port: int, attempts: int = 12) -> bool:
+    """Wait until `(host, port)` becomes free, returning True if released and False if still occupied."""
+    for idx in range(max(1, attempts)):
         if _is_loopback_port_free(host, port):
-            return
-        time.sleep(0.15)
+            return True
+        if idx + 1 < attempts:
+            time.sleep(0.15)
+    return _is_loopback_port_free(host, port)
 
 
 def install_service(
@@ -1083,9 +1704,21 @@ def install_service(
         launcher = windows_startup_path()
         launcher.parent.mkdir(parents=True, exist_ok=True)
         existing_ep = read_installed_service_endpoint(platform_name="win32") if launcher.exists() else None
+        stopped_pid: int | None = None
         if existing_ep is not None:
-            _stop_windows_managed_service(host=existing_ep[0], port=existing_ep[1])
-            _wait_port_released(existing_ep[0], existing_ep[1])
+            stopped, stopped_pid = _stop_windows_managed_service(
+                host=existing_ep[0],
+                port=existing_ep[1],
+                allow_endpoint_fallback=True,
+            )
+            released = _wait_port_released(existing_ep[0], existing_ep[1], attempts=20)
+            if (stopped_pid is not None and not stopped) or not released:
+                print(
+                    f"[Agent Confluo] Failed to stop existing Windows background server on "
+                    f"{existing_ep[0]}:{existing_ep[1]} (port still occupied); aborting reinstall.",
+                    file=sys.stderr,
+                )
+                return 1
         clean_port = _pick_port()
         url = _format_url(clean_host, clean_port)
         argv, wd = resolve_launch_command(
@@ -1095,11 +1728,14 @@ def install_service(
             cache_dir=clean_cache,
         )
         launcher.write_text(render_windows_vbs(argv, working_dir=wd, extra_env=extra_env), encoding="utf-8")
+        prev_pid_info = read_server_pid_file(host=clean_host, port=clean_port, managed_only=True)
+        launch_ts = time.time()
         creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             proc_env = dict(os.environ)
             proc_env.update(extra_env)
-            subprocess.Popen(
+            proc_env[MANAGED_SERVICE_ENV_KEY] = "1"
+            proc = subprocess.Popen(
                 argv,
                 cwd=wd,
                 env=proc_env,
@@ -1111,11 +1747,28 @@ def install_service(
         except OSError as exc:
             print(f"[Agent Confluo] Wrote {launcher}, but could not start background process now: {exc}", file=sys.stderr)
             return 1
-        healthy = _wait_health(clean_host, clean_port)
+        exe_name = Path(argv[0]).name.lower() if argv else ""
+        is_wrapper = exe_name in ("wscript.exe", "cscript.exe", "wscript", "cscript")
+        verified_ok, _new_pid, fail_detail = _verify_windows_launched_service(
+            host=clean_host,
+            port=clean_port,
+            proc=proc,
+            old_pid=stopped_pid,
+            launch_ts=launch_ts,
+            prev_pid_info=prev_pid_info,
+            is_wrapper=is_wrapper,
+        )
+        if not verified_ok:
+            detail = f" ({fail_detail})" if fail_detail else ""
+            print(
+                f"[Agent Confluo] Wrote {launcher}, but background server failed verification at {url}{detail}.",
+                file=sys.stderr,
+            )
+            return 1
         print(f"[Agent Confluo] Installed Windows Startup launcher: {launcher}")
         if extra_env:
             print(f"[Agent Confluo] Preserved path overrides: {', '.join(sorted(extra_env))}")
-        print(f"[Agent Confluo] Dashboard URL: {url} ({'LIVE' if healthy else 'starting...'})")
+        print(f"[Agent Confluo] Dashboard URL: {url} (LIVE)")
         print("[Agent Confluo] Remove anytime with: confluo service uninstall")
         return 0
 
@@ -1159,14 +1812,42 @@ def uninstall_service() -> int:
 
     if sys.platform == "win32":
         launcher = windows_startup_path()
-        existing_ep = read_installed_service_endpoint(platform_name="win32") if launcher.exists() else None
-        stopped, stopped_pid = _stop_windows_managed_service(
-            host=existing_ep[0] if existing_ep else None,
-            port=existing_ep[1] if existing_ep else None,
-        )
         existed = launcher.exists()
+        existing_ep = read_installed_service_endpoint(platform_name="win32") if existed else None
+        stopped = False
+        stopped_pid: int | None = None
         if existed:
+            stopped, stopped_pid = _stop_windows_managed_service(
+                host=existing_ep[0] if existing_ep else None,
+                port=existing_ep[1] if existing_ep else None,
+                allow_endpoint_fallback=True,
+            )
             launcher.unlink()
+        else:
+            # No installed launcher: ONLY stop a server if a managed service PID file explicitly
+            # proves it was launched as a managed service — NEVER touch an unrelated foreground CLI!
+            pid_info = read_server_pid_file(managed_only=True)
+            if pid_info is not None and pid_info.get("managed") is True:
+                stopped, stopped_pid = _stop_windows_managed_service(
+                    host=str(pid_info["host"]),
+                    port=int(pid_info["port"]),
+                    allow_endpoint_fallback=False,
+                )
+        stop_failed = stopped_pid is not None and not stopped
+        if stop_failed:
+            if existed:
+                print(
+                    f"[Agent Confluo] Removed Windows Startup launcher ({launcher}), "
+                    f"but failed to stop background server (pid={stopped_pid}).",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[Agent Confluo] Windows Startup launcher was not installed, "
+                    f"but failed to stop active background server (pid={stopped_pid}).",
+                    file=sys.stderr,
+                )
+            return 1
         if stopped and existed:
             print(
                 f"[Agent Confluo] Stopped background server (pid={stopped_pid}) and removed Windows Startup launcher ({launcher})."
@@ -1246,8 +1927,19 @@ def restart_service() -> int:
         themes_dir = cfg.get("themes_dir")
         extra_env = dict(cfg.get("extra_env") or {})
 
-        _stop_windows_managed_service(host=eff_host, port=eff_port)
-        _wait_port_released(eff_host, eff_port, attempts=20)
+        stopped, stopped_pid = _stop_windows_managed_service(
+            host=eff_host,
+            port=eff_port,
+            allow_endpoint_fallback=True,
+        )
+        released = _wait_port_released(eff_host, eff_port, attempts=20)
+        if (stopped_pid is not None and not stopped) or not released:
+            print(
+                f"[Agent Confluo] Failed to restart Windows background server: "
+                f"{eff_host}:{eff_port} is still occupied (existing server could not be stopped cleanly).",
+                file=sys.stderr,
+            )
+            return 1
 
         argv, wd = resolve_launch_command(
             host=eff_host,
@@ -1257,11 +1949,14 @@ def restart_service() -> int:
             platform_name="win32",
         )
         launcher.write_text(render_windows_vbs(argv, working_dir=wd, extra_env=extra_env), encoding="utf-8")
+        prev_pid_info = read_server_pid_file(host=eff_host, port=eff_port, managed_only=True)
+        launch_ts = time.time()
         creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             proc_env = dict(os.environ)
             proc_env.update(extra_env)
-            subprocess.Popen(
+            proc_env[MANAGED_SERVICE_ENV_KEY] = "1"
+            proc = subprocess.Popen(
                 argv,
                 cwd=wd,
                 env=proc_env,
@@ -1273,9 +1968,26 @@ def restart_service() -> int:
         except OSError as exc:
             print(f"[Agent Confluo] Failed to restart Windows background server: {exc}", file=sys.stderr)
             return 1
-        healthy = _wait_health(eff_host, eff_port)
         url = _format_url(eff_host, eff_port)
-        print(f"[Agent Confluo] Restarted Windows background server at {url} ({'LIVE' if healthy else 'starting...'}).")
+        exe_name = Path(argv[0]).name.lower() if argv else ""
+        is_wrapper = exe_name in ("wscript.exe", "cscript.exe", "wscript", "cscript")
+        verified_ok, _new_pid, fail_detail = _verify_windows_launched_service(
+            host=eff_host,
+            port=eff_port,
+            proc=proc,
+            old_pid=stopped_pid,
+            launch_ts=launch_ts,
+            prev_pid_info=prev_pid_info,
+            is_wrapper=is_wrapper,
+        )
+        if not verified_ok:
+            detail = f" ({fail_detail})" if fail_detail else ""
+            print(
+                f"[Agent Confluo] Failed to verify restarted Windows background server at {url}{detail}.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"[Agent Confluo] Restarted Windows background server at {url} (LIVE).")
         return 0
 
     print("[Agent Confluo] Run `confluo service uninstall` then `confluo service install` to restart on this OS.")

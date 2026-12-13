@@ -1084,17 +1084,29 @@ def run_self_update(*, check_only: bool = False, force: bool = False, no_restart
     if is_service_installed():
         if not no_restart:
             print("[Agent Confluo] Detected installed background service; restarting to load the new version…")
-            restart_service()
+            rc_restart = restart_service()
+            if isinstance(rc_restart, int) and rc_restart != 0:
+                print(
+                    f"[Agent Confluo] Warning: background service restart failed (exit {rc_restart}); "
+                    f"run `confluo service restart` to load v{after_ver}.",
+                    file=sys.stderr,
+                )
+                return rc_restart
         else:
             print(
                 f"[Agent Confluo] Background service was not restarted (--no-restart); "
                 f"run `confluo service restart` to load v{after_ver}."
             )
     else:
-        pid_info = read_server_pid_file()
         probe_candidates: list[tuple[str, int]] = []
-        if pid_info is not None:
-            probe_candidates.append((str(pid_info["host"]), int(pid_info["port"])))
+        for pid_info in (
+            read_server_pid_file(foreground_only=True),
+            read_server_pid_file(managed_only=True),
+        ):
+            if pid_info is not None:
+                ep = (str(pid_info["host"]), int(pid_info["port"]))
+                if ep not in probe_candidates:
+                    probe_candidates.append(ep)
         default_ep = (LOCAL_HEALTH_PROBE_HOST, LOCAL_HEALTH_PROBE_PORT)
         if default_ep not in probe_candidates:
             probe_candidates.append(default_ep)

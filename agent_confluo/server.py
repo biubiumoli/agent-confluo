@@ -23,6 +23,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .aggregator import build_live_snapshot, get_session_all_turns
+try:
+    from .aggregator import snapshot_cache_slot as _aggregator_snapshot_cache_slot
+except ImportError:
+    _aggregator_snapshot_cache_slot = None
 from .cache import TelemetryStore
 from .demo_data import build_demo_snapshot
 from .otlp_receiver import (
@@ -50,23 +54,46 @@ _ADDR_IN_USE_ERRNOS = frozenset(
 )
 _AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
+_MAX_CONTENT_LENGTH_DIGITS = 16
 _SNAPSHOT_CACHE_MAX = 96
 _PRIMARY_RANGES: tuple[str, ...] = ("7d", "1d", "today", "1h", "30d")
 _TURNS_CACHE_MAX = 48
 _TURNS_CACHE_MAX_BYTES = 24 * 1024 * 1024
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
+_ETAG_TOKEN_RE = re.compile(r'(?:^|,)\s*(\*|(?:W/)?"[^"]*")\s*(?=,|$)')
+
+
+def snapshot_cache_slot(rng: str, now_ts: float) -> Any:
+    """Return a hashable cache slot aligned to the exact snapshot time-bucket grid."""
+    if _aggregator_snapshot_cache_slot is not None:
+        return _aggregator_snapshot_cache_slot(rng, now_ts)
+    lt = time.localtime(now_ts)
+    if rng == "1h":
+        return (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_isdst)
+    return (lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min // 10, lt.tm_isdst)
+
+
+def _variant_etag(base_etag: str, *, gzipped: bool) -> str:
+    """Return encoding-specific strong ETag (`\"<hash>-gz\"` for gzip vs `\"<hash>\"` for identity)."""
+    if not gzipped or not base_etag:
+        return base_etag
+    if base_etag.startswith('"') and base_etag.endswith('"') and len(base_etag) >= 2:
+        return f'{base_etag[:-1]}-gz"'
+    return f"{base_etag}-gz"
 
 
 def _etag_matches(inm_header: str, etag: str) -> bool:
-    """Return True if an `If-None-Match` header matches `etag` (handles weak tags and lists)."""
+    """Return True if an `If-None-Match` header matches `etag` via RFC 9110 §13.1.2 weak comparison."""
     raw = (inm_header or "").strip()
     if not raw or not etag:
         return False
     if raw == "*":
         return True
     target = etag[2:] if etag.startswith("W/") else etag
-    for part in raw.split(","):
-        tok = part.strip()
+    for m in _ETAG_TOKEN_RE.finditer(raw):
+        tok = m.group(1)
+        if tok == "*":
+            return True
         if tok.startswith("W/"):
             tok = tok[2:]
         if tok == target:
@@ -98,7 +125,7 @@ def _accepts_gzip(accept_encoding: str) -> bool:
 
 
 def _pack_snapshot_entry(raw_bytes: bytes) -> tuple[bytes, bytes, str]:
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5, mtime=0)
     etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
     return raw_bytes, gz_bytes, etag
 
@@ -199,9 +226,12 @@ def _is_valid_host_header(host_headers: list[str], bound_port: int) -> bool:
     if host not in _LOOPBACK_HOSTS:
         return False
     if port_str is not None:
-        if not port_str.isdigit():
+        if not port_str.isascii() or not port_str.isdigit() or len(port_str) > _MAX_CONTENT_LENGTH_DIGITS:
             return False
-        return int(port_str) == bound_port
+        try:
+            return int(port_str) == bound_port
+        except (ValueError, OverflowError):
+            return False
     return bound_port == 80
 
 
@@ -329,10 +359,7 @@ class ConfluoContext:
         return read_theme_asset(roots, theme_id, rel_path)
 
     def get_html_etag(self) -> str:
-        """Return cached ETag for the served UI bundle without disk I/O after first load."""
-        with self._html_lock:
-            if self._html_etag:
-                return self._html_etag
+        """Return mtime/size-validated ETag for the served UI bundle so on-disk edits reflect immediately."""
         bundle = self.get_index_html_bundle()
         return bundle[1] if bundle is not None else ""
 
@@ -390,7 +417,7 @@ class ConfluoContext:
             return f"/assets/art/{fname}".encode("ascii")
 
         slim = _INLINE_ART_DATA_URI_RE.sub(_extract, raw)
-        slim_gz = gzip.compress(slim, compresslevel=5)
+        slim_gz = gzip.compress(slim, compresslevel=5, mtime=0)
         etag = f'"{hashlib.sha256(slim).hexdigest()[:16]}"'
         csp = _compute_html_csp(slim)
         with self._html_lock:
@@ -491,16 +518,22 @@ class ConfluoContext:
             self._warm_running = True
 
         def _warm_worker() -> None:
+            completed_cleanly = False
             try:
                 while True:
                     with self._warm_lock:
-                        pending = self._warm_pending
+                        if self._warm_pending is None or self.store is None:
+                            self._warm_running = False
+                            completed_cleanly = True
+                            return
+                        work_rev, work_ranges = self._warm_pending
                         self._warm_pending = None
-                    if pending is None or self.store is None:
-                        break
-                    work_rev, work_ranges = pending
                     for rng in work_ranges:
                         if self.store is None:
+                            with self._warm_lock:
+                                self._warm_pending = None
+                                self._warm_running = False
+                                completed_cleanly = True
                             return
                         cur_rev = (self.store.revision, self.store.meta_revision, self._quota_rev)
                         if cur_rev != work_rev:
@@ -521,8 +554,9 @@ class ConfluoContext:
                         except Exception:
                             continue
             finally:
-                with self._warm_lock:
-                    self._warm_running = False
+                if not completed_cleanly:
+                    with self._warm_lock:
+                        self._warm_running = False
 
         try:
             t = threading.Thread(target=_warm_worker, name="confluo-warm-ranges", daemon=True)
@@ -599,16 +633,14 @@ class ConfluoContext:
 
         self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
-        slot_sec = 60 if rng == "1h" else (120 if rng == "today" else (180 if rng == "1d" else 300))
-        if pf in self.store.platform_revisions:
-            rev_scope: tuple[Any, ...] = (pf, self.store.platform_revisions[pf], self.store.meta_revision)
-        else:
-            rev_scope = ("all", self.store.revision, self.store.meta_revision)
+        # Full snapshots always include global harnesses, sources, actDays, quotas, and meta.revision,
+        # so ALL platform scopes must key on global (revision, meta_revision).
+        rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
         qrev = self._quota_rev
         key = (
             rev_scope,
             qrev,
-            int(now // slot_sec),
+            snapshot_cache_slot(rng, now),
             rng,
             pf,
             client,
@@ -861,6 +893,95 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                 return False
             return True
 
+        def _validate_request_framing(self, *, allow_body: bool) -> int | None:
+            """Validate HTTP/1.1 framing strictly so keep-alive sockets can never desynchronize."""
+            te_headers = self.headers.get_all("Transfer-Encoding") or []
+            if te_headers:
+                self._send_json(
+                    {"error": "transfer_encoding_not_supported"},
+                    status=HTTPStatus.NOT_IMPLEMENTED,
+                    close_conn=True,
+                )
+                return None
+
+            cl_headers = self.headers.get_all("Content-Length") or []
+            clen = 0
+            if cl_headers:
+                parsed_lengths: list[int] = []
+                for hdr in cl_headers:
+                    for part in hdr.split(","):
+                        tok = part.strip()
+                        if (
+                            not tok
+                            or not tok.isascii()
+                            or not tok.isdigit()
+                            or len(tok) > _MAX_CONTENT_LENGTH_DIGITS
+                        ):
+                            self._send_json(
+                                {"error": "invalid_content_length"},
+                                status=HTTPStatus.BAD_REQUEST,
+                                close_conn=True,
+                            )
+                            return None
+                        try:
+                            parsed_lengths.append(int(tok))
+                        except (ValueError, OverflowError):
+                            self._send_json(
+                                {"error": "invalid_content_length"},
+                                status=HTTPStatus.BAD_REQUEST,
+                                close_conn=True,
+                            )
+                            return None
+                if not parsed_lengths or len(set(parsed_lengths)) != 1:
+                    self._send_json(
+                        {"error": "conflicting_content_length"},
+                        status=HTTPStatus.BAD_REQUEST,
+                        close_conn=True,
+                    )
+                    return None
+                clen = parsed_lengths[0]
+
+            if not allow_body and clen > 0:
+                self._send_json(
+                    {"error": "request_body_not_allowed"},
+                    status=HTTPStatus.BAD_REQUEST,
+                    close_conn=True,
+                )
+                return None
+            return clen
+
+        def _read_exact_body(self, clen: int, max_bytes: int) -> bytes | None:
+            """Read exact `clen` bytes bounded by `max_bytes`, closing connection on oversized or short reads."""
+            if clen < 0:
+                self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST, close_conn=True)
+                return None
+            if clen > max_bytes:
+                self._send_json(
+                    {"error": "payload_too_large"},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    close_conn=True,
+                )
+                return None
+            if clen == 0:
+                return b""
+            chunks: list[bytes] = []
+            remaining = clen
+            while remaining > 0:
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            if len(raw) < clen:
+                self._send_json(
+                    {"error": "incomplete_request_body"},
+                    status=HTTPStatus.BAD_REQUEST,
+                    close_conn=True,
+                )
+                return None
+            return raw
+
         def _send_bytes(
             self,
             body: bytes,
@@ -872,14 +993,19 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             csp: str | None = None,
             content_encoding: str | None = None,
             vary: str | None = None,
+            allow: str | None = None,
             close_conn: bool = False,
         ) -> None:
             try:
-                if close_conn or int(status) >= 400:
+                status_int = int(status)
+                is_no_body = status_int in (HTTPStatus.NOT_MODIFIED, HTTPStatus.NO_CONTENT)
+                if close_conn or status_int >= 400:
                     self.close_connection = True
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
+                # RFC 9110 §8.6: omit Content-Length on 304 Not Modified / 204 No Content
+                if not is_no_body:
+                    self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", cache_ctl)
                 if etag:
                     self.send_header("ETag", etag)
@@ -887,6 +1013,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Content-Encoding", content_encoding)
                 if vary:
                     self.send_header("Vary", vary)
+                if allow:
+                    self.send_header("Allow", allow)
                 self.send_header("Connection", "close" if self.close_connection else "keep-alive")
                 if not self.close_connection:
                     self.send_header("Keep-Alive", "timeout=15")
@@ -897,18 +1025,33 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     csp or "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
                 )
                 self.end_headers()
-                if body:
+                if body and not is_no_body and self.command != "HEAD":
                     self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
                 self.close_connection = True
                 return
 
-        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+        def _send_json(
+            self,
+            payload: dict[str, Any],
+            status: int = HTTPStatus.OK,
+            *,
+            allow: str | None = None,
+            close_conn: bool = False,
+        ) -> None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-            self._send_bytes(body, "application/json; charset=utf-8", status=status)
+            self._send_bytes(
+                body,
+                "application/json; charset=utf-8",
+                status=status,
+                allow=allow,
+                close_conn=close_conn,
+            )
 
-        def do_GET(self) -> None:  # noqa: N802
+        def _handle_get_or_head(self) -> None:
             try:
+                if self._validate_request_framing(allow_body=False) is None:
+                    return
                 if not self._check_host():
                     return
                 parsed = urlparse(self.path)
@@ -924,26 +1067,28 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             status=HTTPStatus.INTERNAL_SERVER_ERROR,
                         )
                         return
-                    raw_html, gz_html, etag, csp = bundle
+                    raw_html, gz_html, base_etag, csp = bundle
+                    use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+                    rep_etag = _variant_etag(base_etag, gzipped=use_gzip)
                     inm = (self.headers.get("If-None-Match") or "").strip()
-                    if _etag_matches(inm, etag):
+                    if _etag_matches(inm, rep_etag):
                         self._send_bytes(
                             b"",
                             "text/html; charset=utf-8",
                             status=HTTPStatus.NOT_MODIFIED,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             csp=csp,
                             vary="Accept-Encoding",
                         )
                         return
-                    if _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                    if use_gzip:
                         self._send_bytes(
                             gz_html,
                             "text/html; charset=utf-8",
                             status=HTTPStatus.OK,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             csp=csp,
                             content_encoding="gzip",
                             vary="Accept-Encoding",
@@ -954,7 +1099,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             "text/html; charset=utf-8",
                             status=HTTPStatus.OK,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             csp=csp,
                             vary="Accept-Encoding",
                         )
@@ -1057,33 +1202,44 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     mod = (qs.get("mod") or [""])[0] or None
                     mod_pf = (qs.get("mod_pf") or [""])[0] or None
                     want_turns = (qs.get("turns") or ["0"])[0] == "1"
-                    raw_body, gz_body, etag = ctx.get_snapshot_entry(
-                        rng=rng,
-                        pf=pf,
-                        client=client,
-                        mod=mod,
-                        mod_pf=mod_pf,
-                        include_turns=want_turns,
-                        blocking_sync=False,
-                    )
+                    try:
+                        raw_body, gz_body, base_etag = ctx.get_snapshot_entry(
+                            rng=rng,
+                            pf=pf,
+                            client=client,
+                            mod=mod,
+                            mod_pf=mod_pf,
+                            include_turns=want_turns,
+                            blocking_sync=False,
+                        )
+                    except RuntimeError as exc:
+                        if "snapshot_generation_conflict" in str(exc):
+                            self._send_json(
+                                {"ok": False, "error": "snapshot_busy_retry"},
+                                status=HTTPStatus.SERVICE_UNAVAILABLE,
+                            )
+                            return
+                        raise
+                    use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+                    rep_etag = _variant_etag(base_etag, gzipped=use_gzip)
                     inm = (self.headers.get("If-None-Match") or "").strip()
-                    if _etag_matches(inm, etag):
+                    if _etag_matches(inm, rep_etag):
                         self._send_bytes(
                             b"",
                             "application/json; charset=utf-8",
                             status=HTTPStatus.NOT_MODIFIED,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             vary="Accept-Encoding",
                         )
                         return
-                    if _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                    if use_gzip:
                         self._send_bytes(
                             gz_body,
                             "application/json; charset=utf-8",
                             status=HTTPStatus.OK,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             content_encoding="gzip",
                             vary="Accept-Encoding",
                         )
@@ -1093,7 +1249,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             "application/json; charset=utf-8",
                             status=HTTPStatus.OK,
                             cache_ctl="no-cache",
-                            etag=etag,
+                            etag=rep_etag,
                             vary="Accept-Encoding",
                         )
                     return
@@ -1107,7 +1263,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
                     if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
                         self._send_bytes(
-                            gzip.compress(body, compresslevel=5),
+                            gzip.compress(body, compresslevel=5, mtime=0),
                             "application/json; charset=utf-8",
                             content_encoding="gzip",
                             vary="Accept-Encoding",
@@ -1123,7 +1279,35 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             except Exception as exc:
                 self._send_json({"error": "internal_error", "detail": str(exc)[:160]}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
-        def _handle_otlp_post(self, path: str) -> None:
+        def do_GET(self) -> None:  # noqa: N802
+            self._handle_get_or_head()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._handle_get_or_head()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            try:
+                if self._validate_request_framing(allow_body=False) is None:
+                    return
+                if not self._check_host():
+                    return
+                self._send_json(
+                    {"error": "method_not_allowed"},
+                    status=HTTPStatus.METHOD_NOT_ALLOWED,
+                    allow="GET, HEAD, POST",
+                    close_conn=True,
+                )
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
+                return
+            except Exception as exc:
+                self._send_json(
+                    {"error": "internal_error", "detail": str(exc)[:160]},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    close_conn=True,
+                )
+
+        def _handle_otlp_post(self, path: str, clen: int) -> None:
             """Accept pure-local loopback OTLP/HTTP JSON telemetry (strictly blocks browser CSRF)."""
             # Reject any browser-originated request (Origin / Sec-Fetch-* headers)
             if (
@@ -1131,7 +1315,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                 or self.headers.get("Sec-Fetch-Site")
                 or self.headers.get("Sec-Fetch-Mode")
             ):
-                self._send_json({"error": "forbidden_browser_otlp"}, status=HTTPStatus.FORBIDDEN)
+                self._send_json({"error": "forbidden_browser_otlp"}, status=HTTPStatus.FORBIDDEN, close_conn=True)
                 return
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
@@ -1141,29 +1325,23 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         "hint": "Set OTEL_EXPORTER_OTLP_PROTOCOL=http/json for Agent Confluo local OTLP receiver",
                     },
                     status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    close_conn=True,
                 )
                 return
-            raw_clen = self.headers.get("Content-Length")
-            try:
-                clen = int(raw_clen) if raw_clen is not None else 0
-            except ValueError:
-                self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
+            raw_bytes = self._read_exact_body(clen, MAX_OTLP_RAW_BYTES)
+            if raw_bytes is None:
                 return
-            if clen < 0 or clen > MAX_OTLP_RAW_BYTES:
-                self._send_json({"error": "payload_too_large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                return
-            raw_bytes = self.rfile.read(clen) if clen > 0 else b"{}"
             if path in ("/v1/metrics", "/v1/traces"):
                 self._send_json({"partialSuccess": {}})
                 return
             try:
-                payload = decode_otlp_body(raw_bytes, self.headers.get("Content-Encoding") or "")
+                payload = decode_otlp_body(raw_bytes or b"{}", self.headers.get("Content-Encoding") or "")
             except ValueError as exc:
                 st = HTTPStatus.REQUEST_ENTITY_TOO_LARGE if "too_large" in str(exc) else HTTPStatus.BAD_REQUEST
-                self._send_json({"error": str(exc)}, status=st)
+                self._send_json({"error": str(exc)}, status=st, close_conn=True)
                 return
             except Exception:
-                self._send_json({"error": "invalid_otlp_json"}, status=HTTPStatus.BAD_REQUEST)
+                self._send_json({"error": "invalid_otlp_json"}, status=HTTPStatus.BAD_REQUEST, close_conn=True)
                 return
             if ctx.demo or ctx.store is None:
                 self._send_json({"partialSuccess": {}})
@@ -1175,40 +1353,36 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             try:
+                clen = self._validate_request_framing(allow_body=True)
+                if clen is None:
+                    return
                 if not self._check_host():
                     return
                 parsed = urlparse(self.path)
                 path = parsed.path
                 if path in ("/v1/logs", "/v1/metrics", "/v1/traces"):
-                    self._handle_otlp_post(path)
+                    self._handle_otlp_post(path, clen)
                     return
                 if not self._check_csrf():
                     return
 
-                raw_clen = self.headers.get("Content-Length")
-                clen = 0
-                if raw_clen is not None:
-                    try:
-                        clen = int(raw_clen)
-                    except ValueError:
-                        self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    if clen < 0:
-                        self._send_json({"error": "invalid_content_length"}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    if clen > _MAX_POST_BYTES:
-                        self._send_json({"error": "payload_too_large"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                        return
+                raw_body = self._read_exact_body(clen, _MAX_POST_BYTES)
+                if raw_body is None:
+                    return
 
                 body_obj: dict[str, Any] = {}
-                if clen > 0:
+                if raw_body:
                     try:
-                        decoded = json.loads(self.rfile.read(clen).decode("utf-8"))
+                        decoded = json.loads(raw_body.decode("utf-8"))
                     except Exception:
-                        self._send_json({"error": "invalid_json"}, status=HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "invalid_json"}, status=HTTPStatus.BAD_REQUEST, close_conn=True)
                         return
                     if not isinstance(decoded, dict):
-                        self._send_json({"error": "json_body_must_be_object"}, status=HTTPStatus.BAD_REQUEST)
+                        self._send_json(
+                            {"error": "json_body_must_be_object"},
+                            status=HTTPStatus.BAD_REQUEST,
+                            close_conn=True,
+                        )
                         return
                     body_obj = decoded
 

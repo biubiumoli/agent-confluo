@@ -10,6 +10,7 @@ import hashlib
 import math
 import sqlite3
 import statistics
+import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
@@ -18,7 +19,7 @@ from operator import itemgetter
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .cache import TelemetryStore
+from .cache import _META_DB_GEN, TelemetryStore
 from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
 from .parsers import (
     build_codex_quota_column,
@@ -34,6 +35,8 @@ except Exception:
     _PT_ZONE = None
 
 _ITEM0 = itemgetter(0)
+_MOD_FIT_CACHE_LOCK = threading.RLock()
+_MISSING = object()
 
 # Projected SQLite column lists for build_live_snapshot() (zero LEFT JOIN, zero unused columns)
 _CALL_COLS_SLIM = (
@@ -44,6 +47,13 @@ _CALL_COLS_SLIM = (
     "turn_index, retry_count, decode_sec"
 )
 _CALL_COLS_FULL = _CALL_COLS_SLIM + ", cmd, thinking_sec"
+_TURNS_VER_COLS_C = (
+    "c.turn_index, c.ts, c.model_display, c.client, "
+    "c.uncached_input, c.cache_read, c.cache_write, c.output_tokens, c.reasoning_tokens, "
+    "c.total_input, c.total_tokens, c.cost_usd, c.saved_usd, "
+    "c.duration_sec, c.ttft_sec, c.decode_sec, c.tool_sec, c.gap_sec, "
+    "c.has_native_timing, c.is_error, c.is_retry, c.is_compaction, c.retry_count"
+)
 
 # Fixed tuple indices for enriched call tuples inside build_live_snapshot()
 _I_PF = 0
@@ -122,6 +132,71 @@ def _local_midnight(d: date) -> datetime:
     return datetime(d.year, d.month, d.day).astimezone()
 
 
+def snapshot_cache_slot(rng: str, now_ts: float | None = None) -> int:
+    """Return a cache-slot integer aligned to chart bucket boundaries and local midnight rollovers."""
+    now = time.time() if now_ts is None else float(now_ts)
+    if rng == "1h":
+        return int(now // 60)
+    slot_10m = int(now // 600)
+    if rng == "1d":
+        return slot_10m
+    # `today`, `7d`, `30d` (and fallback) anchor to local midnight; mix in local day ordinal
+    # so midnight rollover invalidates immediately without colliding across days.
+    day_ord = _local_dt(now).date().toordinal()
+    return (day_ord << 32) | (slot_10m & 0xFFFFFFFF)
+
+
+def _read_store_generation(store: TelemetryStore) -> tuple[int, int]:
+    """Read `(revision, meta_revision)` atomically when supported by `store`."""
+    gen_fn = getattr(store, "get_snapshot_generation", None)
+    if callable(gen_fn):
+        gen = gen_fn()
+        if isinstance(gen, tuple) and len(gen) >= 2:
+            return int(gen[0]), int(gen[1])
+        if isinstance(gen, tuple) and len(gen) == 1:
+            return int(gen[0]), int(getattr(store, "meta_revision", 0))
+    return int(getattr(store, "revision", 0)), int(getattr(store, "meta_revision", 0))
+
+
+def _read_store_state(store: TelemetryStore) -> tuple[int, int, int]:
+    """Read `(revision, meta_revision, committed_db_gen)` atomically when supported by `store`."""
+    state_fn = getattr(store, "get_snapshot_state", None)
+    if callable(state_fn):
+        st = state_fn()
+        if isinstance(st, tuple) and len(st) >= 3:
+            return int(st[0]), int(st[1]), int(st[2])
+    rev, meta_rev = _read_store_generation(store)
+    db_gen_fn = getattr(store, "get_committed_db_gen", None)
+    if callable(db_gen_fn):
+        db_gen = int(db_gen_fn())
+    else:
+        db_gen = int(getattr(store, "_last_db_gen", 0))
+    return rev, meta_rev, db_gen
+
+
+def _put_cached_annual_activity_safe(
+    store: TelemetryStore,
+    cache_key: tuple[Any, ...],
+    result: tuple[list[dict[str, Any]], list[dict[str, Any]], bool],
+    *,
+    expected_rev: int,
+    expected_db_gen: int | None = None,
+) -> None:
+    """Write annual activity cache passing `expected_rev`/`expected_db_gen` when supported by `store`."""
+    try:
+        store.put_cached_annual_activity(
+            cache_key,
+            result,
+            expected_rev=expected_rev,
+            expected_db_gen=expected_db_gen,
+        )
+    except TypeError:
+        try:
+            store.put_cached_annual_activity(cache_key, result, expected_rev=expected_rev)
+        except TypeError:
+            store.put_cached_annual_activity(cache_key, result)
+
+
 def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float], list[str]]:
     """Build exact DST-aware bucket boundaries `[start_ts, end_ts]` and labels in local time."""
     now_dt = _local_dt(now_ts)
@@ -142,7 +217,7 @@ def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float]
         floored_min = (now_dt.minute // 10) * 10
         end_dt = now_dt.replace(minute=floored_min, second=0, microsecond=0) + timedelta(minutes=10)
         end_ts = end_dt.timestamp()
-        today_nb = max(1, min(144, int(round((end_ts - start_ts) / 600.0))))
+        today_nb = max(1, math.ceil((end_ts - start_ts) / 600.0))
         starts = [start_ts + i * 600.0 for i in range(today_nb)]
         labels = [f"{t.tm_hour:02d}:{t.tm_min:02d}" for t in (_lt(s) for s in starts)]
         return start_ts, end_ts, starts, labels
@@ -667,11 +742,17 @@ def _build_annual_activity(
     now_ts: float,
     *,
     con: sqlite3.Connection | None = None,
+    pinned_rev: int | None = None,
+    pinned_db_gen: int | None = None,
+    defer_cache_put: list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Build real 52-week Sunday-aligned annual token heatmap ending strictly on today (zero future dates)."""
     today = _local_dt(now_ts).date()
+    cur_rev, _, cur_db_gen = _read_store_state(store)
+    rev_use = int(pinned_rev) if pinned_rev is not None else cur_rev
+    db_gen_use = int(pinned_db_gen) if pinned_db_gen is not None else cur_db_gen
     cache_key: tuple[Any, ...] = (
-        store.revision,
+        rev_use,
         client_filter,
         today.isoformat(),
         store.codex_hist_file_sig() if client_filter != "t3" else (),
@@ -772,7 +853,18 @@ def _build_annual_activity(
     if len(month_cols) > 12:
         month_cols = month_cols[-12:]
     result = (act_days, month_cols, has_pruned_history)
-    store.put_cached_annual_activity(cache_key, result)
+    if defer_cache_put is not None:
+        defer_cache_put.append((cache_key, result))
+    else:
+        after_rev, _, after_db_gen = _read_store_state(store)
+        if after_rev == rev_use and after_db_gen == db_gen_use:
+            _put_cached_annual_activity_safe(
+                store,
+                cache_key,
+                result,
+                expected_rev=rev_use,
+                expected_db_gen=db_gen_use,
+            )
     return result
 
 
@@ -935,6 +1027,9 @@ def _build_turn_list(
         turns_out.append(
             {
                 "n": int(r["turn_index"]),
+                "ts": round(turn_ts, 3),
+                "model": str(r.get("model_display") or ""),
+                "client": str(r.get("client") or "native"),
                 "ageH": round(max(0.0, (now - turn_ts) / 3600.0), 2),
                 "tsStr": ts_str,
                 "tsFull": ts_full,
@@ -982,7 +1077,9 @@ def get_session_all_turns(
     now = time.time() if now_ts is None else now_ts
     con = store._connect(readonly=True)
     fit_map: dict[tuple[str, str], dict[str, Any] | None] = {}
+    eff_fit_lock = fit_lock if fit_lock is not None else _MOD_FIT_CACHE_LOCK
     try:
+        con.execute("BEGIN")
         rows_raw = con.execute(
             "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
             (platform, session_id),
@@ -999,13 +1096,10 @@ def get_session_all_turns(
                 fk = (platform, md, fit_bucket)
                 hit = False
                 if fit_cache is not None:
-                    if fit_lock is not None:
-                        with fit_lock:
-                            if fk in fit_cache:
-                                mfit = fit_cache[fk]
-                                hit = True
-                    elif fk in fit_cache:
-                        mfit = fit_cache[fk]
+                    with eff_fit_lock:
+                        cached_mfit = fit_cache.get(fk, _MISSING)
+                    if cached_mfit is not _MISSING:
+                        mfit = cached_mfit
                         hit = True
                 if not hit:
                     ref_raw = con.execute(
@@ -1026,12 +1120,7 @@ def get_session_all_turns(
                             mfit = cand
                             break
                     if fit_cache is not None:
-                        if fit_lock is not None:
-                            with fit_lock:
-                                if len(fit_cache) >= 128:
-                                    fit_cache.clear()
-                                fit_cache[fk] = mfit
-                        else:
+                        with eff_fit_lock:
                             if len(fit_cache) >= 128:
                                 fit_cache.clear()
                             fit_cache[fk] = mfit
@@ -1042,6 +1131,7 @@ def get_session_all_turns(
 
     now_year = time.localtime(now).tm_year
     turns, _ = _build_turn_list(rows, now, fit_map=fit_map, now_year=now_year)
+    turns_ver = _compute_turns_ver_from_dicts(rows)
     gap_bins = _build_session_gap_bins(rows)
     first_ts = float(rows[0]["ts"]) if rows else 0.0
     last_ts = float(rows[-1]["ts"]) if rows else 0.0
@@ -1051,6 +1141,8 @@ def get_session_all_turns(
         "ok": True,
         "pf": platform,
         "rawId": session_id,
+        "turnsVer": turns_ver,
+        "calls": len(turns),
         "totalTurns": len(turns),
         "startedTs": first_ts,
         "lastTs": last_ts,
@@ -1919,6 +2011,174 @@ def _fetch_scoped_bounds(
     return bounds
 
 
+def _format_turn_ver_line(
+    turn_index: Any,
+    ts: Any,
+    model_display: Any,
+    client: Any,
+    uncached_input: Any,
+    cache_read: Any,
+    cache_write: Any,
+    output_tokens: Any,
+    reasoning_tokens: Any,
+    total_input: Any,
+    total_tokens: Any,
+    cost_usd: Any,
+    saved_usd: Any,
+    duration_sec: Any,
+    ttft_sec: Any,
+    decode_sec: Any,
+    tool_sec: Any,
+    gap_sec: Any,
+    has_native_timing: Any,
+    is_error: Any,
+    is_retry: Any,
+    is_compaction: Any,
+    retry_count: Any,
+) -> tuple[float, int, str]:
+    """Format a single call row into a canonical sort-keyed line for `turnsVer` hashing."""
+    ts_f = round(float(ts or 0.0), 3)
+    tidx_i = int(turn_index or 0)
+    line = (
+        f"{tidx_i}|{ts_f:.3f}|{model_display or ''}|{client or 'native'}|"
+        f"{int(uncached_input or 0)}|{int(cache_read or 0)}|{int(cache_write or 0)}|"
+        f"{int(output_tokens or 0)}|{int(reasoning_tokens or 0)}|"
+        f"{int(total_input or 0)}|{int(total_tokens or 0)}|"
+        f"{float(cost_usd or 0.0):.5f}|{float(saved_usd or 0.0):.5f}|"
+        f"{'' if duration_sec is None else f'{float(duration_sec):.3f}'}|"
+        f"{'' if ttft_sec is None else f'{float(ttft_sec):.3f}'}|"
+        f"{'' if decode_sec is None else f'{float(decode_sec):.3f}'}|"
+        f"{float(tool_sec or 0.0):.2f}|{float(gap_sec or 0.0):.1f}|"
+        f"{int(bool(has_native_timing))}|{int(bool(is_error))}|{int(bool(is_retry))}|"
+        f"{int(bool(is_compaction))}|{int(retry_count or 0)}\n"
+    )
+    return (ts_f, tidx_i, line)
+
+
+def _digest_turn_ver_entries(entries: list[tuple[float, int, str]]) -> str:
+    """Compute a deterministic 12-char SHA-256 fingerprint over a session's full canonical turns."""
+    h = hashlib.sha256()
+    n = len(entries)
+    if n == 0:
+        h.update(b"v2|0\n")
+        return h.hexdigest()[:12]
+    is_sorted = True
+    prev = entries[0]
+    for i in range(1, n):
+        cur = entries[i]
+        if cur < prev:
+            is_sorted = False
+            break
+        prev = cur
+    if not is_sorted:
+        entries = sorted(entries)
+    h.update(f"v2|{n}|{entries[0][0]:.3f}|{entries[-1][0]:.3f}\n".encode("ascii"))
+    h.update("".join(e[2] for e in entries).encode("utf-8", errors="replace"))
+    return h.hexdigest()[:12]
+
+
+def _compute_turns_ver_from_enriched(rows: list[tuple[Any, ...]]) -> str:
+    """Canonical `turnsVer` digest over enriched call tuples (complete session rows)."""
+    if not rows:
+        return _digest_turn_ver_entries([])
+    entries = [
+        _format_turn_ver_line(
+            r[_I_TIDX],
+            r[_I_TS],
+            r[_I_MODEL],
+            r[_I_CLIENT],
+            r[_I_UNC],
+            r[_I_CR],
+            r[_I_CW],
+            r[_I_OUT],
+            r[_I_REAS],
+            r[_I_TIN],
+            r[_I_TTOK],
+            r[_I_COST],
+            r[_I_SAVED],
+            r[_I_DUR],
+            r[_I_TTFT],
+            r[_I_DEC],
+            r[_I_TOOL],
+            r[_I_GAP],
+            r[_I_NATIVE],
+            r[_I_ERR],
+            r[_I_RETRY],
+            r[_I_COMP],
+            r[_I_RCNT],
+        )
+        for r in rows
+    ]
+    return _digest_turn_ver_entries(entries)
+
+
+def _compute_turns_ver_from_dicts(rows: list[dict[str, Any]]) -> str:
+    """Canonical `turnsVer` digest over dict rows (used by `get_session_all_turns`)."""
+    if not rows:
+        return _digest_turn_ver_entries([])
+    entries = [
+        _format_turn_ver_line(
+            r.get("turn_index"),
+            r.get("ts"),
+            r.get("model_display"),
+            r.get("client"),
+            r.get("uncached_input"),
+            r.get("cache_read"),
+            r.get("cache_write"),
+            r.get("output_tokens"),
+            r.get("reasoning_tokens"),
+            r.get("total_input"),
+            r.get("total_tokens"),
+            r.get("cost_usd"),
+            r.get("saved_usd"),
+            r.get("duration_sec"),
+            r.get("ttft_sec"),
+            r.get("decode_sec"),
+            r.get("tool_sec"),
+            r.get("gap_sec"),
+            r.get("has_native_timing"),
+            r.get("is_error"),
+            r.get("is_retry"),
+            r.get("is_compaction"),
+            r.get("retry_count"),
+        )
+        for r in rows
+    ]
+    return _digest_turn_ver_entries(entries)
+
+
+def _fetch_canonical_turns_ver(
+    con: sqlite3.Connection,
+    keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], str]:
+    """Compute canonical `turnsVer` directly from SQLite for cross-boundary or filtered sessions."""
+    if not keys:
+        return {}
+    out: dict[tuple[str, str], str] = {}
+    for off in range(0, len(keys), 200):
+        chunk = keys[off : off + 200]
+        vals_sql = ",".join("(?,?)" for _ in chunk)
+        params: list[Any] = []
+        for pf_v, sid_v in chunk:
+            params.append(pf_v)
+            params.append(sid_v)
+        q = (
+            f"WITH _k(pf, sid) AS (VALUES {vals_sql}) "
+            f"SELECT c.platform, c.session_id, {_TURNS_VER_COLS_C} "
+            f"FROM _k JOIN calls c ON c.platform = _k.pf AND c.session_id = _k.sid "
+            f"ORDER BY c.platform, c.session_id, c.ts ASC, c.turn_index ASC"
+        )
+        by_key: dict[tuple[str, str], list[tuple[float, int, str]]] = defaultdict(list)
+        for row in con.execute(q, params).fetchall():
+            by_key[(row[0], row[1])].append(_format_turn_ver_line(*row[2:]))
+        for bk in chunk:
+            out[bk] = _digest_turn_ver_entries(by_key.get(bk, []))
+    return out
+
+
+_compute_turns_ver = _compute_turns_ver_from_enriched
+
+
 def build_live_snapshot(
     store: TelemetryStore,
     *,
@@ -1935,25 +2195,121 @@ def build_live_snapshot(
     """Compute a complete, 100% reconciled live snapshot for the frontend."""
     if rng not in RANGE_CONFIGS:
         rng = "7d"
+    if pf != "all" and pf not in HARNESS_BY_ID:
+        pf = "all"
     if client not in ("all", "native", "t3"):
         client = "all"
+    mod = mod or None
+    mod_pf = mod_pf or None
+    if mod:
+        if pf != "all":
+            mod_pf = pf
+    else:
+        mod_pf = None
+
     now = time.time() if now_ts is None else now_ts
     now_year = time.localtime(now).tm_year
     cfg = RANGE_CONFIGS[rng]
-
     start_ts, end_ts, b_starts, b_labels = _build_time_grid(rng, now)
-    nb = len(b_labels)
 
-    # Hold one single read-only SQLite snapshot transaction across source summary,
-    # calls/sessions, annual activity, and Codex rate_limits for zero torn reads!
+    # Pin store state `(revision, meta_revision, committed_db_gen)` across the single SQLite read
+    # transaction AND verify against persisted `__meta__:db_generation` inside the same read snapshot.
+    # If a concurrent sync committed to SQLite before publishing memory revision or published mid-read,
+    # never write to caches and retry up to 3 attempts; raise a retryable conflict if still inconsistent.
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        pinned_rev, pinned_meta_rev, pinned_db_gen = _read_store_state(store)
+        snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx = _build_live_snapshot_attempt(
+            store,
+            rng=rng,
+            pf=pf,
+            client=client,
+            mod=mod,
+            mod_pf=mod_pf,
+            now=now,
+            now_year=now_year,
+            cfg=cfg,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            b_starts=b_starts,
+            b_labels=b_labels,
+            include_turns=include_turns,
+            quota_rev=quota_rev,
+            pinned_rev=pinned_rev,
+            pinned_meta_rev=pinned_meta_rev,
+            pinned_db_gen=pinned_db_gen,
+            mod_fit_cache=mod_fit_cache,
+        )
+        rev_after, meta_rev_after, db_gen_after = _read_store_state(store)
+        if (
+            (pinned_rev, pinned_meta_rev, pinned_db_gen) == (rev_after, meta_rev_after, db_gen_after)
+            and db_gen_in_tx == pinned_db_gen
+        ):
+            for ann_key, ann_val in pending_ann_put:
+                _put_cached_annual_activity_safe(
+                    store,
+                    ann_key,
+                    ann_val,
+                    expected_rev=pinned_rev,
+                    expected_db_gen=pinned_db_gen,
+                )
+            if mod_fit_cache is not None and pending_fit_writes:
+                with _MOD_FIT_CACHE_LOCK:
+                    if len(mod_fit_cache) + len(pending_fit_writes) >= 512:
+                        mod_fit_cache.clear()
+                    mod_fit_cache.update(pending_fit_writes)
+            return snapshot
+        if attempt + 1 < max_attempts and db_gen_in_tx != db_gen_after:
+            time.sleep(0.005)
+    raise RuntimeError("snapshot_generation_conflict")
+
+
+def _build_live_snapshot_attempt(
+    store: TelemetryStore,
+    *,
+    rng: str,
+    pf: str,
+    client: str,
+    mod: str | None,
+    mod_pf: str | None,
+    now: float,
+    now_year: int,
+    cfg: dict[str, Any],
+    start_ts: float,
+    end_ts: float,
+    b_starts: list[float],
+    b_labels: list[str],
+    include_turns: bool,
+    quota_rev: int,
+    pinned_rev: int,
+    pinned_meta_rev: int,
+    pinned_db_gen: int,
+    mod_fit_cache: dict[tuple[Any, ...], Any] | None,
+) -> tuple[
+    dict[str, Any],
+    list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]],
+    dict[tuple[Any, ...], Any],
+    int,
+]:
+    """Execute one generation-pinned SQLite read transaction for `build_live_snapshot`."""
+    nb = len(b_labels)
+    pending_ann_put: list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]] = []
+    pending_fit_writes: dict[tuple[Any, ...], Any] = {}
+
+    # Hold one single read-only SQLite snapshot transaction across db_generation check,
+    # source summary, calls/sessions, annual activity, and Codex rate_limits for zero torn reads!
     con = store._connect(readonly=True)
     try:
         con.execute("BEGIN")
+        row_gen = con.execute(
+            "SELECT mtime_ns FROM indexed_files WHERE file_path = ?",
+            (_META_DB_GEN,),
+        ).fetchone()
+        db_gen_in_tx = int(row_gen[0]) if row_gen is not None else 0
+        if db_gen_in_tx != pinned_db_gen:
+            return {}, pending_ann_put, pending_fit_writes, db_gen_in_tx
+
         installed, sources = store.get_source_summary(con=con)
-        if pf != "all" and not installed.get(pf):
-            pf = "all"
-        if not installed.get("T3"):
-            client = "all"
 
         prev_factory = con.row_factory
         con.row_factory = None
@@ -1978,19 +2334,6 @@ def build_live_snapshot(
 
             cli_rows = all_rows
             pf_cli_rows = cli_rows if pf == "all" else [r for r in cli_rows if r[_I_PF] == pf]
-            if mod:
-                avail_models = {r[_I_MODEL] for r in pf_cli_rows}
-                if mod not in avail_models:
-                    mod = None
-                    mod_pf = None
-                elif pf != "all":
-                    mod_pf = pf
-                elif mod_pf:
-                    if not any(r[_I_PF] == mod_pf and r[_I_MODEL] == mod for r in pf_cli_rows):
-                        mod_pf = None
-            else:
-                mod_pf = None
-
             if not mod and not mod_pf:
                 scoped_rows = pf_cli_rows
             else:
@@ -2000,8 +2343,9 @@ def build_live_snapshot(
                     if (not mod or r[_I_MODEL] == mod) and (not mod_pf or r[_I_PF] == mod_pf)
                 ]
 
-            # Pre-compute per-model Theil-Sen regression estimates ONLY for models with non-native timing,
-            # reusing caller's revision-scoped `mod_fit_cache` across ranges to eliminate repeated 30d scans!
+            # Pre-compute per-model Theil-Sen regression estimates ONLY for models with non-native timing.
+            # ALWAYS attempt the current window's own in-window fit first (never contaminate across ranges!);
+            # share `mod_fit_cache` strictly for exact-scope hits and the expensive 30-day SQL fallback.
             local_fit_map: dict[tuple[str, str], dict[str, Any] | None] = {}
             rolling_fit_pool: dict[tuple[str, str], tuple[list[float], list[tuple[int, float]]]] = {}
             fallback_fit_keys: set[tuple[str, str]] = set()
@@ -2013,6 +2357,8 @@ def build_live_snapshot(
                 if not r[_I_NATIVE]:
                     has_non_native_by_key[mk] = True
 
+            scope_slot = snapshot_cache_slot(rng, now)
+            fb_bucket = snapshot_cache_slot("1d", now)
             missing_fit_keys: list[tuple[str, str]] = []
             for key, mrows in all_mod_groups_for_fit.items():
                 if not has_non_native_by_key.get(key, False):
@@ -2033,34 +2379,69 @@ def build_live_snapshot(
                 if ts_arr:
                     rolling_fit_pool[key] = (ts_arr, pts_arr)
 
-                shared_key: tuple[Any, ...] = key if client == "all" else (key[0], key[1], client)
-                if mod_fit_cache is not None and shared_key in mod_fit_cache:
-                    local_fit_map[key] = mod_fit_cache[shared_key]
-                    fallback_fit_keys.add(key)
-                    continue
-
-                fit = _estimate_ttft_otps_pts(pts_arr)
-                if fit is not None:
-                    fit["horizon"] = rng
-                    local_fit_map[key] = fit
+                scope_key: tuple[Any, ...] = (
+                    "scope",
+                    pinned_rev,
+                    pinned_meta_rev,
+                    pinned_db_gen,
+                    rng,
+                    scope_slot,
+                    client,
+                    key[0],
+                    key[1],
+                )
+                cached_scope: Any = _MISSING
+                if mod_fit_cache is not None:
+                    with _MOD_FIT_CACHE_LOCK:
+                        cached_scope = mod_fit_cache.get(scope_key, _MISSING)
+                if cached_scope is not _MISSING:
+                    fit = cached_scope
+                else:
+                    fit = _estimate_ttft_otps_pts(pts_arr)
+                    if fit is not None:
+                        fit["horizon"] = rng
                     if mod_fit_cache is not None:
-                        mod_fit_cache[shared_key] = fit
+                        pending_fit_writes[scope_key] = fit
+
+                if fit is not None:
+                    local_fit_map[key] = fit
                 else:
                     local_fit_map[key] = None
                     if rng in ("1h", "today", "1d", "7d"):
                         missing_fit_keys.append(key)
-                    elif mod_fit_cache is not None:
-                        mod_fit_cache[shared_key] = None
 
             if missing_fit_keys:
-                cut30 = now - 30 * 86400
+                fb_start_ts = fb_bucket * 600.0
+                fb_end_ts = fb_start_ts + 600.0
+                fb_cut30 = fb_start_ts - 30 * 86400.0
                 for mpf, mdisp in missing_fit_keys:
+                    fb_key: tuple[Any, ...] = (
+                        "fallback30d",
+                        pinned_rev,
+                        pinned_meta_rev,
+                        pinned_db_gen,
+                        client,
+                        mpf,
+                        mdisp,
+                        fb_bucket,
+                    )
+                    cached_fb: Any = _MISSING
+                    if mod_fit_cache is not None:
+                        with _MOD_FIT_CACHE_LOCK:
+                            cached_fb = mod_fit_cache.get(fb_key, _MISSING)
+                    if cached_fb is not _MISSING and isinstance(cached_fb, tuple) and len(cached_fb) == 3:
+                        ref_ts, ref_pts, casc_fit = cached_fb
+                        if ref_ts:
+                            rolling_fit_pool[(mpf, mdisp)] = (ref_ts, ref_pts)
+                        local_fit_map[(mpf, mdisp)] = casc_fit
+                        continue
+
                     ref_sql = (
                         "SELECT ts, output_tokens, duration_sec FROM calls "
                         "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
                         "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0"
                     )
-                    ref_params: list[Any] = [mpf, mdisp, cut30, end_ts]
+                    ref_params: list[Any] = [mpf, mdisp, fb_cut30, fb_end_ts]
                     if client in ("native", "t3"):
                         ref_sql += " AND client = ?"
                         ref_params.append(client)
@@ -2075,7 +2456,7 @@ def build_live_snapshot(
                         rolling_fit_pool[(mpf, mdisp)] = (ref_ts, ref_pts)
                     casc_fit: dict[str, Any] | None = None
                     for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
-                        lo_h = bisect_left(ref_ts, now - horizon_sec)
+                        lo_h = bisect_left(ref_ts, fb_start_ts - horizon_sec)
                         cand = _estimate_ttft_otps_pts(ref_pts[lo_h:])
                         if cand is not None:
                             cand["horizon"] = h_lbl
@@ -2083,8 +2464,7 @@ def build_live_snapshot(
                             break
                     local_fit_map[(mpf, mdisp)] = casc_fit
                     if mod_fit_cache is not None:
-                        skey_c: tuple[Any, ...] = (mpf, mdisp) if client == "all" else (mpf, mdisp, client)
-                        mod_fit_cache[skey_c] = casc_fit
+                        pending_fit_writes[fb_key] = (ref_ts, ref_pts, casc_fit)
 
             # 1. KPI Summary (strictly from scoped_rows in ONE fused pass!)
             km = _compute_group_metrics_t(
@@ -2488,7 +2868,7 @@ def build_live_snapshot(
                 eff_step = 1 if nb <= 6 else (3 if nb <= 18 else (6 if nb <= 48 else (12 if nb <= 96 else 24)))
                 eff_bar_group = 1 if nb <= 18 else (3 if nb <= 48 else 6)
                 eff_unit_note = f"每 10 分钟 · {nb} 点"
-                eff_sp_nb = max(1, min(24, math.ceil(nb / 6)))
+                eff_sp_nb = max(1, math.ceil(nb / 6))
                 eff_sp_unit = f"逐小时 · {eff_sp_nb} 点"
             else:
                 eff_step = cfg["step"]
@@ -2898,6 +3278,38 @@ def build_live_snapshot(
                         con, cross_root_keys, client=client, mod=mod
                     )
 
+                # Compute canonical `turnsVer` for every active parent & child session over its
+                # complete unfiltered DB turns so `build_live_snapshot` (include_turns=False/True)
+                # and `get_session_all_turns()` produce bit-for-bit identical digests.
+                in_mem_all_by_key: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+                for r in all_rows:
+                    rk_all = (r[_I_PF], r[_I_SID])
+                    if rk_all in active_bound_keys_set:
+                        in_mem_all_by_key[rk_all].append(r)
+
+                canonical_turns_ver: dict[tuple[str, str], str] = {}
+                missing_ver_keys: list[tuple[str, str]] = []
+                can_reuse_fetched_full = include_turns and client == "all" and not mod
+                for bk in active_bound_keys_set:
+                    sb = sess_bounds.get(bk)
+                    total_cnt = sb[2] if sb is not None else 0
+                    if total_cnt == 0:
+                        canonical_turns_ver[bk] = _compute_turns_ver_from_enriched([])
+                        continue
+                    mem_rows = in_mem_all_by_key.get(bk)
+                    if mem_rows is not None and len(mem_rows) == total_cnt:
+                        canonical_turns_ver[bk] = _compute_turns_ver_from_enriched(mem_rows)
+                        continue
+                    if can_reuse_fetched_full:
+                        full_rows = fetched_main_full.get(bk)
+                        if full_rows is not None and len(full_rows) == total_cnt:
+                            canonical_turns_ver[bk] = _compute_turns_ver_from_enriched(full_rows)
+                            continue
+                    missing_ver_keys.append(bk)
+
+                if missing_ver_keys:
+                    canonical_turns_ver.update(_fetch_canonical_turns_ver(con, missing_ver_keys))
+
                 for spf, root_sid in ranked_roots:
                     member_map = root_groups[(spf, root_sid)]
                     root_meta = all_sess_meta.get((spf, root_sid), {})
@@ -2959,10 +3371,12 @@ def build_live_snapshot(
                         c_title = str(c_meta.get("title") or f"{c_role} {csid[:8]}")
                         c_st_at, c_st_full = _fmt_short_and_full_dt(c_first_ts, now_year)
                         c_la_at, c_la_full = _fmt_short_and_full_dt(c_last_ts, now_year)
+                        c_turns_ver = canonical_turns_ver[(spf, csid)]
                         children_out.append(
                             {
                                 "id": _dom_id(f"{spf[:3].lower()}-c", csid),
                                 "rawId": csid,
+                                "turnsVer": c_turns_ver,
                                 "title": c_title,
                                 "role": c_role,
                                 "pf": spf,
@@ -3140,10 +3554,12 @@ def build_live_snapshot(
 
                     s_st_at, s_st_full = _fmt_short_and_full_dt(first_ts, now_year)
                     s_la_at, s_la_full = _fmt_short_and_full_dt(last_ts, now_year)
+                    s_turns_ver = canonical_turns_ver[(spf, root_sid)]
                     sessions_out.append(
                         {
                             "id": _dom_id(spf[:3].lower(), root_sid),
                             "rawId": root_sid,
+                            "turnsVer": s_turns_ver,
                             "ageHours": age_h,
                             "when": format_relative_age(last_ts, now),
                             "startedTs": first_ts,
@@ -3204,18 +3620,28 @@ def build_live_snapshot(
             con.row_factory = prev_factory
 
         # 7. Annual 52-week Heatmap + Quotas (reusing the same read-only snapshot transaction!)
-        act_days, month_cols, has_pruned_history = _build_annual_activity(store, client, now, con=con)
+        act_days, month_cols, has_pruned_history = _build_annual_activity(
+            store,
+            client,
+            now,
+            con=con,
+            pinned_rev=pinned_rev,
+            pinned_db_gen=pinned_db_gen,
+            defer_cache_put=pending_ann_put,
+        )
         quotas, latest_q_ts = _build_quotas(store, installed, now, con=con)
     finally:
         con.close()
 
     q_sync_label = format_relative_age(latest_q_ts, now) if latest_q_ts > 0 else "未同步"
 
-    return {
+    snapshot = {
         "meta": {
             "mode": "live",
             "generatedAt": now,
-            "revision": int(getattr(store, "revision", 0)),
+            "startTs": round(float(start_ts), 3),
+            "endTs": round(float(end_ts), 3),
+            "revision": int(pinned_rev),
             "quotaRev": int(quota_rev),
             "scanMs": store.last_scan_ms,
             "lastScanTs": store.last_scan_ts,
@@ -3244,3 +3670,4 @@ def build_live_snapshot(
         },
         "sessions": sessions_out,
     }
+    return snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx
