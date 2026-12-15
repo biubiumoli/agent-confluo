@@ -116,6 +116,10 @@ def _parse_native_cost(usage: dict[str, Any]) -> float | None:
         try:
             nc = float(cost_obj["total"])
             if math.isfinite(nc) and nc >= 0.0:
+                # Self-hosted / unpriced custom providers emit `total: 0, totalFromProvider: false`;
+                # return None so pricing.py computes transparent API-equivalent reference cost & cache savings.
+                if nc == 0.0 and cost_obj.get("totalFromProvider") is False:
+                    return None
                 return nc
         except (TypeError, ValueError):
             return None
@@ -210,13 +214,13 @@ def _apply_pi_native_timing(
     if ttft_s is None or not (0.01 <= ttft_s <= 120.0):
         return False
     dec_s: float | None = None
-    if stream_s is not None and stream_s >= 0.15:
+    if stream_s is not None and stream_s >= 0.05:
         dec_s = stream_s
-    elif total_s is not None and total_s > ttft_s + 0.15:
+    elif total_s is not None and total_s > ttft_s + 0.05:
         dec_s = total_s - ttft_s
-    elif ev.duration_sec is not None and ev.duration_sec > ttft_s + 0.15:
+    elif ev.duration_sec is not None and ev.duration_sec > ttft_s + 0.05:
         dec_s = ev.duration_sec - ttft_s
-    if dec_s is None or dec_s < 0.15:
+    if dec_s is None or dec_s < 0.05:
         return False
     if ev.output_tokens > 0 and (ev.output_tokens / dec_s) > 1500.0:
         return False
@@ -637,8 +641,13 @@ def parse_pi_file(
                 if ctype in ("tps", "pi-tps", "confluo_timing") and calls:
                     ttft_s, stream_s, total_s = _extract_timing_tuple(obj)
                     if ttft_s is not None:
+                        data_obj = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+                        entry_ref = str(data_obj.get("entryId") or obj.get("entryId") or "").strip()
                         pid_ref = str(obj.get("parentId") or "").strip()
-                        target_ev = entry_id_to_call.get(pid_ref) if pid_ref else None
+                        target_ev = (
+                            (entry_id_to_call.get(entry_ref) if entry_ref else None)
+                            or (entry_id_to_call.get(pid_ref) if pid_ref else None)
+                        )
                         if target_ev is None:
                             c_ts = parse_ts(obj.get("timestamp"))
                             # Match the most recent non-native assistant call within 15s

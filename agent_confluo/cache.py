@@ -59,7 +59,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"

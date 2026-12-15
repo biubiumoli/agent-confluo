@@ -3276,6 +3276,120 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertNotIn("Private", s_title)
             self.assertTrue(s_title.startswith("Session #"))
 
+    def test_pi_qwen_pricing_and_confluo_timing_entry_id(self) -> None:
+        from agent_confluo.aggregator import build_live_snapshot
+        from agent_confluo.cache import TelemetryStore
+        from agent_confluo.parsers.pi_agent import parse_pi_file
+        from agent_confluo.pricing import lookup_rate
+
+        # 1. Verify Qwen pricing rules
+        q_rate = lookup_rate("Qwen/Qwen4-35B-A3B-FP8")
+        self.assertAlmostEqual(q_rate.input_per_1m, 0.14)
+        self.assertAlmostEqual(q_rate.cache_read_per_1m, 0.03)
+        self.assertAlmostEqual(q_rate.output_per_1m, 1.00)
+
+        now = time.time()
+        def _iso(ts: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pi_dir = root / "pi" / "sessions" / "local-vllm"
+            pi_dir.mkdir(parents=True)
+            sess_path = pi_dir / "sess_qwen_timing.jsonl"
+            lines = [
+                {"type": "session", "version": 3, "id": "sess-qwen-1", "timestamp": _iso(now - 120), "cwd": "local-vllm/demo"},
+                {"type": "model_change", "id": "m1", "parentId": None, "timestamp": _iso(now - 119), "provider": "self-hosted-qwen", "modelId": "Qwen/Qwen4-35B-A3B-FP8"},
+                # Turn 1: self-hosted Qwen with total:0, totalFromProvider:false + intervening toolResult before custom confluo_timing!
+                {
+                    "type": "message",
+                    "id": "asst-1",
+                    "parentId": "m1",
+                    "timestamp": _iso(now - 100),
+                    "message": {
+                        "role": "assistant",
+                        "provider": "self-hosted-qwen",
+                        "model": "Qwen/Qwen4-35B-A3B-FP8",
+                        "usage": {
+                            "input": 100000,
+                            "cacheRead": 400000,
+                            "cacheWrite": 0,
+                            "output": 1200,
+                            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0, "totalFromProvider": False},
+                        },
+                        "durationMs": 12420,
+                        "stopReason": "toolUse",
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "tr-1",
+                    "parentId": "asst-1",
+                    "timestamp": _iso(now - 99),
+                    "message": {"role": "toolResult", "toolName": "bash", "isError": False, "content": [], "durationMs": 80},
+                },
+                {
+                    "type": "custom",
+                    "customType": "confluo_timing",
+                    "id": "ct-1",
+                    "parentId": "tr-1",
+                    "timestamp": _iso(now - 99),
+                    "data": {"entryId": "asst-1", "timing": {"ttftMs": 420, "streamMs": 12000, "totalMs": 12420}, "tokens": {"output": 1200}},
+                },
+                # Turn 2: genuine free provider (`totalFromProvider: true`) stays $0.0
+                {
+                    "type": "message",
+                    "id": "asst-2",
+                    "parentId": "ct-1",
+                    "timestamp": _iso(now - 80),
+                    "message": {
+                        "role": "assistant",
+                        "provider": "free-tier",
+                        "model": "Qwen/Qwen4-35B-A3B-FP8",
+                        "usage": {
+                            "input": 5000,
+                            "cacheRead": 0,
+                            "cacheWrite": 0,
+                            "output": 60,
+                            "cost": {"total": 0, "totalFromProvider": True},
+                        },
+                        "durationMs": 900,
+                        "stopReason": "stop",
+                    },
+                },
+            ]
+            sess_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            parsed = parse_pi_file(sess_path)
+            self.assertEqual(len(parsed.calls), 2)
+            c1, c2 = parsed.calls
+            # Turn 1 fell back to None native_cost_usd AND matched exact entryId -> native TTFT/OTPS!
+            self.assertIsNone(c1.native_cost_usd)
+            self.assertTrue(c1.has_native_timing)
+            self.assertAlmostEqual(c1.ttft_sec or 0.0, 0.42, places=3)
+            self.assertAlmostEqual(c1.duration_sec or 0.0, 12.42, places=3)
+            # Turn 2 preserved explicit provider $0.0
+            self.assertEqual(c2.native_cost_usd, 0.0)
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="1h", pf="Pi", now_ts=now, include_turns=False)
+            # Expected Turn 1 Qwen API-equivalent cost: 100000*0.14/1e6 + 400000*0.03/1e6 + 1200*1.00/1e6 = $0.0272 -> $0.03
+            self.assertGreater(snap["kpi"]["costUsd"], 0.02)
+            self.assertGreaterEqual(snap["kpi"]["savedUsd"], 0.04)
+            # Native TTFT (0.42s) & native non-estimated OTPS (120 / 1.2s = 100.0 t/s)!
+            self.assertFalse(snap["kpi"]["rawEst"])
+            self.assertAlmostEqual(snap["kpi"]["rawTpsAvg"] or 0.0, 100.0, delta=0.5)
+            self.assertEqual(snap["models"][0]["ttft"], 0.42)
+            self.assertFalse(snap["models"][0]["ttftEst"])
+
 
 if __name__ == "__main__":
     unittest.main()

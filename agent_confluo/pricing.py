@@ -80,6 +80,21 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("claude-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-haiku", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    # Alibaba Qwen family (Model Studio / DashScope published USD tiers; ~80% implicit cache-read discount)
+    ("qwen4-35b", ModelRate(0.14, 0.03, 0.14, 1.00)),
+    ("qwen3.5-35b", ModelRate(0.14, 0.03, 0.14, 1.00)),
+    ("qwen3-30b", ModelRate(0.14, 0.03, 0.14, 1.00)),
+    ("qwen3.5-flash", ModelRate(0.10, 0.02, 0.10, 0.40)),
+    ("qwen3-flash", ModelRate(0.10, 0.02, 0.10, 0.40)),
+    ("qwen-flash", ModelRate(0.10, 0.02, 0.10, 0.40)),
+    ("qwen-turbo", ModelRate(0.10, 0.02, 0.10, 0.40)),
+    ("qwen3-coder", ModelRate(0.40, 0.08, 0.40, 1.60)),
+    ("qwen3.5-plus", ModelRate(0.40, 0.08, 0.40, 1.60)),
+    ("qwen-plus", ModelRate(0.40, 0.08, 0.40, 1.60)),
+    ("qwen3-max", ModelRate(1.20, 0.24, 1.20, 6.00)),
+    ("qwen-max", ModelRate(1.20, 0.24, 1.20, 6.00)),
+    ("qwen3-235b", ModelRate(1.20, 0.24, 1.20, 6.00)),
+    ("qwen", ModelRate(0.20, 0.04, 0.20, 1.00)),
 ]
 
 _DEFAULT_RATE = ModelRate(2.00, 0.20, 2.00, 10.00)
