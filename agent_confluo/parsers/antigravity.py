@@ -26,6 +26,7 @@ from typing import Any
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
 from .common import (
+    classify_and_sanitize_error,
     clean_title,
     format_reset_countdown,
     is_safe_regular_file,
@@ -616,8 +617,20 @@ def _apply_native_gen_metadata(ev: CallEvent, gm: dict[str, Any]) -> None:
     if retry_cnt > 0:
         ev.retry_count = max(ev.retry_count, retry_cnt)
         ev.is_retry = True
-    if gm.get("error_msg"):
+    gm_err_msg = str(gm.get("error_msg") or "").strip()
+    if gm_err_msg:
         ev.is_error = True
+        ek, es = classify_and_sanitize_error(
+            gm_err_msg,
+            is_error=True,
+            is_retry=ev.is_retry,
+            platform="Antigravity",
+        )
+        if ek:
+            ev.error_kind = ek
+            ev.error_summary = es
+    elif retry_cnt > 0 and not ev.error_kind:
+        ev.error_kind = "retry_recovered"
 
     thinking = safe_int(gm.get("thinking_tokens"))
     if thinking > 0 and ev.output_tokens > 0 and gm.get("usage_sum_ok", True):
@@ -817,6 +830,7 @@ def parse_agy_file(
     _b_type_re = _re.compile(rb'"type"\s*:\s*"([^"]+)"')
     _b_ts_re = _re.compile(rb'"created_at"\s*:\s*"([^"]+)"')
     _b_completed_re = _re.compile(rb"Completed At:\s*([0-9T:\-\.\+Z]+)")
+    _b_err_re = _re.compile(rb'"(?:message|error|text)"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
     _LARGE_LINE = 262_144
 
     calls: list[CallEvent] = []
@@ -825,6 +839,7 @@ def parse_agy_file(
     checkpoint_count = 0
     prev_planner_end_ts = 0.0
     pending_error = False
+    pending_error_msg = ""
     pending_compaction = False
     turn_idx = 0
     # O(1) streaming state for up to 11 consecutive GENERIC steps following a PLANNER_RESPONSE
@@ -874,6 +889,14 @@ def parse_agy_file(
                 if stype_b == b"ERROR_MESSAGE":
                     error_count += 1
                     pending_error = True
+                    em_m = _b_err_re.search(head)
+                    if em_m:
+                        try:
+                            em_txt = str(json.loads(b'"' + em_m.group(1) + b'"')).strip()
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            em_txt = em_m.group(1).decode("utf-8", "ignore").strip()
+                        if em_txt:
+                            pending_error_msg = em_txt
                 elif stype_b == b"CHECKPOINT":
                     checkpoint_count += 1
                     pending_compaction = True
@@ -918,6 +941,12 @@ def parse_agy_file(
             if stype == "ERROR_MESSAGE":
                 error_count += 1
                 pending_error = True
+                raw_em = obj.get("message") or obj.get("error") or obj.get("text") or ""
+                if isinstance(raw_em, dict):
+                    raw_em = raw_em.get("message") or raw_em.get("error") or str(raw_em)
+                em_s = str(raw_em).strip()
+                if em_s:
+                    pending_error_msg = em_s
                 continue
             if stype == "CHECKPOINT":
                 checkpoint_count += 1
@@ -935,6 +964,14 @@ def parse_agy_file(
                 if obj.get("error"):
                     pending_error = True
                     error_count += 1
+                    raw_z_err = obj.get("error")
+                    if isinstance(raw_z_err, dict):
+                        raw_z_err = raw_z_err.get("message") or raw_z_err.get("error") or str(raw_z_err)
+                    elif isinstance(raw_z_err, bool):
+                        raw_z_err = ""
+                    z_err_s = str(raw_z_err).strip()
+                    if z_err_s:
+                        pending_error_msg = z_err_s
                 continue
 
             turn_idx += 1
@@ -976,9 +1013,26 @@ def parse_agy_file(
             is_compaction = pending_compaction
             pending_compaction = False
 
-            is_err = bool(obj.get("error"))
+            raw_pr_err = obj.get("error")
+            is_err = bool(raw_pr_err)
             is_retry = pending_error or is_err
+            if raw_pr_err:
+                if isinstance(raw_pr_err, dict):
+                    err_raw = str(raw_pr_err.get("message") or raw_pr_err.get("error") or raw_pr_err).strip()
+                elif isinstance(raw_pr_err, bool):
+                    err_raw = pending_error_msg
+                else:
+                    err_raw = str(raw_pr_err).strip() or pending_error_msg
+            else:
+                err_raw = pending_error_msg
             pending_error = False
+            pending_error_msg = ""
+            err_kind, err_sum = classify_and_sanitize_error(
+                err_raw,
+                is_error=is_err,
+                is_retry=is_retry,
+                platform="Antigravity",
+            )
 
             raw_step_idx = obj.get("step_index")
             step_idx_int = safe_int(raw_step_idx, default=-1)
@@ -1008,6 +1062,8 @@ def parse_agy_file(
                 is_compaction=is_compaction,
                 has_native_timing=has_native_timing,
                 turn_index=turn_idx,
+                error_kind=err_kind,
+                error_summary=err_sum,
             )
             calls.append(ev)
             call_step_indices.append(step_idx_int if step_idx_int >= 0 else None)

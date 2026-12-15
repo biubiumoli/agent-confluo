@@ -23,6 +23,186 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 _MAX_VALID_TS = 4_102_444_800.0  # 2100-01-01T00:00:00Z
 
+_ERR_URL_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+?(?=[,:;)\]]*(?:\s|[\"'<>]|$))", re.I)
+_ERR_IPV4_RE = re.compile(
+    r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:->\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?)?\b"
+)
+_ERR_IPV6_BRACKET_RE = re.compile(
+    r"\[[0-9a-fA-F:]+\](?::\d+)?(?:->\[[0-9a-fA-F:]+\](?::\d+)?)?"
+)
+_ERR_IPV6_BARE_RE = re.compile(r"(?<![0-9a-fA-F:])::[0-9a-fA-F:]*[0-9a-fA-F](?::\d+)?\b")
+_ERR_UNIX_PATH_RE = re.compile(r"/(?:Users|home)/[^\s\"'<>]+?(?=[,:;)\]]*(?:\s|[\"'<>]|$))")
+_ERR_WIN_PATH_RE = re.compile(r"[A-Za-z]:\\[^\s\"'<>]+?(?=[,:;)\]]*(?:\s|[\"'<>]|$))")
+_ERR_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_ERR_BEARER_RE = re.compile(r"\b(?:Authorization:\s*)?Bearer\s+[A-Za-z0-9._~+/=-]+", re.I)
+_ERR_SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}")
+_ERR_AIZA_TOKEN_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{12,}")
+_ERR_SECRET_KV_RE = re.compile(
+    r"\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|x-api-key)\s*[=:]\s*[\"']?[A-Za-z0-9._~+/=-]{12,}[\"']?",
+    re.I,
+)
+_ERR_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"API error\s*\(attempt\s+\d+\)\s*:\s*"
+    r"|failed to get load code assist response\s*:\s*"
+    r"|request failed\s*:\s*"
+    r"|(?:Post|Get|Put|Delete|Patch|Head)\s+\"\"\s*:\s*"
+    r")",
+    re.I,
+)
+_ERR_EMPTY_HTTP_METHOD_RE = re.compile(r"\b(?:Post|Get|Put|Delete|Patch|Head)\s+\"\"\s*:\s*", re.I)
+_ERR_SPACE_COLON_RE = re.compile(r"\s+:")
+_ERR_MULTI_COLON_RE = re.compile(r":(?:\s*:)+")
+_ERR_CODE_RES: dict[str, re.Pattern[str]] = {
+    code: re.compile(rf"\b{code}\b")
+    for code in ("503", "529", "429", "504", "408", "401", "403", "400", "500", "502")
+}
+
+
+def classify_and_sanitize_error(
+    raw_msg: str,
+    *,
+    is_error: bool = False,
+    is_retry: bool = False,
+    platform: str = "",
+) -> tuple[str, str]:
+    """Classify an API/transport error into a canonical kind and privacy-sanitized summary (<=96 chars)."""
+    _ = platform
+    raw_s = str(raw_msg or "").strip()
+    if not raw_s and not is_error and not is_retry:
+        return "", ""
+    if not raw_s:
+        return ("retry_recovered", "") if (is_retry and not is_error) else ("other_error", "")
+
+    # 1. Privacy sanitization BEFORE building summary or matching numeric status codes
+    redacted = _ERR_URL_RE.sub("", raw_s)
+    redacted = _ERR_IPV4_RE.sub("", redacted)
+    redacted = _ERR_IPV6_BRACKET_RE.sub("", redacted)
+    redacted = _ERR_IPV6_BARE_RE.sub("", redacted)
+    redacted = _ERR_UNIX_PATH_RE.sub("", redacted)
+    redacted = _ERR_WIN_PATH_RE.sub("", redacted)
+    redacted = _ERR_EMAIL_RE.sub("", redacted)
+    redacted = _ERR_BEARER_RE.sub("", redacted)
+    redacted = _ERR_SK_TOKEN_RE.sub("", redacted)
+    redacted = _ERR_AIZA_TOKEN_RE.sub("", redacted)
+    redacted = _ERR_SECRET_KV_RE.sub("", redacted)
+
+    # 2. Build concise human-readable summary
+    summary = _WS_RE.sub(" ", redacted).strip()
+    while True:
+        nxt = _ERR_PREFIX_RE.sub("", summary).strip()
+        if nxt == summary:
+            break
+        summary = nxt
+    summary = _ERR_EMPTY_HTTP_METHOD_RE.sub("", summary)
+    summary = _ERR_SPACE_COLON_RE.sub(":", summary)
+    summary = _ERR_MULTI_COLON_RE.sub(":", summary)
+    summary = _WS_RE.sub(" ", summary).strip(" :;-")
+    if len(summary) > 96:
+        summary = summary[:95].rstrip() + "…"
+
+    # 3. Canonical error_kind classification (using full redacted text + stripped summary)
+    low = _WS_RE.sub(" ", redacted).strip().lower()
+    sum_low = summary.lower()
+
+    def _has_code(code: str) -> bool:
+        return bool(_ERR_CODE_RES[code].search(low))
+
+    has_503 = _has_code("503")
+    has_unavail = "unavailable" in low
+    if (has_503 or has_unavail or _has_code("529") or "overloaded" in low) and (
+        "capacity" in low or "overloaded" in low or "overload" in low
+    ):
+        kind = "capacity_503"
+    elif has_503 or "service unavailable" in low or has_unavail:
+        kind = "unavailable_503"
+    elif (
+        _has_code("429")
+        or "rate_limit" in low
+        or "rate limit" in low
+        or "too many requests" in low
+        or "resource_exhausted" in low
+        or "quota" in low
+    ):
+        kind = "rate_limit_429"
+    elif (
+        "unexpected eof" in low
+        or "stream reading error" in low
+        or ("stream" in low and "eof" in low)
+        or low.endswith(": eof")
+        or sum_low == "eof"
+    ):
+        kind = "stream_eof"
+    elif (
+        "read tcp" in low
+        or "write tcp" in low
+        or "dial tcp" in low
+        or "connection reset" in low
+        or "broken pipe" in low
+        or "econnrefused" in low
+        or "econnreset" in low
+        or "network" in low
+        or "proxy" in low
+        or "tls" in low
+        or "socket" in low
+    ):
+        kind = "net_disconnect"
+    elif (
+        "timeout" in low
+        or "timed out" in low
+        or "deadline exceeded" in low
+        or _has_code("504")
+        or _has_code("408")
+    ):
+        kind = "timeout"
+    elif (
+        "not_found" in low
+        or "http 404" in low
+        or "code 404" in low
+        or "requested entity was not found" in low
+    ):
+        kind = "not_found_404"
+    elif (
+        _has_code("401")
+        or _has_code("403")
+        or "unauthorized" in low
+        or "permission_denied" in low
+        or "authentication" in low
+        or "invalid_api_key" in low
+        or "unauthenticated" in low
+    ):
+        kind = "auth_error"
+    elif (
+        _has_code("400")
+        or "invalid_request" in low
+        or "context_length" in low
+        or "max_tokens" in low
+        or "bad request" in low
+        or "invalid_argument" in low
+    ):
+        kind = "bad_request_400"
+    elif (
+        _has_code("500")
+        or _has_code("502")
+        or "internal error" in low
+        or "bad gateway" in low
+        or "internal_error" in low
+    ):
+        kind = "server_5xx"
+    elif (
+        "interrupted" in low
+        or "aborted" in low
+        or "cancelled" in low
+        or "canceled" in low
+        or "replaced" in low
+        or "turn_aborted" in low
+    ):
+        kind = "aborted"
+    else:
+        kind = "other_error"
+
+    return kind, summary
+
 
 def safe_int(val: object, default: int = 0, *, non_negative: bool = True) -> int:
     """Parse integer safely, preserving exact 64-bit ints and rejecting bool/NaN/Inf."""

@@ -2999,6 +2999,174 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertAlmostEqual(snap2["kpi"]["totTokM"], 0.555, places=3)
             self.assertAlmostEqual(sum(m["totTok"] for m in snap2["models"]), 0.555, places=3)
 
+    def test_error_classification_sanitization_and_zero_cache_attribution(self) -> None:
+        """Verify privacy-sanitized error classification across parsers + 0% cache-hit attribution."""
+        from agent_confluo.aggregator import build_live_snapshot, get_session_all_turns
+        from agent_confluo.cache import SCHEMA_VERSION, TelemetryStore
+        from agent_confluo.parsers.common import classify_and_sanitize_error
+
+        self.assertGreaterEqual(SCHEMA_VERSION, 13)
+
+        # 1. Privacy sanitization & classification accuracy
+        k1, s1 = classify_and_sanitize_error(
+            'API error (attempt 2): transport error (Unavailable, HTTP 503): '
+            'No capacity available for model gemini-4-neon at https://secret.example.com/v1?token=sk-abc123456789012345678901 '
+            'read tcp 127.0.0.1:55347->127.0.0.1:7897 /Users/alice/private/file.py alice@example.com',
+            is_error=True,
+            is_retry=True,
+        )
+        self.assertEqual(k1, "capacity_503")
+        self.assertLessEqual(len(s1), 96)
+        for leaked in ("secret.example.com", "sk-abc", "127.0.0.1", "55347", "/Users/alice", "alice@example.com"):
+            self.assertNotIn(leaked, s1)
+
+        k_eof, _ = classify_and_sanitize_error("stream reading error: unexpected EOF", is_error=True)
+        self.assertEqual(k_eof, "stream_eof")
+        k_net, _ = classify_and_sanitize_error("write tcp 127.0.0.1:51946->127.0.0.1:7897: broken pipe", is_error=True)
+        self.assertEqual(k_net, "net_disconnect")
+        k_429, _ = classify_and_sanitize_error("HTTP 429 RESOURCE_EXHAUSTED quota exceeded", is_error=True)
+        self.assertEqual(k_429, "rate_limit_429")
+        k_abort, _ = classify_and_sanitize_error("interrupted", is_retry=True)
+        self.assertEqual(k_abort, "aborted")
+        k_ret, _ = classify_and_sanitize_error("", is_retry=True)
+        self.assertEqual(k_ret, "retry_recovered")
+
+        # 2. End-to-end across Antigravity, Codex, Claude Code, and Pi + 0% cache attribution
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_dir = root / "agy" / "brain" / "sess-err-cmr" / ".system_generated" / "logs"
+            agy_dir.mkdir(parents=True)
+            cdx_dir = root / "codex" / "sessions" / "2026" / "12"
+            cdx_dir.mkdir(parents=True)
+            cl_dir = root / "claude" / "projects" / "demo"
+            cl_dir.mkdir(parents=True)
+            pi_dir = root / "pi" / "sessions" / "proj"
+            pi_dir.mkdir(parents=True)
+
+            # Antigravity session with: new_session -> short_gap(90s) -> compact -> model_switch -> ttl_expired(900s) -> error_retry(503 capacity)
+            t0 = now - 2400.0
+            agy_lines = [
+                # Turn 1: new_session (0% cache)
+                {"step_index": 1, "created_at": _iso(t0), "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 12000, "cache_read_tokens": 0, "output_tokens": 200},
+                # Turn 2: short_gap (90s, 0% cache)
+                {"step_index": 2, "created_at": _iso(t0 + 90), "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 14000, "cache_read_tokens": 0, "output_tokens": 220},
+                # Compact checkpoint -> Turn 3: compact (0% cache)
+                {"step_index": 3, "created_at": _iso(t0 + 140), "type": "CHECKPOINT", "message": "compacted"},
+                {"step_index": 4, "created_at": _iso(t0 + 150), "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 8000, "cache_read_tokens": 0, "output_tokens": 180},
+                # Turn 4: model_switch (0% cache)
+                {"step_index": 5, "created_at": _iso(t0 + 210), "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high", "input_tokens": 10000, "cache_read_tokens": 0, "output_tokens": 190},
+                # Turn 5: ttl_expired (900s = 15m gap, 0% cache)
+                {"step_index": 6, "created_at": _iso(t0 + 1110), "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high", "input_tokens": 11000, "cache_read_tokens": 0, "output_tokens": 210},
+                # ERROR_MESSAGE -> Turn 6: error_retry (503 No capacity, 0% cache)
+                {"step_index": 7, "created_at": _iso(t0 + 1140), "type": "ERROR_MESSAGE", "message": "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-hydrogen"},
+                {"step_index": 8, "created_at": _iso(t0 + 1150), "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high", "input_tokens": 11500, "cache_read_tokens": 0, "output_tokens": 230},
+            ]
+            (agy_dir / "transcript.jsonl").write_text("\n".join(json.dumps(x) for x in agy_lines) + "\n", encoding="utf-8")
+
+            # Codex rollout with turn_aborted(interrupted)
+            (cdx_dir / "rollout-err.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"timestamp": _iso(now - 300), "type": "session_meta", "payload": {"id": "cdx-err-1"}},
+                        {"timestamp": _iso(now - 299), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}},
+                        {"timestamp": _iso(now - 295), "type": "event_msg", "payload": {"type": "turn_aborted", "reason": "interrupted"}},
+                        {"timestamp": _iso(now - 290), "type": "token_usage_record", "payload": {"response_id": "r_cdx_1", "usage": {"input_tokens": 9000, "cached_input_tokens": 7000, "output_tokens": 120}}},
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Claude Code with isApiErrorMessage (429 rate limit)
+            (cl_dir / "cl-err-1.jsonl").write_text(
+                json.dumps(
+                    {
+                        "timestamp": _iso(now - 240),
+                        "sessionId": "cl-err-1",
+                        "isApiErrorMessage": True,
+                        "error": "HTTP 429 rate_limit_error: too many requests",
+                        "message": {
+                            "id": "msg_cl_1",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-6",
+                            "usage": {"input_tokens": 5000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 40},
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Pi with stopReason=error + errorMessage (timeout)
+            (pi_dir / "pi-err-1.jsonl").write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "session", "id": "pi-err-1", "timestamp": _iso(now - 180)},
+                        {
+                            "type": "message",
+                            "id": "e1",
+                            "timestamp": _iso(now - 175),
+                            "message": {
+                                "role": "assistant",
+                                "model": "claude-sonnet-4-6",
+                                "stopReason": "error",
+                                "errorMessage": "request timed out after 30s",
+                                "usage": {"input": 4000, "cacheRead": 0, "cacheWrite": 0, "output": 10},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="1h", pf="all", now_ts=now, include_turns=False)
+
+            # Verify series.agg.errBreak contains all 4 platforms' classified errors
+            all_err_kinds = set()
+            for b in snap["series"]["agg"]["errBreak"]:
+                if b:
+                    for kind, cnt, _sm in b:
+                        self.assertGreater(cnt, 0)
+                        all_err_kinds.add(kind)
+            self.assertTrue({"capacity_503", "aborted", "rate_limit_429", "timeout"}.issubset(all_err_kinds))
+
+            # Verify models[].errBreak populated
+            mod_err_kinds = {k for m in snap["models"] for k, _c, _s in (m.get("errBreak") or [])}
+            self.assertTrue({"capacity_503", "aborted", "rate_limit_429", "timeout"}.issubset(mod_err_kinds))
+
+            # Verify series.agg.cacheMissBreak contains all 6 reasons + exact TTL gap range (900s)
+            cmr_counts: dict[str, int] = {}
+            ttl_max_seen = 0.0
+            for cb in snap["series"]["agg"]["cacheMissBreak"]:
+                if cb:
+                    for r, c in cb["c"]:
+                        cmr_counts[r] = cmr_counts.get(r, 0) + c
+                    if cb.get("ttlMax") is not None:
+                        ttl_max_seen = max(ttl_max_seen, float(cb["ttlMax"]))
+            self.assertTrue({"new_session", "short_gap", "compact", "model_switch", "ttl_expired", "error_retry"}.issubset(cmr_counts.keys()))
+            self.assertAlmostEqual(ttl_max_seen, 900.0, delta=2.0)
+
+            # Verify get_session_all_turns returns exact per-turn errKind, errSum, cmr, cmGap
+            agy_turns = get_session_all_turns(store, "Antigravity", "sess-err-cmr")["turns"]
+            self.assertEqual([t.get("cmr") for t in agy_turns], ["new_session", "short_gap", "compact", "model_switch", "ttl_expired", "error_retry"])
+            self.assertAlmostEqual(agy_turns[1]["cmGap"], 90.0, delta=1.0)
+            self.assertAlmostEqual(agy_turns[4]["cmGap"], 900.0, delta=1.0)
+            self.assertEqual(agy_turns[5]["errKind"], "capacity_503")
+            self.assertIn("No capacity", agy_turns[5]["errSum"])
+
 
 if __name__ == "__main__":
     unittest.main()

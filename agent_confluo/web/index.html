@@ -435,6 +435,62 @@
       font-size: 9.5px; font-weight: 600; line-height: 1.45; white-space: nowrap;
       background: color-mix(in srgb, var(--r) 16%, transparent); color: var(--r-tx);
     }
+    .err-tag {
+      display: inline-flex; align-items: center; padding: 0 4.5px; border-radius: 4px;
+      font-size: 9.5px; font-weight: 600; line-height: 1.48; white-space: nowrap;
+      background: color-mix(in srgb, var(--w) 18%, transparent); color: var(--w-tx);
+      border: 1px solid color-mix(in srgb, var(--w) 30%, transparent);
+      vertical-align: middle; max-width: 152px; overflow: hidden; text-overflow: ellipsis;
+    }
+    .cmr-tag {
+      display: inline-flex; align-items: center; padding: 0 4.5px; border-radius: 4px;
+      font-size: 9.5px; font-weight: 600; line-height: 1.48; white-space: nowrap;
+      background: var(--pill-bg); color: var(--ink2);
+      border: 1px solid var(--edge);
+      vertical-align: middle; max-width: 124px; overflow: hidden; text-overflow: ellipsis;
+    }
+    .cmr-tag.cmr-warn {
+      background: color-mix(in srgb, var(--w) 15%, transparent); color: var(--w-tx);
+      border-color: color-mix(in srgb, var(--w) 28%, transparent);
+    }
+    .cmr-tag.cmr-shift {
+      background: color-mix(in srgb, var(--r) 14%, transparent); color: var(--r-tx);
+      border-color: color-mix(in srgb, var(--r) 26%, transparent);
+    }
+    .cmr-tag.cmr-init {
+      background: color-mix(in srgb, var(--c) 12%, transparent); color: var(--ink2);
+      border-color: color-mix(in srgb, var(--c) 22%, transparent);
+    }
+    .turn-id-cell { max-width: 236px; }
+    .turn-cmd-trunc {
+      display: inline-block; max-width: 96px; overflow: hidden;
+      text-overflow: ellipsis; vertical-align: bottom;
+    }
+    #m-tip { max-width: min(330px, calc(100% - 12px)); }
+    .m-tip-break {
+      margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--edge);
+      line-height: 1.42; white-space: normal; word-break: break-word;
+    }
+    .m-tip-sample {
+      margin-top: 2px; font-size: 10.5px; color: var(--ink3);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 296px;
+    }
+    #app .readout-lock .rd-scroll {
+      min-width: 0; flex: 1 1 auto; overflow-x: auto; overflow-y: hidden;
+      white-space: nowrap; text-align: right; scrollbar-width: none;
+    }
+    #app .readout-lock .rd-scroll::-webkit-scrollbar { display: none; }
+    #app #zm-rd {
+      height: auto; min-height: 30px; max-height: none;
+      flex-wrap: wrap; row-gap: 3px; white-space: normal;
+      overflow: visible; line-height: 1.45; padding: 5px 10px;
+    }
+    #app #zm-rd .zm-rd-body {
+      min-width: 0; flex: 1 1 240px; text-align: right; word-break: break-word;
+    }
+    @media (max-width: 767px) {
+      #app #zm-rd .zm-rd-body { text-align: left; }
+    }
     #app .readout-lock.readout-2l {
       height: auto; min-height: 40px; flex-wrap: wrap; row-gap: 2px; padding: 4px 8px;
       align-content: center;
@@ -6993,7 +7049,7 @@ function sampleTurnsForChart(turns, maxPts = 140) {
   const out = [turns[0]];
   const innerSlots = maxPts - 2;
   const span = turns.length - 2;
-  const prio = tr => (tr.retry || tr.err) ? 4 : tr.compaction ? 3 : (tr.cache < 50 ? 2 : (tr.gap >= 300 ? 1 : 0));
+  const prio = tr => (tr.retry || tr.ret || tr.err || tr.errKind) ? 4 : tr.compaction ? 3 : (tr.cmr || tr.cache < 50 ? 2 : (tr.gap >= 300 ? 1 : 0));
   for (let i = 0; i < innerSlots; i++) {
     const lo = 1 + Math.floor((i * span) / innerSlots);
     const hi = Math.max(lo, Math.min(turns.length - 2, 1 + Math.floor(((i + 1) * span) / innerSlots) - 1));
@@ -7035,6 +7091,346 @@ function fmtGap(sec) {
     return `${m}m${String(r).padStart(2, '0')}s`;
   }
   return `${s}s`;
+}
+
+function fmtGapDur(sec) {
+  if (sec === null || sec === undefined || sec === '' || !Number.isFinite(Number(sec))) return '';
+  const s = Math.max(0, Number(sec));
+  if (s < 59.5) return `${Math.round(s)}s`;
+  const m = s / 60;
+  if (m < 9.95) return `${Number(m.toFixed(1))}m`;
+  if (m < 59.5) return `${Math.round(m)}m`;
+  const h = s / 3600;
+  if (h < 9.95) return `${Number(h.toFixed(1))}h`;
+  if (h < 23.5) return `${Math.round(h)}h`;
+  const d = s / 86400;
+  return d < 9.95 ? `${Number(d.toFixed(1))}d` : `${Math.round(d)}d`;
+}
+
+const ERR_KIND_LABELS = {
+  capacity_503: ['503 容量不足', '503 No Capacity'],
+  unavailable_503: ['503 服务不可用', '503 Unavailable'],
+  rate_limit_429: ['429 限流/配额', '429 Rate Limit'],
+  stream_eof: ['流中断 EOF', 'Stream EOF'],
+  net_disconnect: ['网络/代理断连', 'Network Reset'],
+  timeout: ['请求超时', 'Timeout'],
+  not_found_404: ['404 未找到', '404 Not Found'],
+  auth_error: ['鉴权/权限错误', 'Auth Error'],
+  bad_request_400: ['400 请求/上下文错', '400 Bad Request'],
+  server_5xx: ['5xx 服务端异常', '5xx Server Error'],
+  aborted: ['用户中断', 'Aborted'],
+  retry_recovered: ['重试恢复(无详因)', 'Retry Recovered'],
+  other_error: ['其他报错', 'Other Error']
+};
+
+function errKindLabel(kind) {
+  const k = kind ? String(kind) : 'other_error';
+  const pair = ERR_KIND_LABELS[k];
+  if (pair) return L(pair[0], pair[1]);
+  return k || L('其他报错', 'Other Error');
+}
+
+function cmrLabel(reason, gapSec = null, compact = false) {
+  const dur = fmtGapDur(gapSec);
+  switch (reason) {
+    case 'new_session':
+      return compact ? L('首轮', '1st') : L('新开会话', 'New Session');
+    case 'compact':
+      return compact ? 'Compact' : L('Compact 压缩', 'Compacted');
+    case 'model_switch':
+      return L('切模型', 'Model Switch');
+    case 'error_retry':
+      return compact ? L('报错未命中', 'Err Miss') : L('报错/重试', 'Error/Retry');
+    case 'ttl_expired':
+      if (compact) return dur ? L(`过期 ${dur}`, `Expired ${dur}`) : L('过期', 'Expired');
+      return dur ? L(`缓存过期 ${dur}`, `Expired ${dur}`) : L('缓存过期', 'Expired');
+    case 'short_gap':
+      if (compact) return dur ? L(`短间隔 ${dur}`, `Short-gap ${dur}`) : L('短间隔', 'Short-gap');
+      return dur ? L(`短间隔 ${dur}`, `Short-gap ${dur}`) : L('短间隔未命中', 'Short-gap Miss');
+    default:
+      return reason ? String(reason) : '';
+  }
+}
+
+function cmrBadgeClass(reason) {
+  if (reason === 'ttl_expired' || reason === 'short_gap' || reason === 'error_retry') return 'cmr-tag cmr-warn';
+  if (reason === 'compact' || reason === 'model_switch') return 'cmr-tag cmr-shift';
+  if (reason === 'new_session') return 'cmr-tag cmr-init';
+  return 'cmr-tag';
+}
+
+function resolveTurnErrKind(tr) {
+  if (!tr) return null;
+  if (tr.errKind) return String(tr.errKind);
+  const isErr = Boolean(tr.err);
+  const isRet = Boolean(tr.retry || tr.ret || Number(tr.retryCount || 0) > 0);
+  if (!isErr && !isRet) return null;
+  return (isRet && !isErr) ? 'retry_recovered' : 'other_error';
+}
+
+function isTurnErr(tr) {
+  return Boolean(resolveTurnErrKind(tr));
+}
+
+function getErrBreakTopSample(eb) {
+  if (!Array.isArray(eb)) return '';
+  for (let i = 0; i < eb.length; i++) {
+    const it = eb[i];
+    if (Array.isArray(it) && Number(it[1]) > 0 && it[2]) return String(it[2]);
+  }
+  return '';
+}
+
+function fmtErrBreakHtml(eb) {
+  if (!Array.isArray(eb) || !eb.length) return '';
+  const parts = [];
+  for (let i = 0; i < eb.length; i++) {
+    const it = eb[i];
+    if (!Array.isArray(it)) continue;
+    const cnt = Number(it[1] || 0);
+    if (!it[0] || cnt <= 0) continue;
+    parts.push(`<span style="color:var(--w-tx)">${escHtml(errKindLabel(it[0]))}</span> <strong style="color:var(--ink)">×${cnt}</strong>`);
+  }
+  return parts.join(' · ');
+}
+
+function fmtErrBreakText(eb, includeSample = false) {
+  if (!Array.isArray(eb) || !eb.length) return '';
+  const parts = [];
+  for (let i = 0; i < eb.length; i++) {
+    const it = eb[i];
+    if (!Array.isArray(it)) continue;
+    const cnt = Number(it[1] || 0);
+    if (!it[0] || cnt <= 0) continue;
+    parts.push(`${errKindLabel(it[0])} ×${cnt}`);
+  }
+  if (!parts.length) return '';
+  const topSample = includeSample ? getErrBreakTopSample(eb) : '';
+  return topSample ? `${parts.join(' · ')} (${topSample})` : parts.join(' · ');
+}
+
+function buildErrBreakTipHtml(eb, title) {
+  if (!Array.isArray(eb) || !eb.length) return '';
+  const rows = [];
+  for (let i = 0; i < eb.length; i++) {
+    const it = eb[i];
+    if (!Array.isArray(it)) continue;
+    const cnt = Number(it[1] || 0);
+    if (!it[0] || cnt <= 0) continue;
+    const sample = it[2] ? `<div class="p-lbl" style="color:var(--ink3);margin-top:1px;word-break:break-word;">${escHtml(String(it[2]))}</div>` : '';
+    rows.push(`<div style="margin-top:3px"><div class="flex items-center justify-between gap-3"><span style="color:var(--w-tx);font-weight:600">${escHtml(errKindLabel(it[0]))}</span><strong style="color:var(--ink)">×${cnt}</strong></div>${sample}</div>`);
+  }
+  if (!rows.length) return '';
+  return `<strong>${escHtml(title)}</strong>${rows.join('')}`;
+}
+
+function _fmtGapRange(minSec, maxSec) {
+  const a = fmtGapDur(minSec);
+  const b = fmtGapDur(maxSec);
+  if (a && b) return a === b ? a : `${a}~${b}`;
+  return a || b || '';
+}
+
+function fmtCacheMissBreakHtml(cmb) {
+  if (!cmb || !Array.isArray(cmb.c) || !cmb.c.length) return '';
+  const parts = [];
+  for (let i = 0; i < cmb.c.length; i++) {
+    const it = cmb.c[i];
+    if (!Array.isArray(it)) continue;
+    const reason = it[0], cnt = Number(it[1] || 0);
+    if (!reason || cnt <= 0) continue;
+    let lbl = '';
+    if (reason === 'ttl_expired') {
+      const rng = _fmtGapRange(cmb.ttlMin, cmb.ttlMax);
+      lbl = rng ? `${L('缓存过期', 'Expired')}(${rng})` : L('缓存过期', 'Expired');
+    } else if (reason === 'short_gap') {
+      const rng = _fmtGapRange(cmb.shortMin, cmb.shortMax);
+      lbl = rng ? `${L('短间隔', 'Short-gap')}(<5m, ${rng})` : `${L('短间隔', 'Short-gap')}(<5m)`;
+    } else if (reason === 'compact') {
+      lbl = 'Compact';
+    } else if (reason === 'new_session') {
+      lbl = L('新开会话', 'New Session');
+    } else if (reason === 'model_switch') {
+      lbl = L('切模型', 'Model Switch');
+    } else if (reason === 'error_retry') {
+      lbl = L('报错/重试', 'Error/Retry');
+    } else {
+      lbl = cmrLabel(reason);
+    }
+    const col = (reason === 'ttl_expired' || reason === 'short_gap' || reason === 'error_retry') ? 'var(--w-tx)' : 'var(--ink2)';
+    parts.push(`<span style="color:${col}">${escHtml(lbl)}</span> <strong style="color:var(--ink)">×${cnt}</strong>`);
+  }
+  return parts.join(' · ');
+}
+
+function mergeErrBreakList(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const map = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const eb = list[i];
+    if (!Array.isArray(eb)) continue;
+    for (let j = 0; j < eb.length; j++) {
+      const it = eb[j];
+      if (!Array.isArray(it)) continue;
+      const kind = it[0], cnt = Number(it[1] || 0), sample = it[2] ? String(it[2]) : '';
+      if (!kind || cnt <= 0) continue;
+      const cur = map.get(kind);
+      if (!cur) map.set(kind, { kind, count: cnt, sample });
+      else {
+        cur.count += cnt;
+        if (!cur.sample && sample) cur.sample = sample;
+      }
+    }
+  }
+  if (!map.size) return null;
+  return Array.from(map.values())
+    .sort((a, b) => (b.count - a.count) || String(a.kind).localeCompare(String(b.kind)))
+    .slice(0, 4)
+    .map(x => [x.kind, x.count, x.sample]);
+}
+
+function mergeCacheMissBreakList(list) {
+  if (!Array.isArray(list) || !list.length) return null;
+  const counts = new Map();
+  let ttlMin = null, ttlMax = null, shortMin = null, shortMax = null;
+  const updMin = (cur, v) => {
+    if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return cur;
+    const n = Number(v);
+    return cur === null ? n : Math.min(cur, n);
+  };
+  const updMax = (cur, v) => {
+    if (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) return cur;
+    const n = Number(v);
+    return cur === null ? n : Math.max(cur, n);
+  };
+  for (let i = 0; i < list.length; i++) {
+    const cmb = list[i];
+    if (!cmb || !Array.isArray(cmb.c)) continue;
+    for (let j = 0; j < cmb.c.length; j++) {
+      const it = cmb.c[j];
+      if (!Array.isArray(it)) continue;
+      const reason = it[0], cnt = Number(it[1] || 0);
+      if (!reason || cnt <= 0) continue;
+      counts.set(reason, (counts.get(reason) || 0) + cnt);
+    }
+    ttlMin = updMin(ttlMin, cmb.ttlMin);
+    ttlMax = updMax(ttlMax, cmb.ttlMax);
+    shortMin = updMin(shortMin, cmb.shortMin);
+    shortMax = updMax(shortMax, cmb.shortMax);
+  }
+  if (!counts.size) return null;
+  const c = Array.from(counts.entries()).sort((a, b) => (b[1] - a[1]) || String(a[0]).localeCompare(String(b[0])));
+  return { c, ttlMin, ttlMax, shortMin, shortMax };
+}
+
+function getMainBucketErrBreak(ser, activeSeries, i) {
+  if (!Array.isArray(activeSeries) || !activeSeries.length) {
+    return Array.isArray(ser?.agg?.errBreak) ? (ser.agg.errBreak[i] || null) : null;
+  }
+  const vis = activeSeries.filter(s => s.show);
+  if (!vis.length) return null;
+  if (vis.length === activeSeries.length && Array.isArray(ser?.agg?.errBreak)) {
+    const aggItem = ser.agg.errBreak[i];
+    if (Array.isArray(aggItem) && aggItem.length) return aggItem;
+  }
+  if (vis.some(s => Array.isArray(s.errBreak))) {
+    return mergeErrBreakList(vis.map(s => Array.isArray(s.errBreak) ? s.errBreak[i] : null));
+  }
+  const allInScopeVis = activeSeries.every(s => s.inScope === false || s.show);
+  if (allInScopeVis && Array.isArray(ser?.agg?.errBreak)) {
+    return ser.agg.errBreak[i] || null;
+  }
+  return null;
+}
+
+function getMainBucketCacheMissBreak(ser, activeSeries, i) {
+  if (!Array.isArray(activeSeries) || !activeSeries.length) {
+    return Array.isArray(ser?.agg?.cacheMissBreak) ? (ser.agg.cacheMissBreak[i] || null) : null;
+  }
+  const vis = activeSeries.filter(s => s.show);
+  if (!vis.length) return null;
+  if (vis.length === activeSeries.length && Array.isArray(ser?.agg?.cacheMissBreak)) {
+    const aggItem = ser.agg.cacheMissBreak[i];
+    if (aggItem && Array.isArray(aggItem.c) && aggItem.c.length) return aggItem;
+  }
+  if (vis.some(s => Array.isArray(s.cacheMissBreak))) {
+    return mergeCacheMissBreakList(vis.map(s => Array.isArray(s.cacheMissBreak) ? s.cacheMissBreak[i] : null));
+  }
+  const allInScopeVis = activeSeries.every(s => s.inScope === false || s.show);
+  if (allInScopeVis && Array.isArray(ser?.agg?.cacheMissBreak)) {
+    return ser.agg.cacheMissBreak[i] || null;
+  }
+  return null;
+}
+
+function buildTurnErrTipHtml(tr, errKind) {
+  const rc = Number(tr?.retryCount || 0);
+  const title = `${errKindLabel(errKind)}${rc > 1 ? ` (×${rc})` : ''}`;
+  const sumLine = tr?.errSum
+    ? `<div style="margin-top:3px;color:var(--ink);word-break:break-word;">${escHtml(String(tr.errSum))}</div>`
+    : '';
+  const noteLine = L(
+    '本轮检测到服务端报错或请求中断重试（本地路径、IP/端口与 URL 参数已自动脱敏）；异常轮次已从常规 TTFT 与 P50/P95 聚合中剔除。',
+    'Server error or interrupted retry detected on this turn (local paths, IPs/ports & URL params redacted); excluded from clean TTFT aggregates.'
+  );
+  return `<strong>${escHtml(title)}</strong>${sumLine}<div style="margin-top:3px;color:var(--ink3)">${noteLine}</div>`;
+}
+
+function buildTurnCmrTipHtml(reason, gapSec, tr) {
+  const effGap = (gapSec !== undefined && gapSec !== null) ? gapSec : ((reason === 'ttl_expired' || reason === 'short_gap') ? tr?.gap : null);
+  const dur = fmtGapDur(effGap);
+  switch (reason) {
+    case 'new_session':
+      return L(
+        '<strong>0% 缓存命中 · 新开会话（首轮）</strong><div>会话第 1 轮尚未建立可复用的提示词缓存前缀，本次全量输入属正常冷建缓存。</div>',
+        '<strong>0% Cache Hit · New Session (1st Turn)</strong><div>The first turn of a session has no prior prompt cache prefix yet; full input is expected cold build.</div>'
+      );
+    case 'compact':
+      return L(
+        '<strong>0% 缓存命中 · Compact 上下文压缩</strong><div>上下文压缩重写了历史前缀，原有缓存无法继续命中，本轮重新建立缓存。</div>',
+        '<strong>0% Cache Hit · Context Compaction</strong><div>Compaction rewrote the prompt prefix so previous cache could not match; this turn rebuilds the cache.</div>'
+      );
+    case 'model_switch':
+      return L(
+        '<strong>0% 缓存命中 · 切换模型</strong><div>本轮较上一轮切换了底层模型，不同模型的提示词缓存互不共享。</div>',
+        '<strong>0% Cache Hit · Model Switch</strong><div>Switched models from the previous turn; prompt caches are not shared across models.</div>'
+      );
+    case 'error_retry':
+      return L(
+        '<strong>0% 缓存命中 · 报错 / 重试</strong><div>本轮发生报错或请求中断重试，重发可能切至冷节点或未能复用原有缓存。</div>',
+        '<strong>0% Cache Hit · Error / Retry</strong><div>A server error or retry occurred on this turn, which may route to a cold node or bypass prior cache.</div>'
+      );
+    case 'ttl_expired':
+      return L(
+        `<strong>0% 缓存命中 · 缓存过期${dur ? `（间隔 ${escHtml(dur)}）` : ''}</strong><div>距上一轮无活动间隔达 <strong>${dur ? escHtml(dur) : '≥5m'}</strong>，超出服务端缓存存活窗口后失效重建（Anthropic 标准 5m、Gemini 隐式概率淘汰、Codex 存活通常更长）。</div>`,
+        `<strong>0% Cache Hit · Cache Expired${dur ? ` (gap ${escHtml(dur)})` : ''}</strong><div>Inactivity gap reached <strong>${dur ? escHtml(dur) : '≥5m'}</strong>, exceeding provider cache lifetime (Anthropic standard 5m, Gemini implicit probabilistic eviction, Codex longer-lived).</div>`
+      );
+    case 'short_gap':
+      return L(
+        `<strong>0% 缓存命中 · 短间隔未命中${dur ? `（间隔 ${escHtml(dur)}）` : ''}</strong><div>轮间间隔仅 <strong>${dur ? escHtml(dur) : '&lt;5m'}</strong> 却未命中缓存，可能由系统提示词/工具前缀变动、路由切换至冷节点或隐式缓存 LRU 淘汰引起。</div>`,
+        `<strong>0% Cache Hit · Short-Gap Miss${dur ? ` (gap ${escHtml(dur)})` : ''}</strong><div>Cache missed after only <strong>${dur ? escHtml(dur) : '&lt;5m'}</strong>. Possible causes: prompt/tool prefix change, cold node routing, or implicit LRU eviction.</div>`
+      );
+    default:
+      return `<strong>${escHtml(L('0% 缓存命中', '0% Cache Hit'))}</strong><div>${escHtml(cmrLabel(reason, effGap))}</div>`;
+  }
+}
+
+function renderTurnErrBadge(tr) {
+  const ek = resolveTurnErrKind(tr);
+  if (!ek) return '';
+  const rc = Number(tr?.retryCount || 0);
+  const lbl = `${errKindLabel(ek)}${rc > 1 ? ` ×${rc}` : ''}`;
+  const tip = encodeURIComponent(buildTurnErrTipHtml(tr, ek));
+  return `<span class="err-tag ml-1 q-tip-host" data-tip="${tip}">${escHtml(lbl)}</span>`;
+}
+
+function renderTurnCmrBadge(tr) {
+  if (!tr || !tr.cmr) return '';
+  const gapSec = (tr.cmGap !== undefined && tr.cmGap !== null) ? tr.cmGap : ((tr.cmr === 'ttl_expired' || tr.cmr === 'short_gap') ? tr.gap : null);
+  const lbl = cmrLabel(tr.cmr, gapSec, true);
+  if (!lbl) return '';
+  const tip = encodeURIComponent(buildTurnCmrTipHtml(tr.cmr, gapSec, tr));
+  return `<span class="${cmrBadgeClass(tr.cmr)} ml-1 q-tip-host" data-tip="${tip}">${escHtml(lbl)}</span>`;
 }
 
 function renderLiveBadge() {
@@ -7550,6 +7946,7 @@ function openMetricsModal(focusSec = null) {
           <div><strong style="color:var(--ink)">Zero Hardcoded TTLs</strong>: Providers use different cache windows (Anthropic 5m/1h, OpenAI ~30m+/12h, Gemini dynamic/1h). Instead of guessing an expiry line, the dashboard plots pure empirical hit rates across 9 bins from <code>&lt;30s</code> to <code>&gt;1h</code>.</div>
           <div><strong style="color:var(--ink)">Turn Gap (Request Interval / Inactivity)</strong>: Computed as <code>current turn start − previous turn end</code>, capturing both human thinking and tool/subagent time.</div>
           <div><strong style="color:var(--ink)">Compaction Attribution</strong>: Rewriting history triggers a cold cache build. Overall totals, cost, and headline cache rate include post-compaction turns (matching billing), while <strong>Warm Cache Hit &amp; Gap Decay</strong> exclude first and compaction turns to isolate true interval decay.</div>
+          <div><strong style="color:var(--ink)">0% Cache-Hit Attribution</strong>: Separates log-evidenced causes (<code>1st Turn</code> / <code>Compact</code> / <code>Model Switch</code> / <code>Error/Retry</code>) from gap classification (<code>≥5m</code> labeled <code>Expired</code> with actual gap; <code>&lt;5m</code> labeled <code>Short-gap Miss</code>), noting provider differences (Anthropic standard 5m window, Gemini implicit probabilistic eviction, Codex longer-lived caches).</div>
         </div>`
     },
     {
@@ -7572,6 +7969,7 @@ function openMetricsModal(focusSec = null) {
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
           <div>• <strong>Nested Subagents &amp; Full Turn Loading</strong>: Subagents and Codex <code>guardian_review / Auto-Review</code> sessions roll up under their parent session; expanding loads 100% of turns on demand with pagination.</div>
           <div>• <strong>Honest Stage Latency</strong>: Stage bars (TTFT · Think · Output · Tool) render only when real turn durations exist; turns missing end timestamps show <code>— Unmeasured</code> instead of synthetic estimates.</div>
+          <div>• <strong>Error Classification &amp; Redaction</strong>: Extracts actual error causes from each platform's native logs and automatically redacts local file paths, IPs/ports, and URL query parameters.</div>
           <div>• <strong>Privacy &amp; Safety</strong>: Copies third-party SQLite DBs read-only into isolated temp dirs, binds strictly to <code>127.0.0.1</code>, never reads credentials/cookies, and performs zero background polling.</div>
         </div>`
     }
@@ -7610,6 +8008,7 @@ function openMetricsModal(focusSec = null) {
           <div><strong style="color:var(--ink)">零写死 TTL 规则</strong>：各厂商缓存存活窗口不同（Anthropic 5m / 1h、OpenAI 约 30m 起 / 12h 扩展、Gemini 显式默认 1h / 隐式动态 TTL），本看板<strong>绝不预设固定过期阈值</strong>，按 <code>&lt;30s</code> → <code>30-45m</code> → <code>45-60m</code> → <code>&gt;1h</code> 9 档完整展示实测命中率。</div>
           <div><strong style="color:var(--ink)">轮间间隔（Request Interval / Inactivity）</strong>：官方缓存文档通常称为<strong>无活动时长 / 请求间隔</strong>（inactivity window / time between requests）。计算为 <code>本轮开始时间 − 上一轮结束时间</code>，完整计入人机思考与工具/子代理耗时。</div>
           <div><strong style="color:var(--ink)">上下文压缩（[压缩] / Compaction）归属规则</strong>：压缩重写历史前缀会触发冷建缓存。<strong>总消耗 / 费用 / 整体缓存命中率</strong>完整计入压缩后首轮（与官方账单一致）；<strong>续轮缓存命中率 &amp; 轮间间隔衰减图</strong>将其视同新首轮剔除，以隔离真实间隔衰减。</div>
+          <div><strong style="color:var(--ink)">0% 缓存命中归因</strong>：区分原盘实证（<code>首轮</code> / <code>Compact</code> / <code>切模型</code> / <code>报错重试</code>）与间隔归类（<code>≥5m</code> 标实际间隔为 <code>缓存过期</code>，<code>&lt;5m</code> 标 <code>短间隔未命中</code>），并注明 Anthropic 标准 5m、Gemini 隐式概率淘汰、Codex 缓存存活更长的差异。</div>
         </div>`
     },
     {
@@ -7632,6 +8031,7 @@ function openMetricsModal(focusSec = null) {
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
           <div>• <strong>层级归并 &amp; 全量轮次</strong>：子代理（Subagent）与 Codex 安全审查（<code>guardian_review / Auto-Review</code>）归并至所属主会话内；所有会话标记完整起止日期（<code>MM/DD HH:MM → MM/DD HH:MM</code>），展开按需毫秒级加载 100% 全量轮次并分页展示。</div>
           <div>• <strong>阶段耗时（绝不伪造）</strong>：单轮仅在日志具备真实耗时测量时绘制「首字 · 思考 · 输出 · 工具」阶段条；缺结束时间戳的轮次直接显示 <code>— 未计耗时</code>。</div>
+          <div>• <strong>报错归类与脱敏</strong>：从各平台原盘日志提取真实错误原因并自动脱敏本地路径、IP/端口与 URL 参数。</div>
           <div>• <strong>零封号红线</strong>：仅只读本地磁盘日志与 <code>?mode=ro</code> SQLite，仅绑定 <code>127.0.0.1</code>，绝不碰 <code>auth.json</code> / Keychain，无后台轮询、无流量代理。</div>
         </div>`
     }
@@ -7672,9 +8072,15 @@ let LAST_CTX = null;
 const ZOOM_SVG_SM = '<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg>';
 function fmtTurnAnomBadges(tr) {
   const arr = [];
+  const ek = resolveTurnErrKind(tr);
   const rc = Number(tr.retryCount || 0);
-  if (tr.retry || tr.err || rc > 0) arr.push(`<span class="anom-err">${L('报错重试', 'Retry')}${rc > 1 ? ` ×${rc}` : ''}</span>`);
+  if (ek) arr.push(`<span class="err-tag">${escHtml(errKindLabel(ek))}${rc > 1 ? ` ×${rc}` : ''}</span>`);
   if (tr.compaction) arr.push(`<span class="anom-cp">${L('压缩', 'Compact')}</span>`);
+  if (tr.cmr && !(tr.compaction && tr.cmr === 'compact')) {
+    const gapSec = (tr.cmGap !== undefined && tr.cmGap !== null) ? tr.cmGap : ((tr.cmr === 'ttl_expired' || tr.cmr === 'short_gap') ? tr.gap : null);
+    const cLbl = cmrLabel(tr.cmr, gapSec, true);
+    if (cLbl) arr.push(`<span class="${cmrBadgeClass(tr.cmr)}">${escHtml(cLbl)}</span>`);
+  }
   return arr.join(' ');
 }
 
@@ -7979,7 +8385,7 @@ function openChartZoomModal(spec, opts = {}) {
       box.querySelectorAll('[data-zm-ml]').forEach(b => b.onclick = () => { ST.visMain[b.dataset.zmMl] = !ST.visMain[b.dataset.zmMl]; render(); openChartZoomModal('main', { inPlace: true }); });
       box.querySelectorAll('[data-zm-opt]').forEach(b => b.onclick = () => { ST.zoomOpt[b.dataset.zmOpt] = !ST.zoomOpt[b.dataset.zmOpt]; openChartZoomModal('main', { inPlace: true }); });
       const rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh');
-      box.querySelectorAll('.zm-hit').forEach(r => r.onmouseenter = () => {
+      const showMainIdx = r => {
         const i = Number(r.dataset.zi), x = xAt(i);
         if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
         const parts = activeSeries.map((s, si) => {
@@ -7995,7 +8401,32 @@ function openChartZoomModal(spec, opts = {}) {
             return '';
           }
         }).filter(Boolean).join(' &nbsp;·&nbsp; ');
-        if (rd) rd.innerHTML = `<strong style="color:var(--ink)">${escHtml(ser.labels[i])}</strong><span class="truncate">${parts || L('该时段无调用 (—)','No calls in bucket (—)')}</span>`;
+        let extra = '';
+        if (ST.kpi === 'waste') {
+          const eb = getMainBucketErrBreak(ser, activeSeries, i);
+          const ebHtml = fmtErrBreakHtml(eb);
+          if (ebHtml) {
+            const topSample = getErrBreakTopSample(eb);
+            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? ` <span style="color:var(--ink3)">(${escHtml(topSample)})</span>` : ''}`;
+          }
+        } else if (ST.kpi === 'cache') {
+          const cmb = getMainBucketCacheMissBreak(ser, activeSeries, i);
+          const cmbHtml = fmtCacheMissBreakHtml(cmb);
+          if (cmbHtml) {
+            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}`;
+          }
+        } else if (activeSeries.some(s => s.show && s.retryCnt && s.retryCnt[i] > 0)) {
+          const eb = getMainBucketErrBreak(ser, activeSeries, i);
+          const ebHtml = fmtErrBreakHtml(eb);
+          if (ebHtml) {
+            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}`;
+          }
+        }
+        if (rd) rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(ser.labels[i])}</strong><span class="zm-rd-body">${(parts || L('该时段无调用 (—)','No calls in bucket (—)')) + extra}</span>`;
+      };
+      box.querySelectorAll('.zm-hit').forEach(r => {
+        r.onmouseenter = () => showMainIdx(r);
+        r.onclick = () => showMainIdx(r);
       });
     };
   } else if (spec === 'tps') {
@@ -8157,17 +8588,26 @@ function openChartZoomModal(spec, opts = {}) {
       box.querySelectorAll('[data-zm-bm]').forEach(b => b.onclick = () => { ST.bm = b.dataset.zmBm; render(); openChartZoomModal('bar', { inPlace: true }); });
       box.querySelectorAll('[data-zm-bl]').forEach(b => b.onclick = () => { ST.visBar[b.dataset.zmBl] = !ST.visBar[b.dataset.zmBl]; render(); openChartZoomModal('bar', { inPlace: true }); });
       const rd = document.getElementById('zm-rd');
-      box.querySelectorAll('.zm-hit').forEach(g => g.onmouseenter = () => {
+      const showBarIdx = g => {
         const v = bVals[Number(g.dataset.zi)];
-        if (!rd) return;
+        if (!rd || !v) return;
         if (ST.bm === 'calls') {
           const parts = v.segs.map(s => `${escHtml(s.h.id)} <strong style="color:var(--${s.h.txKey})">${s.val}</strong>`).join(' · ');
-          rd.innerHTML = `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${parts || '0'} (${L('合计','Total')} ${v.tot})</span>`;
+          rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="zm-rd-body">${parts || '0'} (${L('合计','Total')} ${v.tot})</span>`;
+        } else if (!v.hasCalls) {
+          rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="zm-rd-body">${L('该时段无调用','No calls in bucket')}</span>`;
         } else {
-          rd.innerHTML = !v.hasCalls
-            ? `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${L('该时段无调用','No calls in bucket')}</span>`
-            : `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${L('正常','Clean')} <strong style="color:var(--g-tx)">${v.rawOk}%</strong> · ${L('错误/重试','Err/Retry')} <strong style="color:var(--w-tx)">${v.rawWaste}%</strong></span>`;
+          const ebHtml = fmtErrBreakHtml(v.errBreak);
+          const topSample = ebHtml ? getErrBreakTopSample(v.errBreak) : '';
+          const errPart = ebHtml
+            ? ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? ` <span style="color:var(--ink3)">(${escHtml(topSample)})</span>` : ''}`
+            : '';
+          rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="zm-rd-body">${L('正常','Clean')} <strong style="color:var(--g-tx)">${v.rawOk}%</strong> · ${L('错误/重试','Err/Retry')} <strong style="color:var(--w-tx)">${v.rawWaste}%</strong>${errPart}</span>`;
         }
+      };
+      box.querySelectorAll('.zm-hit').forEach(g => {
+        g.onmouseenter = () => showBarIdx(g);
+        g.onclick = () => showBarIdx(g);
       });
     };
   } else if (spec && typeof spec === 'object' && spec.kind === 'sess') {
@@ -8191,9 +8631,9 @@ function openChartZoomModal(spec, opts = {}) {
       <button data-zm-ssub="ctx_cpt" class="pill-b ${subMode==='ctx_cpt'?'active':''}">${L('上下文×费','Ctx×Cost')}</button>
     </div>`;
 
-    const errCnt = dispTurns.filter(tr => tr.retry || tr.err).length;
+    const errCnt = dispTurns.filter(tr => isTurnErr(tr)).length;
     const cpCnt = dispTurns.filter(tr => tr.compaction).length;
-    const anomTotal = dispTurns.filter(tr => tr.retry || tr.err || tr.compaction).length;
+    const anomTotal = dispTurns.filter(tr => isTurnErr(tr) || tr.compaction).length;
 
     if (subMode === 'gap_decay') {
       const gn = sGapBins.length;
@@ -8246,7 +8686,7 @@ function openChartZoomModal(spec, opts = {}) {
       if (curSlice === 'last50' && dispTurns.length > 50) slicedTurns = dispTurns.slice(-50);
       else if (curSlice === 'first' && dispTurns.length > 10) slicedTurns = dispTurns.slice(0, Math.ceil(dispTurns.length / 2));
       else if (curSlice === 'second' && dispTurns.length > 10) slicedTurns = dispTurns.slice(Math.floor(dispTurns.length / 2));
-      else if (curSlice === 'anom' && anomTotal > 0) slicedTurns = dispTurns.filter(tr => tr.retry || tr.err || tr.compaction);
+      else if (curSlice === 'anom' && anomTotal > 0) slicedTurns = dispTurns.filter(tr => isTurnErr(tr) || tr.compaction);
       if (!slicedTurns.length) slicedTurns = dispTurns;
 
       const bigTurns = sampleTurnsForChart(slicedTurns, 420);
@@ -8271,7 +8711,7 @@ function openChartZoomModal(spec, opts = {}) {
         const yg = v => (Math.min(v, maxG) / maxG) * (H - pT - pB);
         const maxGLbl = rawMaxG > 3600 ? '≥60m' : maxG >= 120 ? `${Math.round(maxG/60)}m` : `${maxG}s`;
         const cPts = bigTurns.map((tr, i) => [sx(i), yc(tr.cache)]);
-        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => (tr.retry || tr.err) ? `<polygon points="${sx(i)},${yc(tr.cache)-6} ${sx(i)+6},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+6} ${sx(i)-6},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
+        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${sx(i)},${yc(tr.cache)-6} ${sx(i)+6},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+6} ${sx(i)-6},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
         legendHtml = `<button data-zm-opt="sessCacheLine" class="leg-btn ${!ST.zoomOpt.sessCacheLine?'off':''}" title="${L('点击显示/隐藏缓存命中率折线','Toggle cache hit line')}"><i class="w-3 h-[2.5px]" style="background:${col}"></i>${L('缓存命中率 (%) · 左轴','Cache Hit (%) · Left')}</button>
           <button data-zm-opt="sessGapBars" class="leg-btn ${!ST.zoomOpt.sessGapBars?'off':''}"><i class="w-2.5 h-2.5 rounded-sm" style="background:${ink3};opacity:0.35"></i>${L('轮间间隔 · 右轴','Turn Gap · Right')}</button>
           <button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错重试','Retries')} (${errCnt})</button>
@@ -8298,7 +8738,7 @@ function openChartZoomModal(spec, opts = {}) {
         const yCpt = v => pT + (H - pT - pB) - (v / maxCpt) * (H - pT - pB);
         const p1 = bigTurns.map((tr, i) => [sx(i), yCtx(tr.inK)]);
         const p2 = bigTurns.map((tr, i) => [sx(i), yCpt(tr.cpt)]);
-        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => (tr.retry || tr.err) ? `<polygon points="${sx(i)},${yCtx(tr.inK)-6} ${sx(i)+6},${yCtx(tr.inK)} ${sx(i)},${yCtx(tr.inK)+6} ${sx(i)-6},${yCtx(tr.inK)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
+        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${sx(i)},${yCtx(tr.inK)-6} ${sx(i)+6},${yCtx(tr.inK)} ${sx(i)},${yCtx(tr.inK)+6} ${sx(i)-6},${yCtx(tr.inK)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
         legendHtml = `<button data-zm-opt="sessCtxLine" class="leg-btn ${!ST.zoomOpt.sessCtxLine?'off':''}"><i class="w-3.5 h-[2.5px]" style="background:${col}"></i>${L('实线 · 上下文输入 (k) 左轴','Solid · Context Input (k) Left')}</button>
           <button data-zm-opt="sessCptLine" class="leg-btn ${!ST.zoomOpt.sessCptLine?'off':''}"><i class="w-3.5 h-0" style="border-top:2.5px dashed ${rCol}"></i>${L('虚线 · 单轮费用 ($) 右轴','Dashed · Turn Cost ($) Right')}</button>
           <button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错重试','Retries')} (${errCnt})</button>
@@ -8332,7 +8772,7 @@ function openChartZoomModal(spec, opts = {}) {
         const maxCpt = Math.max(arrMax(bigTurns.map(tr => tr.cpt), 0.2), 0.2) * 1.15;
         const yCtx = v => pT + (H - pT - pB) - (v / maxCtx) * (H - pT - pB);
         const yCpt = v => pT + (H - pT - pB) - (v / maxCpt) * (H - pT - pB);
-        box.querySelectorAll('.zm-hit').forEach(r => r.onmouseenter = () => {
+        const showSessIdx = r => {
           const i = Number(r.dataset.zi), tr = bigTurns[i];
           if (!tr) return;
           const x = sx(i);
@@ -8346,7 +8786,12 @@ function openChartZoomModal(spec, opts = {}) {
           const tsPart = tr.tsStr ? `<span style="color:var(--ink3)">${escHtml(tr.tsStr)}</span> · ` : '';
           const anomPart = fmtTurnAnomBadges(tr);
           const uncPart = tr.uncK !== undefined ? L(`（新入 ${tr.uncK}k）`, ` (uncached ${tr.uncK}k)`) : '';
-          if (rd) rd.innerHTML = `<span class="flex items-center gap-1.5 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span>${tsPart}${L('间隔','Gap')} <strong style="color:var(--ink)">${fmtGap(tr.gap)}</strong> · ${L('上下文','Ctx')} <strong style="color:${tx}">${tr.inK}k</strong> · ${L('缓','Cache')} <strong>${tr.cache}%</strong>${uncPart} · ${L('费用','Cost')} <strong style="color:${rCol}">$${tr.cpt.toFixed(2)}</strong></span>`;
+          const errSumPart = tr.errSum ? ` · <span style="color:var(--ink3)">${escHtml(String(tr.errSum))}</span>` : '';
+          if (rd) rd.innerHTML = `<span class="flex flex-wrap items-center gap-1.5 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span class="zm-rd-body">${tsPart}${L('间隔','Gap')} <strong style="color:var(--ink)">${fmtGap(tr.gap)}</strong> · ${L('上下文','Ctx')} <strong style="color:${tx}">${tr.inK}k</strong> · ${L('缓','Cache')} <strong>${tr.cache}%</strong>${uncPart} · ${L('费用','Cost')} <strong style="color:${rCol}">$${tr.cpt.toFixed(2)}</strong>${errSumPart}</span>`;
+        };
+        box.querySelectorAll('.zm-hit').forEach(r => {
+          r.onmouseenter = () => showSessIdx(r);
+          r.onclick = () => showSessIdx(r);
         });
       };
       }
@@ -9023,16 +9468,22 @@ function render(opts = {}) {
     ? [{
         h: { ...selModHarness, id: selMod.id },
         show: true,
+        inScope: true,
         isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[selMod.id]?.otpsEst ?? kpi.rawEst),
         vals: pickSeriesVals(selModBucket),
-        retryCnt: selModBucket?.retryCnt || []
+        retryCnt: selModBucket?.retryCnt || [],
+        errBreak: selModBucket?.errBreak || null,
+        cacheMissBreak: selModBucket?.cacheMissBreak || null
       }]
     : activeHarnesses.map(h => ({
         h,
         show: ST.visMain[h.id] && (ST.pf === 'all' || ST.pf === h.id),
+        inScope: ST.pf === 'all' || ST.pf === h.id,
         isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[h.id]?.otpsEst ?? kpi.rawEst),
         vals: pickSeriesVals(ser.byPf[h.id]),
-        retryCnt: ser.byPf[h.id]?.retryCnt || []
+        retryCnt: ser.byPf[h.id]?.retryCnt || [],
+        errBreak: ser.byPf[h.id]?.errBreak || null,
+        cacheMissBreak: ser.byPf[h.id]?.cacheMissBreak || null
       }));
 
   const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
@@ -9267,6 +9718,13 @@ function render(opts = {}) {
     const selBadge = isModSel
       ? `<span class="ml-1.5 inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold align-middle" style="background:color-mix(in srgb,${col} 22%,transparent);color:${tx};border:1px solid color-mix(in srgb,${col} 40%,transparent)">${L('已选 ×','Selected ×')}</span>`
       : '';
+    const mErrTipHtml = buildErrBreakTipHtml(
+      m.errBreak,
+      `${m.id} · ${L('错误/重试分布', 'Error / Retry Breakdown')} (${m.waste.toFixed(1)}%)`
+    );
+    const wasteCell = mErrTipHtml
+      ? `<span class="q-tip-host underline decoration-dotted" style="${m.waste > 5 ? `color:${wTx}` : ''}" data-tip="${encodeURIComponent(mErrTipHtml)}">${m.waste.toFixed(1)}%</span>`
+      : `${m.waste.toFixed(1)}%`;
     return `
       <tr data-mod="${mIdEsc}" data-mod-pf="${escHtml(m.pf)}" class="row-h ${isModSel?'sel':''} ${isModDim?'dim':''} l4" style="${isModSel?`--sel-col:${col};`:''}">
         <td class="py-1.5 pr-3 font-semibold whitespace-nowrap">${isAutoRev ? `<span class="q-tip-host underline decoration-dotted" data-tip="${autoRevTip}">${mIdEsc}</span>` : mIdEsc} <span class="l5">${escHtml(m.sub)}</span>${selBadge}</td>
@@ -9276,7 +9734,7 @@ function render(opts = {}) {
         <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${ttftCell}</td>
         <td class="py-1.5 px-2 text-right whitespace-nowrap">${spCellHtml}</td>
         <td class="py-1.5 px-2 text-right whitespace-nowrap">${otpsPrimary}<span class="l5"> / ${mE2e.toFixed(1)}</span></td>
-        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${m.waste.toFixed(1)}%</td>
+        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${wasteCell}</td>
         <td class="py-1.5 pl-2 text-right font-semibold whitespace-nowrap">$${m.cost.toFixed(1)}</td>
       </tr>`;
   }).join('') || `<tr><td colspan="9" class="py-4 text-center l5">${L('当前时间窗口内暂无模型调用记录','No model calls in current range')}</td></tr>`;
@@ -9398,28 +9856,44 @@ function render(opts = {}) {
           }
         }
       }
+      const barErrChunks = [];
+      const allPfScoped = !selMod && scopeCallHarnesses.length === activeHarnesses.length;
+      if (allPfScoped && Array.isArray(ser.agg?.errBreak)) {
+        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
+      } else if (selMod && Array.isArray(ser.byPf[selMod.id]?.errBreak)) {
+        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.byPf[selMod.id].errBreak[k]);
+      } else if (!selMod && scopeCallHarnesses.some(h => Array.isArray(ser.byPf[h.id]?.errBreak))) {
+        for (let k = gi; k < sliceEnd; k++) {
+          for (const h of scopeCallHarnesses) {
+            if (Array.isArray(ser.byPf[h.id]?.errBreak)) barErrChunks.push(ser.byPf[h.id].errBreak[k]);
+          }
+        }
+      } else if (Array.isArray(ser.agg?.errBreak) && !(selMod && selMod._empty)) {
+        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
+      }
+      const barErrBreak = mergeErrBreakList(barErrChunks);
       if (Array.isArray(rCntArr)) {
         if (cSum <= 0) {
-          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0 });
+          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
         } else {
           const rawWaste = +Math.min(100, Math.max(0, (rSum / cSum) * 100)).toFixed(1);
           const rawOk = +(100 - rawWaste).toFixed(1);
           const drawOk = ST.visBar.ok ? rawOk : 0;
           const drawWaste = ST.visBar.waste ? rawWaste : 0;
-          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste });
+          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
         }
       } else {
         let wSum = 0, wCnt = 0;
         const wArr = ser.agg.wastePct || [];
         for (let k = gi; k < sliceEnd; k++) { if (wArr[k] !== null && wArr[k] !== undefined) { wSum += wArr[k]; wCnt++; } }
         if (wCnt === 0) {
-          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0 });
+          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
         } else {
           const rawWaste = +Math.min(100, Math.max(0, wSum / wCnt)).toFixed(1);
           const rawOk = +(100 - rawWaste).toFixed(1);
           const drawOk = ST.visBar.ok ? rawOk : 0;
           const drawWaste = ST.visBar.waste ? rawWaste : 0;
-          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste });
+          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
         }
       }
     }
@@ -9759,8 +10233,10 @@ function renderSessionsSection(sctx, opts = {}) {
                           const cRawTxt = tr.raw==='-' ? 'N/A' : (tr.rawEst ? `${ep}${tr.raw}` : `${tr.raw}`);
                           const cE2eTxt = (tr.e2e !== undefined ? tr.e2e : tr.vis) > 0 ? (tr.e2e !== undefined ? tr.e2e : tr.vis) : '—';
                           const cmdEsc = escHtml(tr.cmd);
-                          const cRc = Number(tr.retryCount || 0);
-                          return `<tr class="l5b" style="${cOutOfWin?'opacity:0.52;':''}"><td class="py-0.5 pr-2" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+escHtml(tr.tsFull):''}">#${tr.n} <span class="l5">${cmdEsc}</span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err||cRc>0)?`<span class="anom-err ml-1">${L('报错重试','Retry')}${cRc>1?` ×${cRc}`:''}</span>`:''}${cOutOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td><td class="py-0.5 px-1.5 text-right" style="color:var(--ink2)">${fmtGap(tr.gap)}</td><td class="py-0.5 px-1.5 text-right">${(tr.inK+tr.out/1000).toFixed(1)}k <span style="color:${tx}">(${tr.cache}%)</span></td><td class="py-0.5 px-1.5 text-right">${tr.out}</td><td class="py-0.5 px-1.5 text-right">${cTtftTxt}</td><td class="py-0.5 px-1.5 text-right"><span class="font-semibold" style="color:${tr.raw==='-'?'var(--ink3)':tx}">${cRawTxt}</span><span class="l5">/${cE2eTxt}</span></td><td class="py-0.5 pl-1.5 text-right">$${tr.cpt.toFixed(2)}</td></tr>`;
+                          const cHasErr = isTurnErr(tr);
+                          const cErrBadge = renderTurnErrBadge(tr);
+                          const cCmrBadge = renderTurnCmrBadge(tr);
+                          return `<tr class="l5b" style="${cHasErr?`background:color-mix(in srgb,${wCol} 8%,transparent);`:''}${cOutOfWin?'opacity:0.52;':''}"><td class="py-0.5 pr-2 whitespace-nowrap turn-id-cell" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+escHtml(tr.tsFull):''}${tr.errSum?' · '+escHtml(String(tr.errSum)):''}"><span class="turn-cmd-trunc">#${tr.n} <span class="l5">${cmdEsc}</span></span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${cErrBadge}${cOutOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td><td class="py-0.5 px-1.5 text-right whitespace-nowrap" style="color:var(--ink2)">${fmtGap(tr.gap)}</td><td class="py-0.5 px-1.5 text-right whitespace-nowrap">${(tr.inK+tr.out/1000).toFixed(1)}k <span style="color:${tr.cache<75?wTx:tx}">(${tr.cache}%)</span>${cCmrBadge}</td><td class="py-0.5 px-1.5 text-right whitespace-nowrap">${tr.out}</td><td class="py-0.5 px-1.5 text-right whitespace-nowrap">${cTtftTxt}</td><td class="py-0.5 px-1.5 text-right whitespace-nowrap"><span class="font-semibold" style="color:${tr.raw==='-'?'var(--ink3)':tx}">${cRawTxt}</span><span class="l5">/${cE2eTxt}</span></td><td class="py-0.5 pl-1.5 text-right whitespace-nowrap">$${tr.cpt.toFixed(2)}</td></tr>`;
                         }).join('')}</tbody>
                       </table>
                       ${ctTotPages > 1 ? `
@@ -9816,7 +10292,7 @@ function renderSessionsSection(sctx, opts = {}) {
       const tickMinGap = Math.max(46, (`#${maxTurnNum}`.length * 7.5) + 16);
       const tickSet = new Set(pickNiceTickIndices(sn, sx, tickMinGap));
       let inner = '';
-      const sErrCnt = dispTurns.filter(tr => tr.retry || tr.err).length;
+      const sErrCnt = dispTurns.filter(tr => isTurnErr(tr)).length;
       const sCpCnt = dispTurns.filter(tr => tr.compaction).length;
       const anomHint = (sErrCnt || sCpCnt) ? ` · ${sErrCnt?`◆${L('报错','Err')}${sErrCnt}`:''}${sErrCnt&&sCpCnt?' ':''}${sCpCnt?`┆${L('压','Cmp')}${sCpCnt}`:''}` : '';
       let defaultRd = `Turn #${chartTurns[0].n}–#${chartTurns[chartTurns.length-1].n}${anomHint} · ${L('悬停看时间戳','Hover for timestamps')}`;
@@ -9830,7 +10306,7 @@ function renderSessionsSection(sctx, opts = {}) {
         const cPts = chartTurns.map((tr,i)=>[sx(i),yc(tr.cache)]);
         const maxGLbl = rawMaxG > 3600 ? '≥60m' : maxG >= 120 ? `${Math.round(maxG/60)}m` : `${maxG}s`;
         const cpLines = chartTurns.map((tr,i)=>tr.compaction?`<line x1="${sx(i)}" y1="${spT}" x2="${sx(i)}" y2="${SH-spB}" stroke="${rCol}" stroke-dasharray="2.5 2.5" opacity="0.55"/>`:'').join('');
-        const errDiamonds = chartTurns.map((tr,i)=>(tr.retry||tr.err)?`<polygon points="${sx(i)},${yc(tr.cache)-4} ${sx(i)+4},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+4} ${sx(i)-4},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
+        const errDiamonds = chartTurns.map((tr,i)=>isTurnErr(tr)?`<polygon points="${sx(i)},${yc(tr.cache)-4} ${sx(i)+4},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+4} ${sx(i)-4},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
         inner = `
           <line x1="${spL}" y1="${yc(100)}" x2="${SW-spR}" y2="${yc(100)}" stroke="${grid}"/>
           <line x1="${spL}" y1="${yc(50)}" x2="${SW-spR}" y2="${yc(50)}" stroke="${grid}"/>
@@ -9876,7 +10352,7 @@ function renderSessionsSection(sctx, opts = {}) {
         const yCtx=v=>spT+(SH-spT-spB)-(v/maxCtx)*(SH-spT-spB), yCpt=v=>spT+(SH-spT-spB)-(v/maxCpt)*(SH-spT-spB);
         const p1=chartTurns.map((tr,i)=>[sx(i),yCtx(tr.inK)]), p2=chartTurns.map((tr,i)=>[sx(i),yCpt(tr.cpt)]);
         const cpLines = chartTurns.map((tr,i)=>tr.compaction?`<line x1="${sx(i)}" y1="${spT}" x2="${sx(i)}" y2="${SH-spB}" stroke="${rCol}" stroke-dasharray="2.5 2.5" opacity="0.55"/>`:'').join('');
-        const errDiamonds = chartTurns.map((tr,i)=>(tr.retry||tr.err)?`<polygon points="${sx(i)},${yCtx(tr.inK)-4} ${sx(i)+4},${yCtx(tr.inK)} ${sx(i)},${yCtx(tr.inK)+4} ${sx(i)-4},${yCtx(tr.inK)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
+        const errDiamonds = chartTurns.map((tr,i)=>isTurnErr(tr)?`<polygon points="${sx(i)},${yCtx(tr.inK)-4} ${sx(i)+4},${yCtx(tr.inK)} ${sx(i)},${yCtx(tr.inK)+4} ${sx(i)-4},${yCtx(tr.inK)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
         inner = `
           ${cpLines}
           ${sn>1?`<polyline points="${pStr(p1)}" fill="none" stroke="${col}" stroke-width="2.0"/><polyline points="${pStr(p2)}" fill="none" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="4 2"/>`:''}
@@ -10021,16 +10497,14 @@ function renderSessionsSection(sctx, opts = {}) {
                             </div>
                             <span class="w-9 text-right shrink-0">${tot.toFixed(1)}s</span>
                           </div>`;
-                      const trRc = Number(tr.retryCount || 0);
-                      const trRetryTip = encodeURIComponent(L(
-                        `<strong>报错 / 重试轮次${trRc>1?`（重试 ×${trRc}）`:''}</strong><div>本轮前检测到服务端报错（ERROR_MESSAGE）或请求中断，自动重发后可能会切换后端节点并导致缓存未命中；已自动从常规 TTFT 均值与 P50/P95 聚合统计中剔除。</div>`,
-                        `<strong>Error / Retry Turn${trRc>1?` (×${trRc})`:''}</strong><div>A server error or interrupted request occurred before this turn; retries can route to another backend node and trigger cache misses. Excluded from clean TTFT aggregates.</div>`
-                      ));
+                      const trHasErr = isTurnErr(tr);
+                      const trErrBadge = renderTurnErrBadge(tr);
+                      const trCmrBadge = renderTurnCmrBadge(tr);
                       const trTurnTip = tr.tsFull ? encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc}</strong><div>${L('触发时间：','Timestamp: ')}<strong style="color:var(--ink)">${tsFullEsc}</strong></div>${tr.uncK!==undefined?`<div>${L('新输入：','Uncached: ')}<strong style="color:var(--w-tx)">${tr.uncK}k</strong> · ${L('总输入：','Total In: ')}<strong>${tr.inK}k</strong></div>`:''}`) : '';
-                      return `<tr class="l5b" style="${(tr.retry||tr.err||trRc>0)?`background:color-mix(in srgb,${wCol} 8%,transparent);`:''}${outOfWin?'opacity:0.52;':''}">
-                        <td class="py-1.5 pr-1 font-semibold whitespace-nowrap max-w-[122px] truncate" style="color:var(--ink)" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+tsFullEsc:''}"><span class="${trTurnTip?'q-tip-host':''}" ${trTurnTip?`data-tip="${trTurnTip}"`:''}>#${tr.n} <span class="l5">${cmdEsc}</span></span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${(tr.retry||tr.err||trRc>0)?`<span class="anom-err ml-1 q-tip-host" data-tip="${trRetryTip}">${L('报错重试','Retry')}${trRc>1?` ×${trRc}`:''}</span>`:''}${outOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td>
+                      return `<tr class="l5b" style="${trHasErr?`background:color-mix(in srgb,${wCol} 8%,transparent);`:''}${outOfWin?'opacity:0.52;':''}">
+                        <td class="py-1.5 pr-1 font-semibold whitespace-nowrap turn-id-cell" style="color:var(--ink)" title="#${tr.n} ${cmdEsc}${tr.tsFull?' · '+tsFullEsc:''}${tr.errSum?' · '+escHtml(String(tr.errSum)):''}"><span class="turn-cmd-trunc ${trTurnTip?'q-tip-host':''}" ${trTurnTip?`data-tip="${trTurnTip}"`:''}>#${tr.n} <span class="l5">${cmdEsc}</span></span>${tr.compaction?`<span class="anom-cp ml-1">${L('压缩','Compact')}</span>`:''}${trErrBadge}${outOfWin?`<span class="ml-1 p-lbl">${L('[历史]','[older]')}</span>`:''}</td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap" style="color:var(--ink2)">${fmtGap(tr.gap)}</td>
-                        <td class="py-1.5 px-0.5 text-right whitespace-nowrap"><strong style="color:var(--ink)">${turnTokK}k</strong> <span style="color:${tr.cache<75?wTx:tx}">(${tr.cache}%)</span></td>
+                        <td class="py-1.5 px-0.5 text-right whitespace-nowrap"><strong style="color:var(--ink)">${turnTokK}k</strong> <span style="color:${tr.cache<75?wTx:tx}">(${tr.cache}%)</span>${trCmrBadge}</td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap">${tr.out}<span class="l5">(${tr.reas})</span></td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap" style="color:var(--ink2)">${trTtftHtml}</td>
                         <td class="py-1.5 px-0.5 text-right whitespace-nowrap">${trOtpsHtml}<span class="l5">/${trE2eDisp}</span></td>
@@ -10260,7 +10734,7 @@ function wireSessionsSection(sessDispMap, sessGapMap) {
       if (rd) {
         const tsPart = tr.tsStr ? `<span style="color:var(--ink3)">${escHtml(tr.tsStr)}</span> · ` : '';
         const anomPart = fmtTurnAnomBadges(tr);
-        rd.innerHTML = `<span class="flex items-center gap-1.5 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span>${tsPart}${L('隔','Gap')} <strong>${fmtGap(tr.gap)}</strong> · ${L('缓','Cache')} <strong style="color:var(--c-tx)">${tr.cache}%</strong> · $${tr.cpt.toFixed(2)}</span>`;
+        rd.innerHTML = `<span class="flex flex-wrap items-center gap-1 shrink-0"><strong style="color:var(--ink)">#${tr.n} ${escHtml(tr.cmd)}</strong>${anomPart}</span><span>${tsPart}${L('隔','Gap')} <strong>${fmtGap(tr.gap)}</strong> · ${L('缓','Cache')} <strong style="color:var(--c-tx)">${tr.cache}%</strong> · $${tr.cpt.toFixed(2)}</span>`;
       }
     };
     r.onmouseleave = () => {
@@ -10648,7 +11122,28 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
           }
           return '';
         }).join('');
-        mTip.innerHTML = `<div class="l4 font-semibold mb-0.5">${escHtml(ser.labels[i])}</div>${rowsHtml}`;
+        let tipExtra = '';
+        if (ST.kpi === 'waste') {
+          const eb = getMainBucketErrBreak(ser, activeSeries, i);
+          const ebHtml = fmtErrBreakHtml(eb);
+          if (ebHtml) {
+            const topSample = getErrBreakTopSample(eb);
+            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? `<div class="m-tip-sample">${escHtml(topSample)}</div>` : ''}</div>`;
+          }
+        } else if (ST.kpi === 'cache') {
+          const cmb = getMainBucketCacheMissBreak(ser, activeSeries, i);
+          const cmbHtml = fmtCacheMissBreakHtml(cmb);
+          if (cmbHtml) {
+            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}</div>`;
+          }
+        } else if (activeSeries.some(s => s.show && s.retryCnt && s.retryCnt[i] > 0)) {
+          const eb = getMainBucketErrBreak(ser, activeSeries, i);
+          const ebHtml = fmtErrBreakHtml(eb);
+          if (ebHtml) {
+            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}</div>`;
+          }
+        }
+        mTip.innerHTML = `<div class="l4 font-semibold mb-0.5">${escHtml(ser.labels[i])}</div>${rowsHtml}${tipExtra}`;
         mTip.classList.remove('hidden');
         const rect = mSvg.getBoundingClientRect();
         const boxW = rect.width || 900, boxH = rect.height || H;
@@ -10728,14 +11223,21 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
         if (!v) return;
         if (ST.bm==='calls') {
           const parts = v.segs.map(s=>`${escHtml(s.h.short)} <strong style="color:var(--${s.h.txKey})">${s.val}</strong>`).join(' · ');
-          bRd.innerHTML = `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="truncate">${parts || '0'}</span>`;
+          bRd.removeAttribute('title');
+          bRd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="truncate">${parts || '0'}</span>`;
+        } else if (!v.hasCalls) {
+          bRd.removeAttribute('title');
+          bRd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${L('该时段无调用 (—)','No calls in bucket (—)')}</span>`;
         } else {
-          bRd.innerHTML = !v.hasCalls
-            ? `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${L('该时段无调用 (—)','No calls in bucket (—)')}</span>`
-            : `<strong style="color:var(--ink)">${escHtml(v.lb)}</strong><span>${L('正常','Clean')} <strong style="color:var(--g-tx)">${v.rawOk}%</strong> · ${L('错误/重试','Err/Retry')} <strong style="color:var(--w-tx)">${v.rawWaste}%</strong></span>`;
+          const ebHtml = fmtErrBreakHtml(v.errBreak);
+          const ebPlain = fmtErrBreakText(v.errBreak, true);
+          const errSuffix = ebHtml ? ` · <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}` : '';
+          bRd.setAttribute('title', `${v.lb} · ${L('正常','Clean')} ${v.rawOk}% · ${L('错误/重试','Err/Retry')} ${v.rawWaste}%${ebPlain ? ` · ${L('报错','Errors')}: ${ebPlain}` : ''}`);
+          bRd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(v.lb)}</strong><span class="${ebHtml ? 'rd-scroll' : 'truncate'}">${L('正常','Clean')} <strong style="color:var(--g-tx)">${v.rawOk}%</strong> · ${L('错误/重试','Err/Retry')} <strong style="color:var(--w-tx)">${v.rawWaste}%</strong>${errSuffix}</span>`;
         }
       },
       () => {
+        bRd.removeAttribute('title');
         bRd.innerHTML = `<span class="truncate">${escHtml(barDefTxt)}</span>`;
       }
     );

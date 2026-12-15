@@ -21,6 +21,7 @@ from typing import Any
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
 from .common import (
+    classify_and_sanitize_error,
     clean_title,
     extract_json_object_after_key,
     format_reset_countdown,
@@ -45,6 +46,8 @@ _CL_ANTH_ID_RE = re.compile(rb'"id"\s*:\s*"(msg_[^"]+)"')
 _CL_TOOL_USE_RE = re.compile(rb'"type"\s*:\s*"tool_use"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
 _CL_IS_META_RE = re.compile(rb'"isMeta"\s*:\s*true\b')
 _CL_API_ERR_RE = re.compile(rb'"isApiErrorMessage"\s*:\s*true\b')
+_CL_ERR_STR_RE = re.compile(rb'"error"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
+_CL_TEXT_SNIP_RE = re.compile(rb'"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
 _CL_DUR_MS_RE = re.compile(rb'"durationMs"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _CL_TOOL_RES_RE = re.compile(rb'"type"\s*:\s*"tool_result"')
 _CL_NOISE_BLOCK_RE = re.compile(
@@ -197,6 +200,39 @@ def _extract_claude_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
     return in_tok, c_read, c_write, out_tok
 
 
+def _decode_cl_json_str(raw: bytes) -> str:
+    try:
+        return str(json.loads(b'"' + raw + b'"')).strip()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return raw.decode("utf-8", errors="ignore").strip()
+
+
+def _extract_claude_error_msg(obj: dict[str, Any], msg: dict[str, Any] | None) -> str:
+    raw_err = obj.get("error")
+    err_str = ""
+    if isinstance(raw_err, str):
+        err_str = raw_err.strip()
+    elif isinstance(raw_err, dict):
+        err_str = str(raw_err.get("message") or raw_err.get("type") or raw_err.get("error") or "").strip()
+    text_snip = ""
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, str):
+            text_snip = content.strip()[:300]
+        elif isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    t = blk["text"].strip()
+                    if t:
+                        text_snip = t[:300]
+                        break
+    if err_str and err_str.lower() not in ("unknown", "true", "error"):
+        if text_snip and err_str.lower() not in text_snip.lower():
+            return f"{err_str}: {text_snip}"
+        return text_snip or err_str
+    return text_snip or err_str
+
+
 def parse_claude_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
@@ -283,6 +319,7 @@ def parse_claude_file(
         reas_est: int,
         cmd: str,
         is_api_err: bool,
+        err_msg: str = "",
     ) -> None:
         nonlocal fallback_idx, last_trigger_ts, pending_compaction, turn_has_tool
         if not raw_mid:
@@ -318,6 +355,7 @@ def parse_claude_file(
                 "reas": min(reas_est, out_tok) if out_tok > 0 else 0,
                 "cmd": cmd,
                 "is_err": is_api_err,
+                "err_msg": err_msg,
                 "is_comp": pending_compaction,
             }
             pending_compaction = False
@@ -340,6 +378,8 @@ def parse_claude_file(
             if cmd != "final" and prev["cmd"] == "final":
                 prev["cmd"] = cmd
             prev["is_err"] = prev["is_err"] or is_api_err
+            if err_msg and not prev.get("err_msg"):
+                prev["err_msg"] = err_msg
 
     try:
         for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(
@@ -392,8 +432,17 @@ def parse_claude_file(
                             _apply_turn_duration(dm.group(1).decode("utf-8", "ignore"))
                 elif et_b == b"assistant":
                     is_api_err = bool(_CL_API_ERR_RE.search(head) or _CL_API_ERR_RE.search(tail_bytes))
+                    ov_err_msg = ""
                     if is_api_err:
                         error_count += 1
+                        em_m = _CL_ERR_STR_RE.search(tail_bytes) or _CL_ERR_STR_RE.search(head)
+                        tx_m = _CL_TEXT_SNIP_RE.search(head) or _CL_TEXT_SNIP_RE.search(tail_bytes)
+                        em_s = _decode_cl_json_str(em_m.group(1)) if em_m else ""
+                        tx_s = _decode_cl_json_str(tx_m.group(1))[:300] if tx_m else ""
+                        if em_s and em_s.lower() not in ("unknown", "true", "error"):
+                            ov_err_msg = f"{em_s}: {tx_s}" if (tx_s and em_s.lower() not in tx_s.lower()) else (tx_s or em_s)
+                        else:
+                            ov_err_msg = tx_s or em_s
                     usage_ov = extract_json_object_after_key(
                         tail_bytes, b"usage", from_end=True
                     ) or extract_json_object_after_key(head, b"usage", from_end=False)
@@ -428,6 +477,7 @@ def parse_claude_file(
                                 reas_est=0,
                                 cmd=ov_cmd,
                                 is_api_err=is_api_err,
+                                err_msg=ov_err_msg,
                             )
                 continue
             try:
@@ -533,6 +583,7 @@ def parse_claude_file(
                         thinking_chars += len(blk["thinking"])
 
             reas_est = min(int(thinking_chars / 3.6), int(out_tok * 0.78)) if thinking_chars else 0
+            err_msg = _extract_claude_error_msg(obj, msg) if is_api_err else ""
             _record_assistant(
                 raw_mid=raw_mid,
                 req_id=req_id_val,
@@ -545,6 +596,7 @@ def parse_claude_file(
                 reas_est=reas_est,
                 cmd=cmd,
                 is_api_err=is_api_err,
+                err_msg=err_msg,
             )
     except OSError:
         return ParsedFileResult(
@@ -599,6 +651,12 @@ def parse_claude_file(
             gap_sec = min(604800.0, ts - prev_ts)
         # Strictly measured duration from OTLP / turn_duration / preceding user->assistant; NEVER fabricate synthetic!
         dur_sec = rec["dur"]
+        err_kind, err_sum = classify_and_sanitize_error(
+            str(rec.get("err_msg") or ""),
+            is_error=bool(rec["is_err"]),
+            is_retry=bool(rec["is_err"]),
+            platform="Claude Code",
+        )
         calls.append(
             CallEvent(
                 platform="Claude Code",
@@ -624,6 +682,8 @@ def parse_claude_file(
                 is_compaction=bool(rec["is_comp"]),
                 has_native_timing=bool(rec.get("has_native")),
                 turn_index=idx,
+                error_kind=err_kind,
+                error_summary=err_sum,
             )
         )
         prev_ts = ts

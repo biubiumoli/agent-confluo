@@ -81,6 +81,8 @@ class CallEvent:
     retry_count: int = 0
     decode_sec: float | None = None
     thinking_sec: float | None = None
+    error_kind: str = ""
+    error_summary: str = ""
 
     @property
     def total_input(self) -> int:

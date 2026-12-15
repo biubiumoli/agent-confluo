@@ -44,7 +44,7 @@ _CALL_COLS_SLIM = (
     "uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens, "
     "total_input, total_tokens, cost_usd, saved_usd, duration_sec, ttft_sec, "
     "tool_sec, gap_sec, is_error, is_retry, is_compaction, has_native_timing, "
-    "turn_index, retry_count, decode_sec"
+    "turn_index, retry_count, decode_sec, error_kind, error_summary"
 )
 _CALL_COLS_FULL = _CALL_COLS_SLIM + ", cmd, thinking_sec"
 _TURNS_VER_COLS_C = (
@@ -52,7 +52,8 @@ _TURNS_VER_COLS_C = (
     "c.uncached_input, c.cache_read, c.cache_write, c.output_tokens, c.reasoning_tokens, "
     "c.total_input, c.total_tokens, c.cost_usd, c.saved_usd, "
     "c.duration_sec, c.ttft_sec, c.decode_sec, c.tool_sec, c.gap_sec, "
-    "c.has_native_timing, c.is_error, c.is_retry, c.is_compaction, c.retry_count"
+    "c.has_native_timing, c.is_error, c.is_retry, c.is_compaction, c.retry_count, "
+    "c.error_kind, c.error_summary"
 )
 
 # Fixed tuple indices for enriched call tuples inside build_live_snapshot()
@@ -82,14 +83,16 @@ _I_NATIVE = 22
 _I_TIDX = 23
 _I_RCNT = 24
 _I_DEC = 25
-_I_CMD = 26
-_I_THINK = 27
-_I_VIS_OUT = 28
-_I_TOT_OUT = 29
-_I_MEAS_DUR = 30
-_I_RAW_DEC = 31
-_I_E2E_TPS = 32
-_I_IS_RETRY_EFF = 33
+_I_ERR_KIND = 26
+_I_ERR_SUM = 27
+_I_CMD = 28
+_I_THINK = 29
+_I_VIS_OUT = 30
+_I_TOT_OUT = 31
+_I_MEAS_DUR = 32
+_I_RAW_DEC = 33
+_I_E2E_TPS = 34
+_I_IS_RETRY_EFF = 35
 
 
 RANGE_CONFIGS: dict[str, dict[str, Any]] = {
@@ -948,16 +951,152 @@ def _build_session_gap_bins(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _classify_cache_miss(
+    *,
+    turn_index: int,
+    is_compaction: bool,
+    cur_model: str,
+    cur_ts: float,
+    stored_gap: float | None,
+    is_error: bool,
+    is_retry: bool,
+    retry_count: int,
+    prev_in_sess: tuple[str, float] | None,
+) -> tuple[str, float | None]:
+    """Attribute a 0% cache-hit call (`cache_read == 0 and total_input > 0`) to its root cause."""
+    if turn_index == 1 or (prev_in_sess is None and turn_index <= 1):
+        return "new_session", None
+    if is_compaction:
+        return "compact", None
+    prev_model = prev_in_sess[0] if prev_in_sess is not None else None
+    if prev_model is not None and prev_model != cur_model:
+        return "model_switch", None
+    if is_error or is_retry or retry_count > 0:
+        return "error_retry", None
+    eff_gap: float | None = None
+    if prev_in_sess is not None:
+        prev_ts = prev_in_sess[1]
+        if cur_ts > 0.0 and prev_ts > 0.0 and cur_ts > prev_ts:
+            eff_gap = cur_ts - prev_ts
+        elif stored_gap is not None and stored_gap > 0.0:
+            eff_gap = float(stored_gap)
+        elif cur_ts > 0.0 and prev_ts > 0.0 and cur_ts == prev_ts:
+            eff_gap = 0.0
+    elif stored_gap is not None and stored_gap >= 0.0:
+        eff_gap = float(stored_gap)
+    if eff_gap is not None and eff_gap >= 300.0:
+        return "ttl_expired", round(eff_gap, 1)
+    return "short_gap", (round(eff_gap, 1) if eff_gap is not None else None)
+
+
+def _build_cm_map_for_rows(rows: list[tuple[Any, ...]]) -> dict[int, tuple[str, float | None]]:
+    """Compute `(cmr, cmGap)` for every 0%-cache call (`cache_read == 0 and total_input > 0`)."""
+    prev_by_sess: dict[tuple[str, str], tuple[str, float]] = {}
+    cm_by_id: dict[int, tuple[str, float | None]] = {}
+    for r in rows:
+        sk = (r[_I_PF], r[_I_SID])
+        prev = prev_by_sess.get(sk)
+        cur_model = r[_I_MODEL]
+        cur_ts = float(r[_I_TS])
+        if r[_I_CR] == 0 and r[_I_TIN] > 0:
+            cm_by_id[id(r)] = _classify_cache_miss(
+                turn_index=int(r[_I_TIDX]),
+                is_compaction=bool(r[_I_COMP]),
+                cur_model=cur_model,
+                cur_ts=cur_ts,
+                stored_gap=float(r[_I_GAP]) if r[_I_GAP] is not None else None,
+                is_error=bool(r[_I_ERR]),
+                is_retry=bool(r[_I_RETRY]),
+                retry_count=int(r[_I_RCNT] or 0),
+                prev_in_sess=prev,
+            )
+        prev_by_sess[sk] = (cur_model, cur_ts)
+    return cm_by_id
+
+
+def _record_err_break_bucket(
+    buckets: list[dict[str, list[Any]] | None],
+    bi: int,
+    r: tuple[Any, ...],
+) -> None:
+    ek = r[_I_ERR_KIND]
+    es = r[_I_ERR_SUM]
+    if not ek:
+        ek = "retry_recovered" if (r[_I_RETRY] and not r[_I_ERR]) else "other_error"
+    bmap = buckets[bi]
+    if bmap is None:
+        buckets[bi] = {ek: [1, es]}
+    else:
+        slot = bmap.get(ek)
+        if slot is None:
+            bmap[ek] = [1, es]
+        else:
+            slot[0] += 1
+            if not slot[1] and es:
+                slot[1] = es
+
+
+def _format_err_break_bucket(bmap: dict[str, list[Any]] | None) -> list[list[Any]] | None:
+    if not bmap:
+        return None
+    return [
+        [k, v[0], v[1]]
+        for k, v in sorted(bmap.items(), key=lambda kv: (-kv[1][0], kv[0]))[:4]
+    ]
+
+
+def _record_cm_bucket(
+    buckets: list[list[Any] | None],
+    bi: int,
+    cmr: str,
+    cm_gap: float | None,
+) -> None:
+    slot = buckets[bi]
+    if slot is None:
+        slot = [{}, None, None, None, None]
+        buckets[bi] = slot
+    counts = slot[0]
+    counts[cmr] = counts.get(cmr, 0) + 1
+    if cm_gap is not None:
+        if cmr == "ttl_expired":
+            if slot[1] is None or cm_gap < slot[1]:
+                slot[1] = cm_gap
+            if slot[2] is None or cm_gap > slot[2]:
+                slot[2] = cm_gap
+        elif cmr == "short_gap":
+            if slot[3] is None or cm_gap < slot[3]:
+                slot[3] = cm_gap
+            if slot[4] is None or cm_gap > slot[4]:
+                slot[4] = cm_gap
+
+
+def _format_cm_bucket(slot: list[Any] | None) -> dict[str, Any] | None:
+    if slot is None:
+        return None
+    counts = slot[0]
+    if not counts:
+        return None
+    return {
+        "c": [[k, v] for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "ttlMin": round(slot[1], 1) if slot[1] is not None else None,
+        "ttlMax": round(slot[2], 1) if slot[2] is not None else None,
+        "shortMin": round(slot[3], 1) if slot[3] is not None else None,
+        "shortMax": round(slot[4], 1) if slot[4] is not None else None,
+    }
+
+
 def _build_turn_list(
     rows: list[dict[str, Any]],
     now: float,
     fit_map: dict[tuple[str, str], dict[str, Any] | None] | None = None,
     now_year: int | None = None,
+    prev_seed_by_sid: dict[str, tuple[str, float]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Build compact per-turn list for session drill-down (zero synthetic durations, zero hardcoded TTL misses)."""
     turns_out: list[dict[str, Any]] = []
     fmap = fit_map or {}
     ny = now_year if now_year is not None else time.localtime(now).tm_year
+    prev_by_sid: dict[str, tuple[str, float]] = dict(prev_seed_by_sid) if prev_seed_by_sid else {}
     for r in rows:
         in_t = int(r["total_input"])
         cr_t = int(r["cache_read"])
@@ -1012,6 +1151,14 @@ def _build_turn_list(
         turn_ts = float(r["ts"])
         unc_t = int(r["uncached_input"])
         retry_cnt_i = int(r.get("retry_count") or 0)
+        is_err_b = bool(r["is_error"])
+        is_ret_b = bool(r["is_retry"] or r["is_error"] or retry_cnt_i > 0)
+        ek_val = str(r.get("error_kind") or "").strip()
+        es_val = str(r.get("error_summary") or "").strip()
+        if not ek_val and (is_err_b or is_ret_b):
+            ek_val = "retry_recovered" if (is_ret_b and not is_err_b) else "other_error"
+        cur_model = str(r.get("model_display") or "")
+        sid_k = str(r.get("session_id") or "")
         if turn_ts > 0:
             lt = time.localtime(turn_ts)
             yr, mo, dy, hr, mi, sc = lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec
@@ -1024,43 +1171,66 @@ def _build_turn_list(
         else:
             ts_str = ""
             ts_full = "—"
-        turns_out.append(
-            {
-                "n": int(r["turn_index"]),
-                "ts": round(turn_ts, 3),
-                "model": str(r.get("model_display") or ""),
-                "client": str(r.get("client") or "native"),
-                "ageH": round(max(0.0, (now - turn_ts) / 3600.0), 2),
-                "tsStr": ts_str,
-                "tsFull": ts_full,
-                "cmd": str(r["cmd"] or "step"),
-                "gap": int(gap),
-                "inK": round(in_t / 1000.0, 1),
-                "uncK": round(unc_t / 1000.0, 1),
-                "cache": t_cache,
-                "out": out_t,
-                "reas": reas_t,
-                "ttft": t_ttft if t_ttft is not None else "-",
-                "ttftEst": t_ttft_est,
-                "raw": rt if rt is not None else "-",
-                "rawEst": t_raw_est,
-                "e2e": et,
-                "vis": vt,
-                "hasDur": has_dur,
-                "durSec": round(d_meas, 2) if has_dur else None,
-                "p": p_s,
-                "r": r_s,
-                "rNative": r_native,
-                "d": d_s,
-                "t": tool_s,
-                "cpt": round(float(r["cost_usd"]), 3),
-                "miss": False,
-                "compaction": is_comp,
-                "err": bool(r["is_error"]),
-                "retry": bool(r["is_retry"] or r["is_error"] or retry_cnt_i > 0),
-                "retryCount": retry_cnt_i,
-            }
-        )
+        turn_obj: dict[str, Any] = {
+            "n": int(r["turn_index"]),
+            "ts": round(turn_ts, 3),
+            "model": cur_model,
+            "client": str(r.get("client") or "native"),
+            "ageH": round(max(0.0, (now - turn_ts) / 3600.0), 2),
+            "tsStr": ts_str,
+            "tsFull": ts_full,
+            "cmd": str(r["cmd"] or "step"),
+            "gap": int(gap),
+            "inK": round(in_t / 1000.0, 1),
+            "uncK": round(unc_t / 1000.0, 1),
+            "cache": t_cache,
+            "out": out_t,
+            "reas": reas_t,
+            "ttft": t_ttft if t_ttft is not None else "-",
+            "ttftEst": t_ttft_est,
+            "raw": rt if rt is not None else "-",
+            "rawEst": t_raw_est,
+            "e2e": et,
+            "vis": vt,
+            "hasDur": has_dur,
+            "durSec": round(d_meas, 2) if has_dur else None,
+            "p": p_s,
+            "r": r_s,
+            "rNative": r_native,
+            "d": d_s,
+            "t": tool_s,
+            "cpt": round(float(r["cost_usd"]), 3),
+            "miss": False,
+            "compaction": is_comp,
+            "err": is_err_b,
+            "retry": is_ret_b,
+            "retryCount": retry_cnt_i,
+        }
+        if ek_val:
+            turn_obj["errKind"] = ek_val
+        if es_val:
+            turn_obj["errSum"] = es_val
+        if cr_t == 0 and in_t > 0:
+            pre_cm = r.get("_cm")
+            if pre_cm is not None:
+                cmr, cm_gap = pre_cm
+            else:
+                cmr, cm_gap = _classify_cache_miss(
+                    turn_index=int(r["turn_index"]),
+                    is_compaction=is_comp,
+                    cur_model=cur_model,
+                    cur_ts=turn_ts,
+                    stored_gap=float(r["gap_sec"]) if r.get("gap_sec") is not None else None,
+                    is_error=is_err_b,
+                    is_retry=bool(r["is_retry"]),
+                    retry_count=retry_cnt_i,
+                    prev_in_sess=prev_by_sid.get(sid_k),
+                )
+            turn_obj["cmr"] = cmr
+            if cm_gap is not None:
+                turn_obj["cmGap"] = cm_gap
+        prev_by_sid[sid_k] = (cur_model, turn_ts)
+        turns_out.append(turn_obj)
     return turns_out, 0
 
 
@@ -1266,9 +1436,12 @@ def _enrich_call_tuples(
     return out_list
 
 
-def _tuple_to_turn_dict(r: tuple[Any, ...]) -> dict[str, Any]:
+def _tuple_to_turn_dict(
+    r: tuple[Any, ...],
+    cm_override: tuple[str, float | None] | None = None,
+) -> dict[str, Any]:
     """Convert a single enriched call tuple to the dict layout expected by `_build_turn_list`."""
-    return {
+    d: dict[str, Any] = {
         "platform": r[_I_PF],
         "session_id": r[_I_SID],
         "ts": r[_I_TS],
@@ -1295,10 +1468,15 @@ def _tuple_to_turn_dict(r: tuple[Any, ...]) -> dict[str, Any]:
         "turn_index": r[_I_TIDX],
         "retry_count": r[_I_RCNT],
         "decode_sec": r[_I_DEC],
+        "error_kind": r[_I_ERR_KIND],
+        "error_summary": r[_I_ERR_SUM],
         "cmd": r[_I_CMD],
         "thinking_sec": r[_I_THINK],
         "_tps": (r[_I_VIS_OUT], r[_I_TOT_OUT], r[_I_MEAS_DUR], r[_I_RAW_DEC], r[_I_E2E_TPS]),
     }
+    if cm_override is not None:
+        d["_cm"] = cm_override
+    return d
 
 
 def _build_session_gap_bins_t(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
@@ -1524,6 +1702,7 @@ def _compute_group_metrics_t(
     single_model_key: tuple[str, str] | None = None,
     collect_sub: bool = False,
     collect_t3: bool = False,
+    collect_err_break: bool = False,
 ) -> dict[str, Any]:
     """Single-pass fused accumulator replacing 6 redundant scans across KPI, harnesses, and models."""
     n = len(rows)
@@ -1554,6 +1733,7 @@ def _compute_group_metrics_t(
             "dom_sub": "std",
             "t3_out_tok": 0,
             "t3_cost": 0.0,
+            "err_break": [],
             "stats": {
                 "activeMins": 0,
                 "rpmAvg": 0.0,
@@ -1608,6 +1788,7 @@ def _compute_group_metrics_t(
     root_sids_str: set[str] = set()
     root_sids_pair: set[tuple[str, str]] = set()
     sub_counts: dict[str, int] = defaultdict(int)
+    err_acc: dict[str, list[Any]] = {}
 
     durs_append = durs.append
     ttfts_append = ttfts.append
@@ -1634,6 +1815,18 @@ def _compute_group_metrics_t(
         saved_sum += r[_I_SAVED]
         if r[_I_RETRY] or r[_I_ERR]:
             retry_cnt += 1
+            if collect_err_break:
+                ek = r[_I_ERR_KIND]
+                es = r[_I_ERR_SUM]
+                if not ek:
+                    ek = "retry_recovered" if (r[_I_RETRY] and not r[_I_ERR]) else "other_error"
+                eb_slot = err_acc.get(ek)
+                if eb_slot is None:
+                    err_acc[ek] = [1, es]
+                else:
+                    eb_slot[0] += 1
+                    if not eb_slot[1] and es:
+                        eb_slot[1] = es
         if r[_I_COMP]:
             compaction_cnt += 1
         elif r[_I_TIDX] > 1:
@@ -1780,6 +1973,11 @@ def _compute_group_metrics_t(
     raw_tps = round(raw_tok_sum / raw_dur_sum, 1) if raw_dur_sum > 0.0 else None
     dom_sub = max(sub_counts.items(), key=lambda kv: kv[1])[0] if sub_counts else "std"
     root_sess_cnt = len(root_sids_str) if (single_model_key is not None or use_str_roots) else len(root_sids_pair)
+    err_break = (
+        [[k, v[0], v[1]] for k, v in sorted(err_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:4]]
+        if (collect_err_break and err_acc)
+        else []
+    )
 
     return {
         "tot_tok": tot_tok,
@@ -1807,6 +2005,7 @@ def _compute_group_metrics_t(
         "dom_sub": dom_sub,
         "t3_out_tok": t3_out_tok,
         "t3_cost": t3_cost,
+        "err_break": err_break,
         "stats": {
             "activeMins": active_mins,
             "rpmAvg": rpm_avg,
@@ -2035,6 +2234,8 @@ def _format_turn_ver_line(
     is_retry: Any,
     is_compaction: Any,
     retry_count: Any,
+    error_kind: Any = "",
+    error_summary: Any = "",
 ) -> tuple[float, int, str]:
     """Format a single call row into a canonical sort-keyed line for `turnsVer` hashing."""
     ts_f = round(float(ts or 0.0), 3)
@@ -2050,7 +2251,8 @@ def _format_turn_ver_line(
         f"{'' if decode_sec is None else f'{float(decode_sec):.3f}'}|"
         f"{float(tool_sec or 0.0):.2f}|{float(gap_sec or 0.0):.1f}|"
         f"{int(bool(has_native_timing))}|{int(bool(is_error))}|{int(bool(is_retry))}|"
-        f"{int(bool(is_compaction))}|{int(retry_count or 0)}\n"
+        f"{int(bool(is_compaction))}|{int(retry_count or 0)}|"
+        f"{error_kind or ''}|{error_summary or ''}\n"
     )
     return (ts_f, tidx_i, line)
 
@@ -2106,6 +2308,8 @@ def _compute_turns_ver_from_enriched(rows: list[tuple[Any, ...]]) -> str:
             r[_I_RETRY],
             r[_I_COMP],
             r[_I_RCNT],
+            r[_I_ERR_KIND],
+            r[_I_ERR_SUM],
         )
         for r in rows
     ]
@@ -2141,6 +2345,8 @@ def _compute_turns_ver_from_dicts(rows: list[dict[str, Any]]) -> str:
             r.get("is_retry"),
             r.get("is_compaction"),
             r.get("retry_count"),
+            r.get("error_kind"),
+            r.get("error_summary"),
         )
         for r in rows
     ]
@@ -2327,6 +2533,7 @@ def _build_live_snapshot_attempt(
                 ).fetchall()
 
             all_rows = _enrich_call_tuples(raw_tuples, include_turns)
+            cm_by_id = _build_cm_map_for_rows(all_rows)
             win_sess_keys = list({(r[_I_PF], r[_I_SID]) for r in all_rows}) if all_rows else []
             all_sess_meta, root_sid_map = _fetch_scoped_sessions(con, win_sess_keys)
             has_parents = any(k[1] != v for k, v in root_sid_map.items())
@@ -2735,12 +2942,21 @@ def _build_live_snapshot_attempt(
             pf_bucket_rows: dict[str, list[list[tuple[Any, ...]]]] = {
                 key: [[] for _ in range(nb)] for key in target_series_keys
             }
+            pf_err_buckets: dict[str, list[dict[str, list[Any]] | None]] = {
+                key: [None] * nb for key in target_series_keys
+            }
+            pf_cm_buckets: dict[str, list[list[Any] | None]] = {
+                key: [None] * nb for key in target_series_keys
+            }
             # Per-bucket agg list layout: [0:calls, 1:retry, 2:vis_tok, 3:e2e_tok, 4:dur]
             agg_buckets: list[list[Any]] = [[0, 0, 0, 0, 0.0] for _ in range(nb)]
             agg_bucket_rows: list[list[tuple[Any, ...]]] = [[] for _ in range(nb)]
+            agg_err_buckets: list[dict[str, list[Any]] | None] = [None] * nb
+            agg_cm_buckets: list[list[Any] | None] = [None] * nb
 
             same_series_scoped = series_rows is scoped_rows
             skey_idx = _I_MODEL if mod else _I_PF
+            cm_get = cm_by_id.get
             for r in series_rows:
                 idx = _br(b_starts, r[_I_TS]) - 1
                 bi = 0 if idx < 0 else (nb_m1 if idx > nb_m1 else idx)
@@ -2749,6 +2965,7 @@ def _build_live_snapshot_attempt(
                 to = r[_I_TOT_OUT]
                 d = r[_I_MEAS_DUR]
                 is_ret = bool(r[_I_RETRY] or r[_I_ERR])
+                cm_info = cm_get(id(r)) if (r[_I_CR] == 0 and r[_I_TIN] > 0) else None
                 bl = pf_buckets.get(skey)
                 if bl is not None:
                     b = bl[bi]
@@ -2760,6 +2977,9 @@ def _build_live_snapshot_attempt(
                     b[5] += r[_I_CR]
                     if is_ret:
                         b[9] += 1
+                        _record_err_break_bucket(pf_err_buckets[skey], bi, r)
+                    if cm_info is not None:
+                        _record_cm_bucket(pf_cm_buckets[skey], bi, cm_info[0], cm_info[1])
                     if d > 0.0:
                         b[6] += vo
                         b[7] += to
@@ -2770,6 +2990,9 @@ def _build_live_snapshot_attempt(
                     ab[0] += 1
                     if is_ret:
                         ab[1] += 1
+                        _record_err_break_bucket(agg_err_buckets, bi, r)
+                    if cm_info is not None:
+                        _record_cm_bucket(agg_cm_buckets, bi, cm_info[0], cm_info[1])
                     if d > 0.0:
                         ab[2] += vo
                         ab[3] += to
@@ -2784,6 +3007,11 @@ def _build_live_snapshot_attempt(
                     ab[0] += 1
                     if r[_I_RETRY] or r[_I_ERR]:
                         ab[1] += 1
+                        _record_err_break_bucket(agg_err_buckets, bi, r)
+                    if r[_I_CR] == 0 and r[_I_TIN] > 0:
+                        cm_info = cm_get(id(r))
+                        if cm_info is not None:
+                            _record_cm_bucket(agg_cm_buckets, bi, cm_info[0], cm_info[1])
                     d = r[_I_MEAS_DUR]
                     if d > 0.0:
                         ab[2] += r[_I_VIS_OUT]
@@ -2843,6 +3071,8 @@ def _build_live_snapshot_attempt(
                     "otpsEst": pf_otps_est_any,
                     "waste": [round((b[9] / b[3]) * 100.0, 1) if b[3] > 0 else None for b in blist],
                     "retryCnt": [b[9] for b in blist],
+                    "errBreak": [_format_err_break_bucket(eb) for eb in pf_err_buckets[skey]],
+                    "cacheMissBreak": [_format_cm_bucket(cb) for cb in pf_cm_buckets[skey]],
                 }
 
             agg_raw_arr: list[float | None] = []
@@ -2890,6 +3120,8 @@ def _build_live_snapshot_attempt(
                     "visTps": [round(ab[2] / ab[4], 1) if ab[4] > 0 else None for ab in agg_buckets],
                     "wastePct": [round((ab[1] / ab[0]) * 100.0, 1) if ab[0] > 0 else None for ab in agg_buckets],
                     "retryCnt": [ab[1] for ab in agg_buckets],
+                    "errBreak": [_format_err_break_bucket(eb) for eb in agg_err_buckets],
+                    "cacheMissBreak": [_format_cm_bucket(cb) for cb in agg_cm_buckets],
                 },
             }
 
@@ -2918,6 +3150,7 @@ def _build_live_snapshot_attempt(
                     single_pf=True,
                     single_model_key=(mpf, mdisp),
                     collect_sub=True,
+                    collect_err_break=True,
                 )
                 m_tot = mm["tot_tok"]
                 m_in = mm["in_tot"]
@@ -3020,6 +3253,7 @@ def _build_live_snapshot_attempt(
                         "fitR": m_fit["r"] if m_fit else None,
                         "fitN": m_fit["n"] if m_fit else 0,
                         "waste": round((m_retry / m_calls) * 100.0, 1) if m_calls > 0 else 0.0,
+                        "errBreak": mm["err_break"],
                         "cost": round(m_cost, 2),
                         "saved": round(m_saved, 1),
                         "inTot": round(m_in / 1_000_000.0, 3),
@@ -3360,8 +3594,20 @@ def _build_live_snapshot_attempt(
                         c_last_ts = cb[1] if (cb and cb[1] > 0) else float(c_win_rows[-1][_I_TS])
                         c_total_calls = cb[2] if (cb and cb[2] > 0) else len(c_win_rows)
                         if include_turns:
-                            c_disp_dicts = [_tuple_to_turn_dict(x) for x in c_win_rows[-40:]]
-                            c_turns, _ = _build_turn_list(c_disp_dicts, now, fit_map=c_fit_map, now_year=now_year)
+                            c_seed: dict[str, tuple[str, float]] = {}
+                            if len(c_win_rows) > 40:
+                                for px in c_win_rows[:-40]:
+                                    c_seed[px[_I_SID]] = (px[_I_MODEL], float(px[_I_TS]))
+                            c_disp_dicts = [
+                                _tuple_to_turn_dict(x, cm_override=cm_get(id(x))) for x in c_win_rows[-40:]
+                            ]
+                            c_turns, _ = _build_turn_list(
+                                c_disp_dicts,
+                                now,
+                                fit_map=c_fit_map,
+                                now_year=now_year,
+                                prev_seed_by_sid=c_seed,
+                            )
                             c_truncated = c_total_calls > len(c_turns)
                         else:
                             c_turns = []
@@ -3446,8 +3692,22 @@ def _build_live_snapshot_attempt(
                             s_own_fit = None
                         s_fit = s_own_fit or local_fit_map.get((spf, dom_model))
                         s_fit_map = ({**local_fit_map, ("*", "*"): s_own_fit} if s_own_fit else local_fit_map)
-                        disp_dicts = [_tuple_to_turn_dict(x) for x in disp_source[-60:]]
-                        turns_out, _ = _build_turn_list(disp_dicts, now, fit_map=s_fit_map, now_year=now_year)
+                        s_seed: dict[str, tuple[str, float]] = {}
+                        if len(disp_source) > 60:
+                            for px in disp_source[:-60]:
+                                s_seed[px[_I_SID]] = (px[_I_MODEL], float(px[_I_TS]))
+                        use_cm_override = not (is_cross and main_full and not mod)
+                        disp_dicts = [
+                            _tuple_to_turn_dict(x, cm_override=(cm_get(id(x)) if use_cm_override else None))
+                            for x in disp_source[-60:]
+                        ]
+                        turns_out, _ = _build_turn_list(
+                            disp_dicts,
+                            now,
+                            fit_map=s_fit_map,
+                            now_year=now_year,
+                            prev_seed_by_sid=s_seed,
+                        )
                         sess_gap_bins = _build_session_gap_bins_t(disp_source)
                         s_truncated = main_calls_cnt > len(disp_dicts)
                     else:

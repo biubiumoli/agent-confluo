@@ -24,6 +24,7 @@ from typing import Any
 from ..models import CallEvent, ParsedFileResult, SessionMeta
 from ..pricing import format_model_label
 from .common import (
+    classify_and_sanitize_error,
     clean_title,
     extract_json_object_after_key,
     is_safe_regular_file,
@@ -41,6 +42,7 @@ _PI_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
 _PI_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
 _PI_MODEL_RE = re.compile(rb'"(?:responseModel|model)"\s*:\s*"([^"]+)"')
 _PI_STOP_RE = re.compile(rb'"stopReason"\s*:\s*"([^"]+)"')
+_PI_ERR_MSG_RE = re.compile(rb'"errorMessage"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
 _PI_DUR_MS_RE = re.compile(rb'"(?:durationMs|duration)"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _PI_TTFT_MS_RE = re.compile(rb'"ttft"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _PI_TOOL_RE = re.compile(rb'"type"\s*:\s*"(?:toolCall|tool_use)"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
@@ -138,6 +140,13 @@ def _combine_provider_model(provider: Any, model: Any) -> str:
     if m_s and p_s and "/" not in m_s:
         return f"{p_s}/{m_s}"
     return m_s
+
+
+def _decode_pi_json_str(raw: bytes) -> str:
+    try:
+        return str(json.loads(b'"' + raw + b'"')).strip()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return raw.decode("utf-8", errors="ignore").strip()
 
 
 def pi_sidecar_paths(root: Path | None = None) -> list[Path]:
@@ -316,6 +325,7 @@ def parse_pi_file(
         thinking_chars: int,
         cmd: str,
         is_err: bool,
+        err_msg: str = "",
         native_dur_sec: float | None = None,
         native_ttft_sec: float | None = None,
         force_compaction: bool = False,
@@ -377,6 +387,12 @@ def parse_pi_file(
             pending_compaction = False
 
         cid = raw_cid or f"m:{line_idx}"
+        err_kind, err_sum = classify_and_sanitize_error(
+            err_msg,
+            is_error=is_err,
+            is_retry=is_err,
+            platform="Pi",
+        )
         ev = CallEvent(
             platform="Pi",
             session_id=session_id,
@@ -401,6 +417,8 @@ def parse_pi_file(
             native_cost_usd=native_cost,
             has_native_timing=has_native_timing,
             turn_index=len(calls) + 1,
+            error_kind=err_kind,
+            error_summary=err_sum,
         )
         calls.append(ev)
         call_entry_ids.append(raw_cid)
@@ -480,7 +498,9 @@ def parse_pi_file(
                                 )
                     elif role_b == b"assistant":
                         sm = _PI_STOP_RE.search(tail_bytes) or _PI_STOP_RE.search(head)
-                        is_err = bool(sm and sm.group(1).lower() == b"error")
+                        em_m = _PI_ERR_MSG_RE.search(tail_bytes) or _PI_ERR_MSG_RE.search(head)
+                        ov_err_msg = _decode_pi_json_str(em_m.group(1)) if em_m else ""
+                        is_err = bool((sm and sm.group(1).lower() == b"error") or ov_err_msg)
                         if is_err:
                             error_count += 1
                         usage_ov = extract_json_object_after_key(
@@ -509,6 +529,7 @@ def parse_pi_file(
                                 thinking_chars=0,
                                 cmd=ov_cmd,
                                 is_err=is_err,
+                                err_msg=ov_err_msg,
                                 native_dur_sec=ov_dur,
                                 native_ttft_sec=ov_ttft,
                             )
@@ -590,7 +611,8 @@ def parse_pi_file(
                 if isinstance(u_obj, dict):
                     u_model = _combine_provider_model(obj.get("provider"), obj.get("model"))
                     u_cmd = str(obj.get("kind") or obj.get("purpose") or etype)[:64]
-                    u_err = str(obj.get("stopReason") or "").lower() == "error" or bool(obj.get("errorMessage"))
+                    u_err_msg = str(obj.get("errorMessage") or "").strip()
+                    u_err = str(obj.get("stopReason") or "").lower() == "error" or bool(u_err_msg)
                     if u_err:
                         error_count += 1
                     _append_call(
@@ -603,6 +625,7 @@ def parse_pi_file(
                         thinking_chars=0,
                         cmd=u_cmd,
                         is_err=u_err,
+                        err_msg=u_err_msg,
                         native_dur_sec=_parse_ms_to_sec(obj.get("durationMs") or obj.get("duration")),
                         native_ttft_sec=_parse_ms_to_sec(obj.get("ttft")),
                         consume_trigger=False,
@@ -645,6 +668,7 @@ def parse_pi_file(
                     if isinstance(tr_usage, dict):
                         tr_model = _combine_provider_model(msg.get("provider"), msg.get("model"))
                         tr_cmd = str(msg.get("toolName") or "tool")[:64]
+                        tr_err_msg = str(msg.get("errorMessage") or "").strip()
                         _append_call(
                             line_idx=line_idx,
                             raw_cid=str(obj.get("id") or ""),
@@ -654,7 +678,8 @@ def parse_pi_file(
                             usage=tr_usage,
                             thinking_chars=0,
                             cmd=tr_cmd,
-                            is_err=bool(msg.get("isError")),
+                            is_err=bool(msg.get("isError") or tr_err_msg),
+                            err_msg=tr_err_msg,
                             native_dur_sec=_parse_ms_to_sec(msg.get("durationMs") or msg.get("duration")),
                             consume_trigger=False,
                         )
@@ -673,7 +698,8 @@ def parse_pi_file(
                 continue
 
             # Check API errors BEFORE skipping zero-token lines so failed 0-token calls still record error_count!
-            is_err = str(msg.get("stopReason") or "").lower() == "error"
+            err_msg = str(msg.get("errorMessage") or obj.get("errorMessage") or "").strip()
+            is_err = str(msg.get("stopReason") or "").lower() == "error" or bool(err_msg)
             if is_err:
                 error_count += 1
 
@@ -713,6 +739,7 @@ def parse_pi_file(
                 thinking_chars=thinking_chars,
                 cmd=cmd,
                 is_err=is_err,
+                err_msg=err_msg,
                 native_dur_sec=native_dur_sec,
                 native_ttft_sec=native_ttft_sec,
             )

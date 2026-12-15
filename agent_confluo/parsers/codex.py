@@ -26,6 +26,7 @@ from typing import Any
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
 from .common import (
+    classify_and_sanitize_error,
     clean_title,
     extract_json_object_after_key,
     format_reset_countdown,
@@ -56,6 +57,8 @@ _NEEDLES = (
     b'"turn_context"',
     b'"task_started"',
     b'"turn_aborted"',
+    b'"type":"error"',
+    b'"type": "error"',
     b'"custom_tool_call"',
     b'"function_call"',
     b'"custom_tool_call_output"',
@@ -463,6 +466,16 @@ def _extract_codex_cmd(payload: dict[str, Any]) -> str:
     return "step"
 
 
+def _extract_codex_err_msg(payload: dict[str, Any], default: str = "") -> str:
+    for key in ("reason", "message", "error", "detail"):
+        val = payload.get(key)
+        if isinstance(val, dict):
+            val = val.get("message") or val.get("error") or val.get("code") or ""
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return default
+
+
 def parse_codex_file(
     file_path: Path,
     titles_map: dict[str, str] | None = None,
@@ -535,9 +548,11 @@ def parse_codex_file(
     pending_tool_sec = 0.0
     pending_cmd = "exec"
     pending_retry = False
+    pending_error_msg = ""
     pending_compaction = False
     tc_pending_cmd = "exec"
     tc_pending_retry = False
+    tc_pending_error_msg = ""
     tc_pending_compaction = False
     turn_idx = 0
 
@@ -603,10 +618,23 @@ def parse_codex_file(
                 continue
 
             etype = obj.get("type")
+            ts = parse_ts(obj.get("timestamp"))
             payload = obj.get("payload")
+            if etype == "error":
+                err_src = payload if isinstance(payload, dict) else obj
+                em = _extract_codex_err_msg(err_src, default="error")
+                error_count += 1
+                pending_retry = True
+                tc_pending_retry = True
+                if em:
+                    pending_error_msg = em
+                    tc_pending_error_msg = em
+                if ts > 0:
+                    last_event_ts = ts
+                pending_first_stream_ts = 0.0
+                continue
             if not isinstance(payload, dict):
                 continue
-            ts = parse_ts(obj.get("timestamp"))
 
             if etype == "session_meta":
                 if seen_first_meta:
@@ -730,6 +758,21 @@ def parse_codex_file(
                     error_count += 1
                     pending_retry = True
                     tc_pending_retry = True
+                    ab_msg = str(payload.get("reason") or payload.get("message") or "interrupted").strip() or "interrupted"
+                    pending_error_msg = ab_msg
+                    tc_pending_error_msg = ab_msg
+                    if ts > 0:
+                        last_event_ts = ts
+                    pending_first_stream_ts = 0.0
+                    continue
+                if pt == "error":
+                    error_count += 1
+                    pending_retry = True
+                    tc_pending_retry = True
+                    em = _extract_codex_err_msg(payload, default="error")
+                    if em:
+                        pending_error_msg = em
+                        tc_pending_error_msg = em
                     if ts > 0:
                         last_event_ts = ts
                     pending_first_stream_ts = 0.0
@@ -767,6 +810,12 @@ def parse_codex_file(
                                 if tc_last_call_ts > 0 and tc_ts > tc_last_call_ts:
                                     tc_gap = max(0.0, min(604800.0, tc_ts - tc_last_call_ts))
                                 mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
+                                tc_err_kind, tc_err_sum = classify_and_sanitize_error(
+                                    tc_pending_error_msg,
+                                    is_error=False,
+                                    is_retry=tc_pending_retry,
+                                    platform="Codex",
+                                )
                                 tc_calls.append(
                                     CallEvent(
                                         platform="Codex",
@@ -788,11 +837,14 @@ def parse_codex_file(
                                         is_retry=tc_pending_retry,
                                         is_compaction=tc_pending_compaction,
                                         turn_index=len(tc_calls) + 1,
+                                        error_kind=tc_err_kind,
+                                        error_summary=tc_err_sum,
                                     )
                                 )
                                 tc_last_call_ts = tc_ts
                                 tc_pending_cmd = "exec"
                                 tc_pending_retry = False
+                                tc_pending_error_msg = ""
                                 tc_pending_compaction = False
                 continue
 
@@ -841,6 +893,22 @@ def parse_codex_file(
                 pending_compaction = False
 
                 mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
+                tur_payload_err = payload.get("error")
+                tur_is_err = bool(tur_payload_err)
+                if isinstance(tur_payload_err, dict):
+                    tur_err_raw = str(
+                        tur_payload_err.get("message") or tur_payload_err.get("error") or tur_payload_err
+                    ).strip()
+                elif isinstance(tur_payload_err, str) and tur_payload_err.strip():
+                    tur_err_raw = tur_payload_err.strip()
+                else:
+                    tur_err_raw = pending_error_msg
+                tur_err_kind, tur_err_sum = classify_and_sanitize_error(
+                    tur_err_raw,
+                    is_error=tur_is_err,
+                    is_retry=pending_retry or tur_is_err,
+                    platform="Codex",
+                )
                 tur_calls.append(
                     CallEvent(
                         platform="Codex",
@@ -861,16 +929,19 @@ def parse_codex_file(
                         tool_sec=round(pending_tool_sec, 2),
                         gap_sec=round(gap_sec, 1),
                         cmd=pending_cmd,
-                        is_error=False,
-                        is_retry=pending_retry,
+                        is_error=tur_is_err,
+                        is_retry=pending_retry or tur_is_err,
                         is_compaction=is_compaction,
                         has_native_timing=has_native_timing,
                         turn_index=turn_idx,
+                        error_kind=tur_err_kind,
+                        error_summary=tur_err_sum,
                     )
                 )
                 pending_tool_sec = 0.0
                 pending_cmd = "exec"
                 pending_retry = False
+                pending_error_msg = ""
                 last_call_ts = call_ts
                 last_event_ts = call_ts
     except OSError:

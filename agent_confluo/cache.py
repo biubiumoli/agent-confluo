@@ -59,7 +59,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -280,6 +280,8 @@ class TelemetryStore:
                         retry_count INTEGER NOT NULL DEFAULT 0,
                         decode_sec REAL,
                         thinking_sec REAL,
+                        error_kind TEXT NOT NULL DEFAULT '',
+                        error_summary TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (platform, call_id)
                     );
 
@@ -1795,6 +1797,8 @@ class TelemetryStore:
             cmp_i = 1 if c.is_compaction else 0
             nat_i = 1 if c.has_native_timing else 0
             rcnt_i = int(c.retry_count or 0)
+            ek_s = str(c.error_kind or "")
+            es_s = str(c.error_summary or "")
             insert_call_rows.append(
                 (
                     c.platform,
@@ -1828,6 +1832,8 @@ class TelemetryStore:
                     rcnt_i,
                     dec_v,
                     thk_v,
+                    ek_s,
+                    es_s,
                 )
             )
             call_cmp_by_pk[(c.platform, c.call_id)] = (
@@ -1861,6 +1867,8 @@ class TelemetryStore:
                 rcnt_i,
                 dec_v,
                 thk_v,
+                ek_s,
+                es_s,
             )
         new_calls_cmp = [call_cmp_by_pk[k] for k in sorted(call_cmp_by_pk.keys())]
         new_meta = (
@@ -1906,7 +1914,7 @@ class TelemetryStore:
                                    total_input, total_tokens, cost_usd, saved_usd,
                                    duration_sec, ttft_sec, tool_sec, gap_sec,
                                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                                   retry_count, decode_sec, thinking_sec
+                                   retry_count, decode_sec, thinking_sec, error_kind, error_summary
                             FROM calls WHERE file_path = ?
                             ORDER BY platform, call_id
                             """,
@@ -1971,7 +1979,7 @@ class TelemetryStore:
                     total_input, total_tokens, cost_usd, saved_usd,
                     duration_sec, ttft_sec, tool_sec, gap_sec,
                     cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                    retry_count, decode_sec, thinking_sec
+                    retry_count, decode_sec, thinking_sec, error_kind, error_summary
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -1979,7 +1987,7 @@ class TelemetryStore:
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?
+                    ?, ?, ?, ?, ?
                 )
                 """,
                 insert_call_rows,
