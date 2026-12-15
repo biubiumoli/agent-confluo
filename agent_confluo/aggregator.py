@@ -1022,7 +1022,8 @@ def _record_err_break_bucket(
     ek = r[_I_ERR_KIND]
     es = r[_I_ERR_SUM]
     if not ek:
-        ek = "retry_recovered" if (r[_I_RETRY] and not r[_I_ERR]) else "other_error"
+        is_ret_only = (r[_I_RETRY] or int(r[_I_RCNT] or 0) > 0) and not r[_I_ERR]
+        ek = "retry_recovered" if is_ret_only else "other_error"
     bmap = buckets[bi]
     if bmap is None:
         buckets[bi] = {ek: [1, es]}
@@ -1082,6 +1083,240 @@ def _format_cm_bucket(slot: list[Any] | None) -> dict[str, Any] | None:
         "ttlMax": round(slot[2], 1) if slot[2] is not None else None,
         "shortMin": round(slot[3], 1) if slot[3] is not None else None,
         "shortMax": round(slot[4], 1) if slot[4] is not None else None,
+    }
+
+
+def _uniform_sample_indices(pool: list[int], need: int) -> list[int]:
+    m = len(pool)
+    if need <= 0 or m == 0:
+        return []
+    if need >= m:
+        return list(pool)
+    if need == 1:
+        return [pool[m // 2]]
+    step = (m - 1) / float(need - 1)
+    return [pool[int(round(k * step))] for k in range(need)]
+
+
+def _build_call_timeline(
+    rows: list[tuple[Any, ...]],
+    cm_by_id: dict[int, tuple[str, float | None]],
+    all_sess_meta: dict[tuple[str, str], dict[str, str]],
+    root_sid_map: dict[tuple[str, str], str],
+    local_fit_map: dict[tuple[str, str], dict[str, Any] | None],
+    *,
+    max_points: int = 600,
+) -> dict[str, Any]:
+    """Build compact, anomaly-preserving per-call timeline across all sessions in scope."""
+    total_n = len(rows)
+    if total_n == 0:
+        return {
+            "total": 0,
+            "shown": 0,
+            "sampled": False,
+            "ttlTotal": 0,
+            "errTotal": 0,
+            "pfs": [],
+            "mods": [],
+            "sess": [],
+            "errKinds": [""],
+            "errSums": [""],
+            "cmrs": [""],
+            "pts": [],
+        }
+
+    cm_get = cm_by_id.get
+    ttl_indices: list[int] = []
+    err_indices: list[int] = []
+    other_anom_indices: list[int] = []
+
+    for i, r in enumerate(rows):
+        is_ret = bool(r[_I_IS_RETRY_EFF])
+        cm_info = cm_get(id(r)) if (r[_I_CR] == 0 and r[_I_TIN] > 0) else None
+        cmr = cm_info[0] if cm_info is not None else ""
+        if cmr == "ttl_expired":
+            ttl_indices.append(i)
+        if is_ret:
+            err_indices.append(i)
+        elif cmr or r[_I_COMP]:
+            if cmr != "ttl_expired":
+                other_anom_indices.append(i)
+
+    ttl_total = len(ttl_indices)
+    err_total = len(err_indices)
+
+    if total_n <= max_points:
+        selected = list(range(total_n))
+    else:
+        kept: set[int] = {0, total_n - 1}
+        anom_budget = max(2, int(max_points * 0.65))
+        # Tier 1: TTL expirations (always highest priority)
+        if len(ttl_indices) <= anom_budget:
+            kept.update(ttl_indices)
+        else:
+            kept.update(_uniform_sample_indices(ttl_indices, anom_budget))
+        # Tier 2: Errors & retries
+        rem_anom = max(0, anom_budget - max(0, len(kept) - 2))
+        if rem_anom > 0:
+            err_new = [idx for idx in err_indices if idx not in kept]
+            if len(err_new) <= rem_anom:
+                kept.update(err_new)
+            else:
+                kept.update(_uniform_sample_indices(err_new, rem_anom))
+        # Tier 3: Other 0%-cache hits & compactions
+        rem_anom = max(0, anom_budget - max(0, len(kept) - 2))
+        if rem_anom > 0:
+            oth_new = [idx for idx in other_anom_indices if idx not in kept]
+            if len(oth_new) <= rem_anom:
+                kept.update(oth_new)
+            else:
+                kept.update(_uniform_sample_indices(oth_new, rem_anom))
+        # Fill remaining budget uniformly from chronological baseline rows
+        rem_slots = max_points - len(kept)
+        if rem_slots > 0:
+            normal_pool = [i for i in range(total_n) if i not in kept]
+            kept.update(_uniform_sample_indices(normal_pool, rem_slots))
+        selected = sorted(kept)
+
+    pfs_tbl: list[str] = []
+    pf_idx_map: dict[str, int] = {}
+    mods_tbl: list[str] = []
+    mod_idx_map: dict[str, int] = {}
+    sess_tbl: list[str] = []
+    sess_idx_map: dict[tuple[str, str], int] = {}
+    ek_tbl: list[str] = [""]
+    ek_idx_map: dict[str, int] = {"": 0}
+    es_tbl: list[str] = [""]
+    es_idx_map: dict[str, int] = {"": 0}
+    cmr_tbl: list[str] = [""]
+    cmr_idx_map: dict[str, int] = {"": 0}
+
+    def _intern(val: str, tbl: list[str], idx_map: dict[str, int]) -> int:
+        got = idx_map.get(val)
+        if got is not None:
+            return got
+        got = len(tbl)
+        tbl.append(val)
+        idx_map[val] = got
+        return got
+
+    def _intern_sess(pf_v: str, sid_v: str) -> int:
+        key = (pf_v, sid_v)
+        got = sess_idx_map.get(key)
+        if got is not None:
+            return got
+        meta = all_sess_meta.get(key)
+        title = str(meta.get("title") or "") if meta else ""
+        if not title:
+            rsid = root_sid_map.get(key, sid_v)
+            rmeta = all_sess_meta.get((pf_v, rsid))
+            title = str(rmeta.get("title") or "") if rmeta else ""
+        if not title:
+            title = f"{pf_v} {sid_v[:8]}"
+        if len(title) > 44:
+            title = title[:43] + "…"
+        got = len(sess_tbl)
+        sess_tbl.append(title)
+        sess_idx_map[key] = got
+        return got
+
+    pts: list[list[Any]] = []
+    append_pt = pts.append
+    fit_get = local_fit_map.get
+    fallback_fit = fit_get(("*", "*"))
+
+    for idx in selected:
+        r = rows[idx]
+        pf_v = r[_I_PF]
+        mod_v = r[_I_MODEL]
+        pf_i = _intern(pf_v, pfs_tbl, pf_idx_map)
+        mod_i = _intern(mod_v, mods_tbl, mod_idx_map)
+        sess_i = _intern_sess(pf_v, r[_I_SID])
+
+        in_t = r[_I_TIN]
+        cr_t = r[_I_CR]
+        cache_pct = round((cr_t / in_t) * 100.0, 1) if in_t > 0 else None
+        tok_m = round(r[_I_TTOK] / 1_000_000.0, 4)
+        cost_v = round(float(r[_I_COST]), 4)
+        out_t = int(r[_I_OUT])
+
+        d_meas = r[_I_MEAS_DUR]
+        rd = r[_I_RAW_DEC]
+        vo = r[_I_VIS_OUT]
+        to = r[_I_TOT_OUT]
+        vis_tps = round(vo / d_meas, 1) if d_meas > 0.0 else None
+        e2e_tps = round(to / d_meas, 1) if d_meas > 0.0 else None
+        otps: float | None = round(to / rd, 1) if (rd is not None and rd > 0.0) else None
+        otps_est = False
+        if not r[_I_NATIVE] and otps is None and d_meas > 0.0 and out_t > 0:
+            mfit = fit_get((pf_v, mod_v)) or fallback_fit
+            if mfit:
+                fit_otps = float(mfit["otps"])
+                fit_ttft = float(mfit["ttft"])
+                est_dec = max(0.15, out_t / fit_otps)
+                if d_meas > est_dec + 0.15:
+                    est_ttft = d_meas - est_dec
+                else:
+                    ttft_share = max(0.05, min(0.50, fit_ttft / max(0.2, fit_ttft + est_dec)))
+                    est_ttft = max(0.10, min(fit_ttft, d_meas * ttft_share))
+                otps = round(max(e2e_tps or 0.0, out_t / max(0.15, d_meas - est_ttft)), 1)
+                otps_est = True
+
+        is_ret = bool(r[_I_IS_RETRY_EFF])
+        is_comp = bool(r[_I_COMP])
+        flags = (1 if is_ret else 0) | (2 if is_comp else 0) | (4 if otps_est else 0)
+
+        cm_info = cm_get(id(r)) if (cr_t == 0 and in_t > 0) else None
+        cmr_s = cm_info[0] if cm_info is not None else ""
+        cm_gap = cm_info[1] if cm_info is not None else None
+
+        ek_s = ""
+        es_s = ""
+        if is_ret:
+            ek_s = str(r[_I_ERR_KIND] or "").strip()
+            es_s = str(r[_I_ERR_SUM] or "").strip()
+            if not ek_s:
+                is_ret_only = (r[_I_RETRY] or int(r[_I_RCNT] or 0) > 0) and not r[_I_ERR]
+                ek_s = "retry_recovered" if is_ret_only else "other_error"
+
+        base_pt: list[Any] = [
+            int(r[_I_TS]),
+            pf_i,
+            mod_i,
+            sess_i,
+            tok_m,
+            cost_v,
+            cache_pct,
+            otps,
+            e2e_tps,
+            vis_tps,
+            out_t,
+            flags,
+        ]
+        if ek_s or es_s or cmr_s:
+            base_pt.extend(
+                [
+                    _intern(ek_s, ek_tbl, ek_idx_map),
+                    _intern(es_s, es_tbl, es_idx_map),
+                    _intern(cmr_s, cmr_tbl, cmr_idx_map),
+                    cm_gap,
+                ]
+            )
+        append_pt(base_pt)
+
+    return {
+        "total": total_n,
+        "shown": len(pts),
+        "sampled": len(pts) < total_n,
+        "ttlTotal": ttl_total,
+        "errTotal": err_total,
+        "pfs": pfs_tbl,
+        "mods": mods_tbl,
+        "sess": sess_tbl,
+        "errKinds": ek_tbl,
+        "errSums": es_tbl,
+        "cmrs": cmr_tbl,
+        "pts": pts,
     }
 
 
@@ -1813,13 +2048,14 @@ def _compute_group_metrics_t(
         reas_tot += r[_I_REAS]
         cost_sum += cost_v
         saved_sum += r[_I_SAVED]
-        if r[_I_RETRY] or r[_I_ERR]:
+        if r[_I_IS_RETRY_EFF]:
             retry_cnt += 1
             if collect_err_break:
                 ek = r[_I_ERR_KIND]
                 es = r[_I_ERR_SUM]
                 if not ek:
-                    ek = "retry_recovered" if (r[_I_RETRY] and not r[_I_ERR]) else "other_error"
+                    is_ret_only = (r[_I_RETRY] or int(r[_I_RCNT] or 0) > 0) and not r[_I_ERR]
+                    ek = "retry_recovered" if is_ret_only else "other_error"
                 eb_slot = err_acc.get(ek)
                 if eb_slot is None:
                     err_acc[ek] = [1, es]
@@ -2964,7 +3200,7 @@ def _build_live_snapshot_attempt(
                 vo = r[_I_VIS_OUT]
                 to = r[_I_TOT_OUT]
                 d = r[_I_MEAS_DUR]
-                is_ret = bool(r[_I_RETRY] or r[_I_ERR])
+                is_ret = bool(r[_I_IS_RETRY_EFF])
                 cm_info = cm_get(id(r)) if (r[_I_CR] == 0 and r[_I_TIN] > 0) else None
                 bl = pf_buckets.get(skey)
                 if bl is not None:
@@ -3005,7 +3241,7 @@ def _build_live_snapshot_attempt(
                     bi = 0 if idx < 0 else (nb_m1 if idx > nb_m1 else idx)
                     ab = agg_buckets[bi]
                     ab[0] += 1
-                    if r[_I_RETRY] or r[_I_ERR]:
+                    if r[_I_IS_RETRY_EFF]:
                         ab[1] += 1
                         _record_err_break_bucket(agg_err_buckets, bi, r)
                     if r[_I_CR] == 0 and r[_I_TIN] > 0:
@@ -3107,6 +3343,16 @@ def _build_live_snapshot_attempt(
                 eff_sp_nb = cfg["spBuckets"]
                 eff_sp_unit = cfg["spUnit"]
 
+            ct_cap = 1000 if (rng == "1h" and mod is None) else (600 if mod is None else 400)
+            call_timeline = _build_call_timeline(
+                scoped_rows,
+                cm_by_id,
+                all_sess_meta,
+                root_sid_map,
+                local_fit_map,
+                max_points=ct_cap,
+            )
+
             series_out = {
                 "labels": b_labels,
                 "step": eff_step,
@@ -3123,6 +3369,7 @@ def _build_live_snapshot_attempt(
                     "errBreak": [_format_err_break_bucket(eb) for eb in agg_err_buckets],
                     "cacheMissBreak": [_format_cm_bucket(cb) for cb in agg_cm_buckets],
                 },
+                "callTimeline": call_timeline,
             }
 
             # 4. Model Table

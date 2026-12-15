@@ -163,6 +163,11 @@ def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
                     ch["title"] = f"{ch.get('roleLabel') or 'Subagent'} Session"
                     if "cwd" in ch:
                         ch["cwd"] = ""
+    ser = snap.get("series")
+    if isinstance(ser, dict):
+        ct = ser.get("callTimeline")
+        if isinstance(ct, dict) and isinstance(ct.get("sess"), list):
+            ct["sess"] = [f"Session #{i + 1}" for i in range(len(ct["sess"]))]
 
 
 def _strip_embedded_turns_for_cloud(snap: dict[str, Any]) -> None:

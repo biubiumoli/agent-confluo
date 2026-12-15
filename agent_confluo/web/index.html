@@ -2650,7 +2650,7 @@ const initLangRaw = (() => {
 const ST = {
   lang: initLangRaw,
   tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw,
-  rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
+  rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', mainGran:'bucket', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:null,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
@@ -2663,7 +2663,7 @@ const ST = {
   visTps:{ raw:true, e2e:true, vis:true },
   visGap:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true },
   visBar:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, ok:true, waste:true },
-  zoomOpt:{ showErr:true, showGapLbl:true, sessCacheLine:true, sessGapBars:true, sessCtxLine:true, sessCptLine:true, sessCpLines:true, sessSlice:{} },
+  zoomOpt:{ showErr:true, showTtl:true, showGapLbl:true, sessCacheLine:true, sessGapBars:true, sessCtxLine:true, sessCptLine:true, sessCpLines:true, sessSlice:{} },
   activeModal: null,
   modalGen: 0,
   modalOpenGen: 0,
@@ -7049,7 +7049,7 @@ function sampleTurnsForChart(turns, maxPts = 140) {
   const out = [turns[0]];
   const innerSlots = maxPts - 2;
   const span = turns.length - 2;
-  const prio = tr => (tr.retry || tr.ret || tr.err || tr.errKind) ? 4 : tr.compaction ? 3 : (tr.cmr || tr.cache < 50 ? 2 : (tr.gap >= 300 ? 1 : 0));
+  const prio = tr => (tr.retry || tr.ret || tr.err || tr.errKind) ? 4 : (tr.compaction || tr.cmr === 'ttl_expired') ? 3 : (tr.cmr || tr.cache < 50 ? 2 : (tr.gap >= 300 ? 1 : 0));
   for (let i = 0; i < innerSlots; i++) {
     const lo = 1 + Math.floor((i * span) / innerSlots);
     const hi = Math.max(lo, Math.min(turns.length - 2, 1 + Math.floor(((i + 1) * span) / innerSlots) - 1));
@@ -7361,6 +7361,262 @@ function getMainBucketCacheMissBreak(ser, activeSeries, i) {
     return ser.agg.cacheMissBreak[i] || null;
   }
   return null;
+}
+
+function diamondPts(cx, cy, r) {
+  return `${cx.toFixed(1)},${(cy - r).toFixed(1)} ${(cx + r).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + r).toFixed(1)} ${(cx - r).toFixed(1)},${cy.toFixed(1)}`;
+}
+
+function hasTtlExpiredInCmb(cmb) {
+  return Boolean(cmb && Array.isArray(cmb.c) && cmb.c.some(it => Array.isArray(it) && it[0] === 'ttl_expired' && Number(it[1] || 0) > 0));
+}
+
+function fmtCallTs(tsSec, rng, withSec = true) {
+  const n = Number(tsSec || 0);
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  const d = new Date(n * 1000);
+  const p2 = v => String(v).padStart(2, '0');
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const hms = withSec ? `${hm}:${p2(d.getSeconds())}` : hm;
+  if (rng === '7d' || rng === '30d') {
+    return `${p2(d.getMonth() + 1)}/${p2(d.getDate())} ${hms}`;
+  }
+  return hms;
+}
+
+function buildBucketExtraHtml(ser, activeSeries, i, isZoom) {
+  const segs = [];
+  if (ST.kpi === 'cache') {
+    const cmb = getMainBucketCacheMissBreak(ser, activeSeries, i);
+    const cmbHtml = fmtCacheMissBreakHtml(cmb);
+    if (cmbHtml) {
+      segs.push(isZoom
+        ? `<span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}`
+        : `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}</div>`
+      );
+    }
+  }
+  const hasRetry = activeSeries.some(s => s.show && s.retryCnt && s.retryCnt[i] > 0);
+  if (ST.kpi === 'waste' || hasRetry) {
+    const eb = getMainBucketErrBreak(ser, activeSeries, i);
+    const ebHtml = fmtErrBreakHtml(eb);
+    if (ebHtml) {
+      const topSample = getErrBreakTopSample(eb);
+      segs.push(isZoom
+        ? `<span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? ` <span style="color:var(--ink3)">(${escHtml(topSample)})</span>` : ''}`
+        : `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? `<div class="m-tip-sample">${escHtml(topSample)}</div>` : ''}</div>`
+      );
+    }
+  }
+  if (!segs.length) return '';
+  return isZoom ? ` &nbsp;·&nbsp; ${segs.join(' &nbsp;·&nbsp; ')}` : segs.join('');
+}
+
+function renderTtlLinesSvg(xs, pT, pB, H, ttlCol, isZoom) {
+  if (!Array.isArray(xs) || !xs.length) return '';
+  const sw = isZoom ? 1.65 : 1.25;
+  const dash = isZoom ? '5 3.5' : '3.5 2.5';
+  const capW = isZoom ? 4.2 : 3.0;
+  const capH = isZoom ? 6.0 : 4.4;
+  const bandW = isZoom ? 5.0 : 3.2;
+  const hPlot = H - pB - pT;
+  return xs.map(x => {
+    const xs1 = x.toFixed(1);
+    return `<rect x="${(x - bandW / 2).toFixed(1)}" y="${pT}" width="${bandW}" height="${hPlot}" fill="${ttlCol}" opacity="0.13"/>`
+      + `<line x1="${xs1}" y1="${pT}" x2="${xs1}" y2="${H - pB}" stroke="${ttlCol}" stroke-width="${sw}" stroke-dasharray="${dash}" opacity="0.90"/>`
+      + `<polygon points="${(x - capW).toFixed(1)},${pT} ${(x + capW).toFixed(1)},${pT} ${xs1},${(pT + capH).toFixed(1)}" fill="${ttlCol}" opacity="0.95"/>`;
+  }).join('');
+}
+
+function buildCallViewData(ser, kpi, selMod) {
+  const ct = ser?.callTimeline;
+  if (!ct || !Array.isArray(ct.pts) || !ct.pts.length) return null;
+  const pfs = Array.isArray(ct.pfs) ? ct.pfs : [];
+  const mods = Array.isArray(ct.mods) ? ct.mods : [];
+  const sess = Array.isArray(ct.sess) ? ct.sess : [];
+  const errKinds = Array.isArray(ct.errKinds) ? ct.errKinds : [''];
+  const errSums = Array.isArray(ct.errSums) ? ct.errSums : [''];
+  const cmrs = Array.isArray(ct.cmrs) ? ct.cmrs : [''];
+  const pts = [];
+  const pfsSeen = new Set();
+  let ttlCnt = 0;
+  let errCnt = 0;
+  let hasEst = false;
+  for (let i = 0; i < ct.pts.length; i++) {
+    const p = ct.pts[i];
+    if (!Array.isArray(p) || p.length < 12) continue;
+    const pf = pfs[p[1]] || '';
+    if (!selMod) {
+      if (ST.pf !== 'all' && pf !== ST.pf) continue;
+      if (pf && ST.visMain[pf] === false) continue;
+    }
+    const flags = Number(p[11] || 0);
+    const isErr = Boolean(flags & 1);
+    const isComp = Boolean(flags & 2);
+    const otpsEst = Boolean(flags & 4);
+    const errKind = p.length > 12 ? (errKinds[p[12]] || '') : '';
+    const errSum = p.length > 13 ? (errSums[p[13]] || '') : '';
+    const cmr = p.length > 14 ? (cmrs[p[14]] || '') : '';
+    const cmGap = p.length > 15 ? p[15] : null;
+    const tokM = p[4];
+    const cost = p[5];
+    const cache = p[6];
+    const otps = p[7];
+    const e2e = p[8];
+    const vis = p[9];
+    const outTok = p[10];
+    let val = null;
+    if (ST.kpi === 'tok') val = tokM;
+    else if (ST.kpi === 'cost') val = cost;
+    else if (ST.kpi === 'cache') val = cache;
+    else if (ST.kpi === 'tps') val = ST.tpsMetric === 'e2e' ? e2e : ST.tpsMetric === 'otps' ? (otps !== null && otps !== undefined ? otps : e2e) : vis;
+    else if (ST.kpi === 'calls') val = outTok;
+    else if (ST.kpi === 'waste') val = isErr ? 100 : 0;
+    if (ST.kpi === 'tps' && ST.tpsMetric === 'otps' && otpsEst) hasEst = true;
+    if (cmr === 'ttl_expired') ttlCnt += 1;
+    if (isErr) errCnt += 1;
+    if (pf) pfsSeen.add(pf);
+    pts.push({
+      ts: p[0], pf, mod: mods[p[2]] || '', sess: sess[p[3]] || '',
+      tokM, cost, cache, otps, e2e, vis, outTok,
+      isErr, isComp, otpsEst, errKind, errSum, cmr, cmGap, val
+    });
+  }
+  return {
+    total: Number(ct.total || pts.length),
+    shown: pts.length,
+    sampled: Boolean(ct.sampled),
+    ttlTotal: Number(ct.ttlTotal || ttlCnt),
+    ttlCnt,
+    errTotal: Number(ct.errTotal || errCnt),
+    errCnt,
+    hasEst: hasEst || Boolean(ST.kpi === 'tps' && ST.tpsMetric === 'otps' && kpi?.rawEst),
+    pfsPresent: Array.from(pfsSeen),
+    pts
+  };
+}
+
+function renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, strokeW, dotR, isEstGlobal) {
+  if (!pts || !pts.length) return '';
+  const pfs = new Set(pts.map(p => p.pf));
+  const dashAttr = isEstGlobal ? ' stroke-dasharray="5 3"' : '';
+  if (pfs.size <= 1) {
+    const pf0 = pts[0].pf;
+    const h = hById[pf0] || H_MAP[pf0] || { colKey: 'c' };
+    const col = t[h.colKey] || t.c;
+    const vals = pts.map(p => p.val);
+    return renderGapLine(vals, xAt, yAt, col, strokeW, pts.length <= 72, dotR, sf, true, isEstGlobal ? '5 3' : '');
+  }
+  const byPfPath = {};
+  const isoDots = [];
+  let prev = null;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.val === null || p.val === undefined) {
+      prev = null;
+      continue;
+    }
+    const x = xAt(i), y = yAt(p.val);
+    const h = hById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
+    const col = t[h.colKey] || t.c;
+    if (prev) {
+      if (!byPfPath[col]) byPfPath[col] = [];
+      byPfPath[col].push(`M${prev.x.toFixed(1)},${prev.y.toFixed(1)}L${x.toFixed(1)},${y.toFixed(1)}`);
+    } else if (i === pts.length - 1 || pts[i + 1].val === null || pts[i + 1].val === undefined) {
+      isoDots.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${Math.max(2.2, dotR)}" fill="${col}" stroke="${sf}" stroke-width="1.2"/>`);
+    }
+    prev = { x, y };
+  }
+  const paths = Object.entries(byPfPath).map(([col, segs]) =>
+    `<path d="${segs.join('')}" fill="none" stroke="${col}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`
+  ).join('');
+  const dots = pts.length <= 96 ? pts.map((p, i) => {
+    if (p.val === null || p.val === undefined) return '';
+    const h = hById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
+    const col = t[h.colKey] || t.c;
+    return `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(p.val).toFixed(1)}" r="${dotR}" fill="${sf}" stroke="${col}" stroke-width="1.35"/>`;
+  }).join('') : '';
+  return paths + dots + isoDots.join('');
+}
+
+function fmtCallMetricVal(pt, kpiKey, tpsMetric) {
+  if (pt.val === null || pt.val === undefined) return '—';
+  if (kpiKey === 'tok') return fmtTokM(pt.val);
+  if (kpiKey === 'cost') return `$${pt.val < 0.05 ? pt.val.toFixed(3) : pt.val.toFixed(2)}`;
+  if (kpiKey === 'cache') return `${pt.val.toFixed(1)}%`;
+  if (kpiKey === 'tps') return `${(tpsMetric === 'otps' && pt.otpsEst) ? estPfx() : ''}${pt.val.toFixed(1)} t/s`;
+  if (kpiKey === 'calls') return `${Math.round(pt.val).toLocaleString()} tok`;
+  if (kpiKey === 'waste') return pt.isErr ? L('报错/重试', 'Error/Retry') : L('正常', 'OK');
+  return String(pt.val);
+}
+
+function fmtCallPointReadoutHtml(pt, idx, totalShown, kpiKey, tpsMetric, rng, hById, isZoom) {
+  const h = hById[pt.pf] || H_MAP[pt.pf] || { txKey: 'cTx', id: pt.pf };
+  const tsStr = fmtCallTs(pt.ts, rng, true);
+  const valStr = fmtCallMetricVal(pt, kpiKey, tpsMetric);
+  const badges = [];
+  if (pt.isErr) {
+    badges.push(`<span class="err-tag">${escHtml(errKindLabel(pt.errKind || 'other_error'))}</span>`);
+  }
+  if (pt.isComp) {
+    badges.push(`<span class="anom-cp">${L('压缩','Compact')}</span>`);
+  }
+  if (pt.cmr && !(pt.isComp && pt.cmr === 'compact')) {
+    const cLbl = cmrLabel(pt.cmr, pt.cmGap, true);
+    if (cLbl) badges.push(`<span class="${cmrBadgeClass(pt.cmr)}">${escHtml(cLbl)}</span>`);
+  }
+  const badgeHtml = badges.length ? ` ${badges.join(' ')}` : '';
+  const errSumLine = pt.errSum ? escHtml(String(pt.errSum)) : '';
+  if (isZoom) {
+    return `<strong class="shrink-0" style="color:var(--ink)">#${idx + 1}/${totalShown} · ${escHtml(tsStr)}</strong><span class="zm-rd-body"><span style="color:var(--${h.txKey})">${escHtml(pt.pf)}</span>${pt.mod ? ` · <span style="color:var(--ink2)">${escHtml(pt.mod)}</span>` : ''} · <strong style="color:var(--ink)">${escHtml(valStr)}</strong>${badgeHtml}${pt.sess ? ` · <span style="color:var(--ink3)">${escHtml(pt.sess)}</span>` : ''}${errSumLine ? ` · <span style="color:var(--w-tx)">${errSumLine}</span>` : ''}</span>`;
+  }
+  return `<div class="l4 font-semibold mb-0.5 flex items-center justify-between gap-3"><span>#${idx + 1}/${totalShown} · ${escHtml(tsStr)}</span><span style="color:var(--${h.txKey});font-weight:500;">${escHtml(pt.pf)}</span></div>`
+    + `<div class="flex items-center justify-between gap-3"><span style="color:var(--ink2)" class="truncate max-w-[165px]">${escHtml(pt.mod || pt.pf)}</span><strong style="color:var(--ink)">${escHtml(valStr)}</strong></div>`
+    + (pt.sess ? `<div class="m-tip-sample" style="color:var(--ink3);margin-top:2px;">${escHtml(pt.sess)}</div>` : '')
+    + (badges.length ? `<div class="m-tip-break flex flex-wrap items-center gap-1">${badges.join('')}</div>` : '')
+    + (errSumLine ? `<div class="m-tip-sample" style="color:var(--w-tx);margin-top:2px;">${errSumLine}</div>` : '');
+}
+
+function bindContinuousSvgHover(svgEl, W, H, pL, pR, count, showFn, resetFn) {
+  if (!svgEl || count <= 0) return;
+  let lastIdx = -1;
+  let tapStart = null;
+  const idxFromClientX = clientX => {
+    const rect = svgEl.getBoundingClientRect();
+    const boxW = rect.width || W, boxH = rect.height || H;
+    const sc = Math.min(boxW / W, boxH / H);
+    const offX = (boxW - W * sc) / 2;
+    const vx = (clientX - rect.left - offX) / Math.max(0.0001, sc);
+    if (count === 1) return 0;
+    const frac = (vx - pL) / Math.max(1, W - pL - pR);
+    return Math.max(0, Math.min(count - 1, Math.round(frac * (count - 1))));
+  };
+  svgEl.addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse') return;
+    const idx = idxFromClientX(e.clientX);
+    if (idx === lastIdx) return;
+    lastIdx = idx;
+    showFn(idx);
+  });
+  svgEl.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse') return;
+    tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY };
+  }, { passive: true });
+  svgEl.addEventListener('pointercancel', () => { tapStart = null; }, { passive: true });
+  svgEl.addEventListener('pointerup', e => {
+    if (e.pointerType === 'mouse' || !tapStart || tapStart.id !== e.pointerId) return;
+    const dx = Math.abs(e.clientX - tapStart.x);
+    const dy = Math.abs(e.clientY - tapStart.y);
+    tapStart = null;
+    if (dx >= 8 || dy >= 8) return;
+    const idx = idxFromClientX(e.clientX);
+    if (idx === lastIdx) { lastIdx = -1; resetFn(); }
+    else { lastIdx = idx; showFn(idx); }
+  }, { passive: true });
+  svgEl.onmouseleave = () => {
+    lastIdx = -1;
+    resetFn();
+  };
 }
 
 function buildTurnErrTipHtml(tr, errKind) {
@@ -8321,41 +8577,30 @@ function openChartZoomModal(spec, opts = {}) {
       }
     };
   } else if (spec === 'main') {
+    const hasCallData = Boolean(ser?.callTimeline && ser.callTimeline.total > 0);
+    const useCallMode = ST.mainGran === 'call' && hasCallData;
+    const callView = useCallMode ? buildCallViewData(ser, kpi, selMod) : null;
     const titleEl = document.getElementById('main-title');
     title = titleEl ? titleEl.textContent : L('整体趋势放大视图', 'Trend Expanded View');
-    subtitle = L('弹窗内可直接切换时间窗、指标口径与点击图例筛选平台；悬停十字准星查看精确值与异常重试', 'Switch time ranges, metrics, and platform legends directly here; hover to inspect exact values and retries');
+    subtitle = useCallMode
+      ? L('按筛选时间窗内跨会话每次调用顺序展开；悬停查看精确秒级时间、所属会话、0%缓存原因与报错详情', 'Chronological per-call view across all sessions in scope; hover for exact timestamp, session, 0%-cache reason & error details')
+      : L('弹窗内可直接切换时间窗、粒度与指标口径；悬停十字准星查看精确值、缓存过期与报错详情', 'Switch ranges, granularity & metrics here; hover to inspect exact values, TTL expirations & error details');
     topControls = rngPillsHtml;
     const kpiDefs = isEn()
       ? [['tok','Total Tokens'],['cost','Cost'],['cache','Cache Hit'],['tps','Speed'],['calls','Calls'],['waste','Err/Retry']]
       : [['tok','总消耗'],['cost','费用'],['cache','缓存命中'],['tps','速率'],['calls','调用数'],['waste','错误/重试']];
+    const granSub = hasCallData ? `<div class="pill-grp">
+      <button data-zm-mgran="bucket" class="pill-b ${!useCallMode?'active':''}">${L('按时间桶','By Bucket')}</button>
+      <button data-zm-mgran="call" class="pill-b ${useCallMode?'active':''}">${L('按每次调用','Per Call')}</button>
+    </div>` : '';
     const tpsSub = ST.kpi === 'tps' ? `<div class="pill-grp">
       <button data-zm-tmet="otps" class="pill-b ${ST.tpsMetric==='otps'?'active':''}">${kpi.rawEst?L('OTPS(估)','OTPS (est)'):'OTPS'}</button>
       <button data-zm-tmet="e2e" class="pill-b ${ST.tpsMetric==='e2e'?'active':''}">E2E</button>
       <button data-zm-tmet="vis" class="pill-b ${ST.tpsMetric==='vis'?'active':''}">${L('正文','Text')}</button>
     </div>` : '';
-    filterBar = `<div class="pill-grp">${kpiDefs.map(([k,l])=>`<button data-zm-kpi="${k}" class="pill-b ${ST.kpi===k?'active':''}">${l}</button>`).join('')}</div>${tpsSub}`;
+    filterBar = `<div class="pill-grp">${kpiDefs.map(([k,l])=>`<button data-zm-kpi="${k}" class="pill-b ${ST.kpi===k?'active':''}">${l}</button>`).join('')}</div>${granSub}${tpsSub}`;
 
-    const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
-    const rawMaxY = arrMax(ys, 0);
-    const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.15);
-    const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
-    const n = ser.labels.length;
-    const xAt = i => n === 1 ? (pL + W - pR) / 2 : pL + (i / Math.max(1, n - 1)) * (W - pL - pR);
-    const yAt = v => pT + (H - pT - pB) - ((v - minY) / Math.max(0.01, maxY - minY)) * (H - pT - pB);
-    const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
-    const fmtV = v => ST.kpi==='cost'?`$${v.toFixed(2)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${v.toFixed(1)}%`:ST.kpi==='calls'?`${v}`:ST.kpi==='tps'?`${v} t/s`:fmtTokM(v);
-    const tickSet = new Set(pickNiceTickIndices(n, xAt, 76));
-    const showDots = n <= 48;
-    const errDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s => s.show).map(s => {
-      const rArr = s.retryCnt || [];
-      return rArr.map((rc, i) => {
-        const val = s.vals[i];
-        if (!rc || val === null || val === undefined) return '';
-        const cx = xAt(i), cy = yAt(val);
-        return `<polygon points="${cx},${cy-6} ${cx+6},${cy} ${cx},${cy+6} ${cx-6},${cy}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>`;
-      }).join('');
-    }).join('') : '';
-    legendHtml = (selMod
+    const basePfLeg = selMod
       ? activeSeries.map(s => {
           const dashS = s.isEst ? `border-top:2.5px dashed ${t[s.h.colKey]};height:0;` : `background:${t[s.h.colKey]};height:2.5px;`;
           return `<span class="leg-btn" style="cursor:default;"><i class="w-3 rounded" style="${dashS}"></i>${escHtml(s.h.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`;
@@ -8364,71 +8609,181 @@ function openChartZoomModal(spec, opts = {}) {
           const off = !s.show;
           const dashS = s.isEst ? `border-top:2.5px dashed ${t[s.h.colKey]};height:0;` : `background:${t[s.h.colKey]};height:2.5px;`;
           return `<button data-zm-ml="${escHtml(s.h.id)}" class="leg-btn ${off?'off':''}" title="${L('点击显示/隐藏','Toggle')} ${escHtml(s.h.id)}"><i class="w-3 rounded" style="${dashS}"></i>${escHtml(s.h.id)}</button>`;
-        }).join(''))
-      + `<button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamond markers')}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('含报错/重试','Err/Retry')}</button>`;
-    svgInner = `
-      ${[0,0.25,0.5,0.75,1].map(f => { const v = minY + f*(maxY-minY); return `<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-10}" y="${yAt(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${fmtY(v)}</text>`; }).join('')}
-      ${activeSeries.filter(s => s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], 2.6, showDots, 3.6, sf, true, s.isEst ? '7 4' : '')).join('')}
-      ${errDiamonds}
-      <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
-      ${activeSeries.map((s, si) => `<circle id="zm-h-${si}" cx="-10" cy="-10" r="5" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="2" opacity="0"/>`).join('')}
-      ${ser.labels.map((lb, i) => {
-        const bw = n === 1 ? (W - pL - pR) : (W - pL - pR) / Math.max(1, n - 1);
-        const anc = n === 1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
-        return `${tickSet.has(i) ? `<text x="${xAt(i)}" y="${H-8}" text-anchor="${anc}" fill="${ink3}" font-size="12.5">${escHtml(lb)}</text>` : ''}
-                <rect class="zm-hit cursor-crosshair" data-zi="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
-      }).join('')}`;
-    defaultRd = L('移动鼠标到图上查看各时间点明细 · 点击上方图例或指标标签可实时筛选', 'Hover to inspect each bucket · Click legends or metric pills above to filter');
-    onWireModal = () => {
-      box.querySelectorAll('[data-zm-kpi]').forEach(b => b.onclick = () => { ST.kpi = b.dataset.zmKpi; render(); openChartZoomModal('main', { inPlace: true }); });
-      box.querySelectorAll('[data-zm-tmet]').forEach(b => b.onclick = () => { ST.tpsMetric = b.dataset.zmTmet; render(); openChartZoomModal('main', { inPlace: true }); });
-      box.querySelectorAll('[data-zm-ml]').forEach(b => b.onclick = () => { ST.visMain[b.dataset.zmMl] = !ST.visMain[b.dataset.zmMl]; render(); openChartZoomModal('main', { inPlace: true }); });
-      box.querySelectorAll('[data-zm-opt]').forEach(b => b.onclick = () => { ST.zoomOpt[b.dataset.zmOpt] = !ST.zoomOpt[b.dataset.zmOpt]; openChartZoomModal('main', { inPlace: true }); });
-      const rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh');
-      const showMainIdx = r => {
-        const i = Number(r.dataset.zi), x = xAt(i);
-        if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
-        const parts = activeSeries.map((s, si) => {
-          const dot = document.getElementById(`zm-h-${si}`);
-          const val = s.vals[i], rc = (s.retryCnt && s.retryCnt[i]) ? s.retryCnt[i] : 0;
-          if (s.show && val !== null && val !== undefined) {
-            if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', yAt(val)); dot.setAttribute('opacity', '1'); }
-            const estPre = (ST.kpi === 'tps' && s.isEst) ? ep : '';
-            const rcTxt = rc > 0 ? ` <span class="anom-err">${L('报错重试','Retry')}×${rc}</span>` : '';
-            return `<span style="color:var(--${s.h.txKey})">${escHtml(s.h.id)}</span> <strong style="color:var(--ink)">${estPre}${fmtV(val)}</strong>${rcTxt}`;
-          } else {
+        }).join('');
+
+    if (useCallMode && callView && callView.pts.length > 0) {
+      const pts = callView.pts;
+      const n = pts.length;
+      const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
+      const rawMaxY = arrMax(ys, 0);
+      const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.15);
+      const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), callView.ttlCnt > 0 ? 0 : 80) - (callView.ttlCnt > 0 ? 0 : 6)) : 0;
+      const xAt = i => n === 1 ? (pL + W - pR) / 2 : pL + (i / Math.max(1, n - 1)) * (W - pL - pR);
+      const yAt = v => pT + (H - pT - pB) - ((v - minY) / Math.max(0.01, maxY - minY)) * (H - pT - pB);
+      const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const tickSet = new Set(pickNiceTickIndices(n, xAt, 96));
+      const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
+        ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
+        : [];
+      const ttlLines = renderTtlLinesSvg(ttlXs, pT, pB, H, rCol, true);
+      const errDiamonds = ST.zoomOpt.showErr ? pts.map((p, i) => {
+        if (!p.isErr || p.val === null || p.val === undefined) return '';
+        return `<polygon points="${diamondPts(xAt(i), yAt(p.val), 5.6)}" fill="${wCol}" stroke="${sf}" stroke-width="1.3"/>`;
+      }).join('') : '';
+      const ttlBtn = ST.kpi === 'cache'
+        ? `<button data-zm-opt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期(≥5m)导致的0%命中竖线','Toggle vertical markers for TTL-expired 0% cache hits')}"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL Expired')}${callView.ttlCnt ? ` (${callView.ttlCnt})` : ''}</button>`
+        : '';
+      legendHtml = basePfLeg
+        + `<button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamond markers')}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('含报错/重试','Err/Retry')}${callView.errCnt ? ` (${callView.errCnt})` : ''}</button>`
+        + ttlBtn;
+      svgInner = `
+        ${[0,0.25,0.5,0.75,1].map(f => { const v = minY + f*(maxY-minY); return `<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-10}" y="${yAt(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${fmtY(v)}</text>`; }).join('')}
+        ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 2.1, 3.0, callView.hasEst)}
+        ${ttlLines}
+        ${errDiamonds}
+        <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
+        <circle id="zm-call-h" cx="-10" cy="-10" r="5" fill="${cCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
+        <polygon id="zm-call-hd" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
+        ${pts.map((p, i) => {
+          if (!tickSet.has(i)) return '';
+          const anc = n === 1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
+          return `<text x="${xAt(i)}" y="${H-8}" text-anchor="${anc}" fill="${ink3}" font-size="12">${escHtml(fmtCallTs(p.ts, ST.rng, false))}</text>`;
+        }).join('')}
+        <rect class="zm-call-hit cursor-crosshair" x="${pL}" y="${pT}" width="${W-pL-pR}" height="${H-pT}" fill="transparent"/>`;
+      defaultRd = callView.sampled
+        ? L(`共 ${callView.total.toLocaleString()} 次调用，保异常展示 ${callView.shown.toLocaleString()} 次（全量保留缓存过期与报错）· 移动鼠标查看每次调用明细`, `${callView.total.toLocaleString()} calls total, showing ${callView.shown.toLocaleString()} (all TTL expirations & errors kept) · Hover to inspect`)
+        : L(`共 ${callView.shown.toLocaleString()} 次调用（按时间顺序全量展开）· 移动鼠标查看每次调用明细`, `${callView.shown.toLocaleString()} calls total (exact chronological) · Hover to inspect`);
+      onWireModal = () => {
+        box.querySelectorAll('[data-zm-kpi]').forEach(b => b.onclick = () => { ST.kpi = b.dataset.zmKpi; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-mgran]').forEach(b => b.onclick = () => { ST.mainGran = b.dataset.zmMgran; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-tmet]').forEach(b => b.onclick = () => { ST.tpsMetric = b.dataset.zmTmet; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-ml]').forEach(b => b.onclick = () => { ST.visMain[b.dataset.zmMl] = !ST.visMain[b.dataset.zmMl]; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-opt]').forEach(b => b.onclick = () => { ST.zoomOpt[b.dataset.zmOpt] = !ST.zoomOpt[b.dataset.zmOpt]; render(); openChartZoomModal('main', { inPlace: true }); });
+        const zmSvg = document.getElementById('zm-svg'), rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh');
+        const dot = document.getElementById('zm-call-h'), hd = document.getElementById('zm-call-hd');
+        bindContinuousSvgHover(
+          zmSvg, W, H, pL, pR, n,
+          i => {
+            const p = pts[i];
+            if (!p) return;
+            const x = xAt(i);
+            if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
+            if (p.val !== null && p.val !== undefined) {
+              const cy = yAt(p.val);
+              if (p.isErr && ST.zoomOpt.showErr) {
+                if (dot) dot.setAttribute('opacity', '0');
+                if (hd) { hd.setAttribute('points', diamondPts(x, cy, 7.6)); hd.setAttribute('opacity', '1'); }
+              } else {
+                const ph = hById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
+                if (hd) hd.setAttribute('opacity', '0');
+                if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('fill', t[ph.colKey] || cCol); dot.setAttribute('opacity', '1'); }
+              }
+            } else {
+              if (dot) dot.setAttribute('opacity', '0');
+              if (hd) hd.setAttribute('opacity', '0');
+            }
+            if (rd) rd.innerHTML = fmtCallPointReadoutHtml(p, i, n, ST.kpi, ST.tpsMetric, ST.rng, hById, true);
+          },
+          () => {
+            if (xh) xh.setAttribute('opacity', '0');
             if (dot) dot.setAttribute('opacity', '0');
-            return '';
+            if (hd) hd.setAttribute('opacity', '0');
+            if (rd) rd.innerHTML = `<span>${escHtml(defaultRd)}</span>`;
           }
-        }).filter(Boolean).join(' &nbsp;·&nbsp; ');
-        let extra = '';
-        if (ST.kpi === 'waste') {
-          const eb = getMainBucketErrBreak(ser, activeSeries, i);
-          const ebHtml = fmtErrBreakHtml(eb);
-          if (ebHtml) {
-            const topSample = getErrBreakTopSample(eb);
-            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? ` <span style="color:var(--ink3)">(${escHtml(topSample)})</span>` : ''}`;
-          }
-        } else if (ST.kpi === 'cache') {
-          const cmb = getMainBucketCacheMissBreak(ser, activeSeries, i);
-          const cmbHtml = fmtCacheMissBreakHtml(cmb);
-          if (cmbHtml) {
-            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}`;
-          }
-        } else if (activeSeries.some(s => s.show && s.retryCnt && s.retryCnt[i] > 0)) {
-          const eb = getMainBucketErrBreak(ser, activeSeries, i);
-          const ebHtml = fmtErrBreakHtml(eb);
-          if (ebHtml) {
-            extra = ` &nbsp;·&nbsp; <span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}`;
+        );
+      };
+    } else {
+      const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
+      const rawMaxY = arrMax(ys, 0);
+      const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.15);
+      const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
+      const n = ser.labels.length;
+      const xAt = i => n === 1 ? (pL + W - pR) / 2 : pL + (i / Math.max(1, n - 1)) * (W - pL - pR);
+      const yAt = v => pT + (H - pT - pB) - ((v - minY) / Math.max(0.01, maxY - minY)) * (H - pT - pB);
+      const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const fmtV = v => ST.kpi==='cost'?`$${v.toFixed(2)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${v.toFixed(1)}%`:ST.kpi==='calls'?`${v}`:ST.kpi==='tps'?`${v} t/s`:fmtTokM(v);
+      const tickSet = new Set(pickNiceTickIndices(n, xAt, 76));
+      const showDots = n <= 48;
+      const ttlBucketXs = [];
+      let ttlBucketCnt = 0;
+      if (ST.kpi === 'cache') {
+        for (let i = 0; i < n; i++) {
+          if (hasTtlExpiredInCmb(getMainBucketCacheMissBreak(ser, activeSeries, i))) {
+            ttlBucketCnt += 1;
+            if (ST.zoomOpt.showTtl) ttlBucketXs.push(xAt(i));
           }
         }
-        if (rd) rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(ser.labels[i])}</strong><span class="zm-rd-body">${(parts || L('该时段无调用 (—)','No calls in bucket (—)')) + extra}</span>`;
+      }
+      const ttlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, true);
+      const errDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s => s.show).map(s => {
+        const rArr = s.retryCnt || [];
+        return rArr.map((rc, i) => {
+          const val = s.vals[i];
+          if (!rc || val === null || val === undefined) return '';
+          return `<polygon points="${diamondPts(xAt(i), yAt(val), 6)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>`;
+        }).join('');
+      }).join('') : '';
+      const ttlBtn = ST.kpi === 'cache'
+        ? `<button data-zm-opt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期(≥5m)导致的0%命中竖线','Toggle vertical markers for TTL-expired 0% cache hits')}"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL Expired')}${ttlBucketCnt ? ` (${ttlBucketCnt})` : ''}</button>`
+        : '';
+      legendHtml = basePfLeg
+        + `<button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamond markers')}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('含报错/重试','Err/Retry')}</button>`
+        + ttlBtn;
+      svgInner = `
+        ${[0,0.25,0.5,0.75,1].map(f => { const v = minY + f*(maxY-minY); return `<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-10}" y="${yAt(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${fmtY(v)}</text>`; }).join('')}
+        ${activeSeries.filter(s => s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], 2.6, showDots, 3.6, sf, true, s.isEst ? '7 4' : '')).join('')}
+        ${ttlLines}
+        ${errDiamonds}
+        <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
+        ${activeSeries.map((s, si) => `<circle id="zm-h-${si}" cx="-10" cy="-10" r="5" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="2" opacity="0"/><polygon id="zm-hd-${si}" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="2" opacity="0"/>`).join('')}
+        ${ser.labels.map((lb, i) => {
+          const bw = n === 1 ? (W - pL - pR) : (W - pL - pR) / Math.max(1, n - 1);
+          const anc = n === 1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
+          return `${tickSet.has(i) ? `<text x="${xAt(i)}" y="${H-8}" text-anchor="${anc}" fill="${ink3}" font-size="12.5">${escHtml(lb)}</text>` : ''}
+                  <rect class="zm-hit cursor-crosshair" data-zi="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
+        }).join('')}`;
+      defaultRd = L('移动鼠标到图上查看各时间点明细 · 点击上方粒度、图例或指标标签可实时筛选', 'Hover to inspect each bucket · Click granularity, legends or metric pills above to filter');
+      onWireModal = () => {
+        box.querySelectorAll('[data-zm-kpi]').forEach(b => b.onclick = () => { ST.kpi = b.dataset.zmKpi; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-mgran]').forEach(b => b.onclick = () => { ST.mainGran = b.dataset.zmMgran; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-tmet]').forEach(b => b.onclick = () => { ST.tpsMetric = b.dataset.zmTmet; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-ml]').forEach(b => b.onclick = () => { ST.visMain[b.dataset.zmMl] = !ST.visMain[b.dataset.zmMl]; render(); openChartZoomModal('main', { inPlace: true }); });
+        box.querySelectorAll('[data-zm-opt]').forEach(b => b.onclick = () => { ST.zoomOpt[b.dataset.zmOpt] = !ST.zoomOpt[b.dataset.zmOpt]; render(); openChartZoomModal('main', { inPlace: true }); });
+        const rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh');
+        const showMainIdx = r => {
+          const i = Number(r.dataset.zi), x = xAt(i);
+          if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
+          const parts = activeSeries.map((s, si) => {
+            const dot = document.getElementById(`zm-h-${si}`);
+            const hd = document.getElementById(`zm-hd-${si}`);
+            const val = s.vals[i], rc = (s.retryCnt && s.retryCnt[i]) ? s.retryCnt[i] : 0;
+            if (s.show && val !== null && val !== undefined) {
+              const cy = yAt(val);
+              if (rc > 0 && ST.zoomOpt.showErr) {
+                if (dot) dot.setAttribute('opacity', '0');
+                if (hd) { hd.setAttribute('points', diamondPts(x, cy, 7.6)); hd.setAttribute('opacity', '1'); }
+              } else {
+                if (hd) hd.setAttribute('opacity', '0');
+                if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('opacity', '1'); }
+              }
+              const estPre = (ST.kpi === 'tps' && s.isEst) ? ep : '';
+              const rcTxt = rc > 0 ? ` <span class="anom-err">${L('报错重试','Err/Retry')}×${rc}</span>` : '';
+              return `<span style="color:var(--${s.h.txKey})">${escHtml(s.h.id)}</span> <strong style="color:var(--ink)">${estPre}${fmtV(val)}</strong>${rcTxt}`;
+            } else {
+              if (dot) dot.setAttribute('opacity', '0');
+              if (hd) hd.setAttribute('opacity', '0');
+              return '';
+            }
+          }).filter(Boolean).join(' &nbsp;·&nbsp; ');
+          const extra = buildBucketExtraHtml(ser, activeSeries, i, true);
+          if (rd) rd.innerHTML = `<strong class="shrink-0" style="color:var(--ink)">${escHtml(ser.labels[i])}</strong><span class="zm-rd-body">${(parts || L('该时段无调用 (—)','No calls in bucket (—)')) + extra}</span>`;
+        };
+        box.querySelectorAll('.zm-hit').forEach(r => {
+          r.onmouseenter = () => showMainIdx(r);
+          r.onclick = () => showMainIdx(r);
+        });
       };
-      box.querySelectorAll('.zm-hit').forEach(r => {
-        r.onmouseenter = () => showMainIdx(r);
-        r.onclick = () => showMainIdx(r);
-      });
-    };
+    }
   } else if (spec === 'tps') {
     title = `${L('速度口径拆解放大视图', 'Speed Breakdown')} · ${ST.tm==='time'?L('按时间','By Time'):L('按输出长度','By Output Length')} · ${rngLabel}`;
     subtitle = L('点击图例可单独显示/隐藏 OTPS（推理输出速率）、E2E（端到端实测）或正文速率，也可按平台与时间窗筛选', 'Toggle OTPS (decode speed), E2E (end-to-end measured), or Visible Text curves, or filter by platform and range');
@@ -8703,6 +9058,10 @@ function openChartZoomModal(spec, opts = {}) {
       const bw = sn===1 ? 60 : (W - pL - pR) / (sn - 1);
       const tickSet = new Set(pickNiceTickIndices(sn, sx, 68));
       const cpLines = ST.zoomOpt.sessCpLines ? bigTurns.map((tr, i) => tr.compaction ? `<line x1="${sx(i)}" y1="${pT}" x2="${sx(i)}" y2="${H-pB}" stroke="${rCol}" stroke-dasharray="4 3" opacity="0.70"/>` : '').join('') : '';
+      const sessTtlCnt = bigTurns.filter(tr => tr.cmr === 'ttl_expired').length;
+      const sessTtlLines = (subMode === 'cache_gap' && ST.zoomOpt.showTtl)
+        ? renderTtlLinesSvg(bigTurns.map((tr, i) => tr.cmr === 'ttl_expired' ? sx(i) : null).filter(x => x !== null), pT, pB, H, wCol, true)
+        : '';
 
       if (subMode === 'cache_gap') {
         const yc = v => pT + (H - pT - pB) - (v / 100) * (H - pT - pB);
@@ -8711,20 +9070,23 @@ function openChartZoomModal(spec, opts = {}) {
         const yg = v => (Math.min(v, maxG) / maxG) * (H - pT - pB);
         const maxGLbl = rawMaxG > 3600 ? '≥60m' : maxG >= 120 ? `${Math.round(maxG/60)}m` : `${maxG}s`;
         const cPts = bigTurns.map((tr, i) => [sx(i), yc(tr.cache)]);
-        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${sx(i)},${yc(tr.cache)-6} ${sx(i)+6},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+6} ${sx(i)-6},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
+        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${diamondPts(sx(i), yc(tr.cache), 6)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
         legendHtml = `<button data-zm-opt="sessCacheLine" class="leg-btn ${!ST.zoomOpt.sessCacheLine?'off':''}" title="${L('点击显示/隐藏缓存命中率折线','Toggle cache hit line')}"><i class="w-3 h-[2.5px]" style="background:${col}"></i>${L('缓存命中率 (%) · 左轴','Cache Hit (%) · Left')}</button>
           <button data-zm-opt="sessGapBars" class="leg-btn ${!ST.zoomOpt.sessGapBars?'off':''}"><i class="w-2.5 h-2.5 rounded-sm" style="background:${ink3};opacity:0.35"></i>${L('轮间间隔 · 右轴','Turn Gap · Right')}</button>
           <button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错重试','Retries')} (${errCnt})</button>
+          <button data-zm-opt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}"><svg width="10" height="10" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${wCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL Expired')} (${sessTtlCnt})</button>
           <button data-zm-opt="sessCpLines" class="leg-btn ${!ST.zoomOpt.sessCpLines?'off':''}"><i class="w-3 h-0" style="border-top:2px dashed ${rCol}"></i>${L('上下文压缩','Compactions')} (${cpCnt})</button>`;
         svgInner = `
           ${[0,25,50,75,100].map(v => `<line x1="${pL}" y1="${yc(v)}" x2="${W-pR}" y2="${yc(v)}" stroke="${grid}"/><text x="${pL-10}" y="${yc(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${v}%</text>`).join('')}
           ${cpLines}
+          ${sessTtlLines}
           ${ST.zoomOpt.sessGapBars ? bigTurns.map((tr, i) => { const gh = Math.max(tr.gap>0?2:0, yg(tr.gap)); return `<rect x="${sx(i)-Math.min(6,bw*0.35)}" y="${H-pB-gh}" width="${Math.max(2.5,Math.min(12,bw*0.7))}" height="${gh}" rx="2" fill="${ink3}" opacity="0.28"/>`; }).join('') : ''}
           ${sn>1 && ST.zoomOpt.sessCacheLine ? `<polyline points="${pStr(cPts)}" fill="none" stroke="${col}" stroke-width="2.5"/>` : ''}
           ${sn<=70 && ST.zoomOpt.sessCacheLine ? cPts.map(([x,y]) => `<circle cx="${x}" cy="${y}" r="3.2" fill="${sf}" stroke="${col}" stroke-width="1.7"/>`).join('') : ''}
           ${errMarks}
           <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
           <circle id="zm-dot" cx="-10" cy="-10" r="5" fill="${col}" stroke="${sf}" stroke-width="2" opacity="0"/>
+          <polygon id="zm-dot-err" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
           <text x="${W-8}" y="${pT+4}" text-anchor="end" fill="${ink3}" font-size="12">${maxGLbl}</text>
           <text x="${W-8}" y="${H-pB+3}" text-anchor="end" fill="${ink3}" font-size="12">0s</text>
           ${bigTurns.map((tr, i) => {
@@ -8738,7 +9100,7 @@ function openChartZoomModal(spec, opts = {}) {
         const yCpt = v => pT + (H - pT - pB) - (v / maxCpt) * (H - pT - pB);
         const p1 = bigTurns.map((tr, i) => [sx(i), yCtx(tr.inK)]);
         const p2 = bigTurns.map((tr, i) => [sx(i), yCpt(tr.cpt)]);
-        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${sx(i)},${yCtx(tr.inK)-6} ${sx(i)+6},${yCtx(tr.inK)} ${sx(i)},${yCtx(tr.inK)+6} ${sx(i)-6},${yCtx(tr.inK)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
+        const errMarks = ST.zoomOpt.showErr ? bigTurns.map((tr, i) => isTurnErr(tr) ? `<polygon points="${diamondPts(sx(i), yCtx(tr.inK), 6)}" fill="${wCol}" stroke="${sf}" stroke-width="1.4"/>` : '').join('') : '';
         legendHtml = `<button data-zm-opt="sessCtxLine" class="leg-btn ${!ST.zoomOpt.sessCtxLine?'off':''}"><i class="w-3.5 h-[2.5px]" style="background:${col}"></i>${L('实线 · 上下文输入 (k) 左轴','Solid · Context Input (k) Left')}</button>
           <button data-zm-opt="sessCptLine" class="leg-btn ${!ST.zoomOpt.sessCptLine?'off':''}"><i class="w-3.5 h-0" style="border-top:2.5px dashed ${rCol}"></i>${L('虚线 · 单轮费用 ($) 右轴','Dashed · Turn Cost ($) Right')}</button>
           <button data-zm-opt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}"><svg width="10" height="10" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错重试','Retries')} (${errCnt})</button>
@@ -8754,6 +9116,7 @@ function openChartZoomModal(spec, opts = {}) {
           ${errMarks}
           <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
           <circle id="zm-dot" cx="-10" cy="-10" r="5" fill="${col}" stroke="${sf}" stroke-width="2" opacity="0"/>
+          <polygon id="zm-dot-err" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
           <circle id="zm-dot2" cx="-10" cy="-10" r="4.5" fill="${rCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
           ${bigTurns.map((tr, i) => {
             const anc = sn === 1 ? 'middle' : i===0 ? 'start' : i===sn-1 ? 'end' : 'middle';
@@ -8766,7 +9129,7 @@ function openChartZoomModal(spec, opts = {}) {
         box.querySelectorAll('[data-zm-sscope]').forEach(b => b.onclick = () => { ST.sessScope[sid] = b.dataset.zmSscope; delete ST.turnPage[sid]; render(); openChartZoomModal(spec, { inPlace: true }); });
         box.querySelectorAll('[data-zm-slice]').forEach(b => b.onclick = () => { ST.zoomOpt.sessSlice[sid] = b.dataset.zmSlice; openChartZoomModal(spec, { inPlace: true }); });
         box.querySelectorAll('[data-zm-opt]').forEach(b => b.onclick = () => { ST.zoomOpt[b.dataset.zmOpt] = !ST.zoomOpt[b.dataset.zmOpt]; openChartZoomModal(spec, { inPlace: true }); });
-        const rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh'), dot = document.getElementById('zm-dot'), dot2 = document.getElementById('zm-dot2');
+        const rd = document.getElementById('zm-rd'), xh = document.getElementById('zm-xh'), dot = document.getElementById('zm-dot'), dotErr = document.getElementById('zm-dot-err'), dot2 = document.getElementById('zm-dot2');
         const yc = v => pT + (H - pT - pB) - (v / 100) * (H - pT - pB);
         const maxCtx = Math.max(arrMax(bigTurns.map(tr => tr.inK), 50), 50) * 1.12;
         const maxCpt = Math.max(arrMax(bigTurns.map(tr => tr.cpt), 0.2), 0.2) * 1.15;
@@ -8776,11 +9139,26 @@ function openChartZoomModal(spec, opts = {}) {
           const i = Number(r.dataset.zi), tr = bigTurns[i];
           if (!tr) return;
           const x = sx(i);
+          const showErrD = isTurnErr(tr) && ST.zoomOpt.showErr;
           if (xh) { xh.setAttribute('x1', x); xh.setAttribute('x2', x); xh.setAttribute('opacity', '1'); }
           if (subMode === 'cache_gap') {
-            if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', yc(tr.cache)); dot.setAttribute('opacity', ST.zoomOpt.sessCacheLine ? '1' : '0'); }
+            const cy = yc(tr.cache);
+            if (showErrD && ST.zoomOpt.sessCacheLine) {
+              if (dot) dot.setAttribute('opacity', '0');
+              if (dotErr) { dotErr.setAttribute('points', diamondPts(x, cy, 7.6)); dotErr.setAttribute('opacity', '1'); }
+            } else {
+              if (dotErr) dotErr.setAttribute('opacity', '0');
+              if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('opacity', ST.zoomOpt.sessCacheLine ? '1' : '0'); }
+            }
           } else {
-            if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', yCtx(tr.inK)); dot.setAttribute('opacity', ST.zoomOpt.sessCtxLine ? '1' : '0'); }
+            const cy = yCtx(tr.inK);
+            if (showErrD && ST.zoomOpt.sessCtxLine) {
+              if (dot) dot.setAttribute('opacity', '0');
+              if (dotErr) { dotErr.setAttribute('points', diamondPts(x, cy, 7.6)); dotErr.setAttribute('opacity', '1'); }
+            } else {
+              if (dotErr) dotErr.setAttribute('opacity', '0');
+              if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('opacity', ST.zoomOpt.sessCtxLine ? '1' : '0'); }
+            }
             if (dot2) { dot2.setAttribute('cx', x); dot2.setAttribute('cy', yCpt(tr.cpt)); dot2.setAttribute('opacity', ST.zoomOpt.sessCptLine ? '1' : '0'); }
           }
           const tsPart = tr.tsStr ? `<span style="color:var(--ink3)">${escHtml(tr.tsStr)}</span> · ` : '';
@@ -8816,7 +9194,7 @@ function openChartZoomModal(spec, opts = {}) {
       <div class="flex flex-wrap items-center gap-1.5">${legendHtml}</div>
     </div>
     ${customChartHtml || `<div class="mt-2.5 rounded-xl p-2.5" style="background:var(--well);border:1px solid var(--edge);">
-      <svg viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
+      <svg id="zm-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
     </div>`}
     <div id="zm-rd" class="readout-lock mt-2.5" style="min-height:30px;"><span>${escHtml(defaultRd)}</span></div>`;
   mask.classList.add('open');
@@ -9410,13 +9788,15 @@ function render(opts = {}) {
     ${kpi.activeMins > 0 ? `<div>• ${L('活跃分钟数：','Active minutes: ')}<strong style="color:var(--ink)">${kpi.activeMins.toLocaleString()}</strong>${L(' 分钟',' min')}</div>
     <div>• ${L('RPM（每分钟请求）：均','RPM (req/min): avg')} <strong style="color:var(--ink)">${kpi.rpmAvg}/m</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${kpi.rpmPeak}/m</strong></div>
     <div>• ${L('TPM（每分钟 Token）：均','TPM (tok/min): avg')} <strong style="color:var(--ink)">${fmtTpm(kpi.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(kpi.tpmPeakK)}</strong></div>` : ''}`;
+  const aggWinErrBreak = mergeErrBreakList(snap?.series?.agg?.errBreak || []);
+  const wasteKpiTip = kpi.calls === 0 ? '' : (buildErrBreakTipHtml(aggWinErrBreak, `${L('错误/重试明细','Error / Retry Breakdown')} (${kpi.wastePct.toFixed(1)}%)`) || `<strong>${L('错误/重试率','Error / Retry Rate')}</strong><div>${L('当前筛选窗口内无异常报错或重试调用。','No error or retry calls in current range.')}</div>`);
   const kpis = [
     { k:'tok',   lb:L('总消耗 Token','Total Tokens'),     val:fmtTokM(kpi.totTokM), sub:`${L('输出','Out')} ${kpi.outM.toFixed(2)}M`, tip:tokKpiTip },
     { k:'cost',  lb:L('等价 API 费用','Est. API Cost'),   val:`$${kpi.costUsd.toFixed(1)}`, sub:`${L('省','Saved ')}$${kpi.savedUsd.toFixed(0)}`, tip:costKpiTip },
     { k:'cache', lb:L('缓存命中率','Cache Hit Rate'),     val:kpi.calls?`${kpi.cachePct.toFixed(1)}%`:'—', sub:kpi.calls?`${L('续轮','Warm ')}${kpi.warmCachePct.toFixed(1)}%`:'', tip:aggCacheTip },
     { k:'tps',   lb:L('输出速率 TPS','Decode Speed TPS'), val:tpsKpiVal, sub:tpsKpiSub, tip:tpsKpiTip },
     { k:'calls', lb:L('模型调用 Calls','Model Calls'),    val:kpi.calls.toLocaleString(), sub:L(`${kpi.sess}会话`, `${kpi.sess} sess`), tip:callsKpiTip },
-    { k:'waste', lb:L('错误/重试率','Error / Retry'),     val:kpi.calls?`${kpi.wastePct.toFixed(1)}%`:'—', sub:L('异常比','Anomalies') }
+    { k:'waste', lb:L('错误/重试率','Error / Retry'),     val:kpi.calls?`${kpi.wastePct.toFixed(1)}%`:'—', sub:L('异常比','Anomalies'), tip:wasteKpiTip }
   ];
   document.getElementById('kpi-strip').innerHTML = kpis.map(x=>`
     <div data-k="${x.k}" ${x.tip?`data-tip="${encodeURIComponent(x.tip)}"`:''} class="kpi-tab ${x.tip?'q-tip-host':''} ${ST.kpi===x.k?'active':''} px-2.5 py-2">
@@ -9441,20 +9821,35 @@ function render(opts = {}) {
     calls: L('模型调用次数趋势', 'Model Calls Trend'),
     waste: L('错误/重试率趋势 (%)', 'Error / Retry Rate Trend (%)')
   };
-  document.getElementById('main-title').textContent = `${kTitle[ST.kpi]}${selMod?` · ${selMod.id}`:''} · ${rngLabel} (${trDyn(ser.unitNote)})`;
+  const hasCallData = Boolean(ser?.callTimeline && ser.callTimeline.total > 0);
+  const useCallMode = ST.mainGran === 'call' && hasCallData;
+  const mainCallView = useCallMode ? buildCallViewData(ser, kpi, selMod) : null;
+  const kTitleCall = {
+    tok: L('单次调用 Token 趋势（按每次调用）', 'Per-Call Token Trend'),
+    cost: L('单次调用费用趋势 (USD)', 'Per-Call Cost Trend (USD)'),
+    cache: L('单次调用缓存命中率 (%)', 'Per-Call Cache Hit Rate (%)'),
+    tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
+    calls: L('单次调用输出 Token 趋势', 'Per-Call Output Tokens'),
+    waste: L('每次调用错误/重试分布', 'Per-Call Error / Retry Events')
+  };
+  const callNoteStr = mainCallView
+    ? (mainCallView.sampled
+        ? L(`按每次调用 · 展示 ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} 次 · 保异常`, `Per Call · ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} calls · anomalies kept`)
+        : L(`按每次调用 · ${mainCallView.shown.toLocaleString()} 次`, `Per Call · ${mainCallView.shown.toLocaleString()} calls`))
+    : trDyn(ser.unitNote);
+  document.getElementById('main-title').textContent = `${(useCallMode ? kTitleCall : kTitle)[ST.kpi]}${selMod?` · ${selMod.id}`:''} · ${rngLabel} (${useCallMode ? callNoteStr : trDyn(ser.unitNote)})`;
+  const granSwitch = hasCallData ? `
+    <div class="pill-grp mr-1">
+      <button data-mgran="bucket" class="pill-b ${!useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按时间桶','Bucket')}</button>
+      <button data-mgran="call" class="pill-b ${useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按每次调用','Per Call')}</button>
+    </div>` : '';
   const tpsSubSwitch = ST.kpi === 'tps' ? `
-    <div class="pill-grp mr-1.5">
+    <div class="pill-grp mr-1">
       <button data-tmet="otps" class="tmet-b pill-b ${ST.tpsMetric==='otps'?'active':''}" style="padding:1px 6px;font-size:11px;">${kpi.rawEst?L('OTPS(估)','OTPS (est)'):'OTPS'}</button>
       <button data-tmet="e2e" class="tmet-b pill-b ${ST.tpsMetric==='e2e'?'active':''}" style="padding:1px 6px;font-size:11px;">E2E</button>
       <button data-tmet="vis" class="tmet-b pill-b ${ST.tpsMetric==='vis'?'active':''}" style="padding:1px 6px;font-size:11px;">${L('正文','Text')}</button>
     </div>` : '';
   const selModHarness = selMod ? (hById[selMod.pf] || H_MAP[selMod.pf] || { colKey: 'c', txKey: 'cTx', id: selMod.id }) : null;
-  document.getElementById('main-legend').innerHTML = tpsSubSwitch + (selMod
-    ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
-    : activeHarnesses.map(h => {
-        const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
-        return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
-      }).join(''));
 
   const serKey = ST.kpi === 'tps' ? (ST.tpsMetric === 'e2e' ? 'e2e' : ST.tpsMetric === 'otps' ? 'otps' : 'tps') : ST.kpi;
   const pickSeriesVals = bucketObj => {
@@ -9486,38 +9881,112 @@ function render(opts = {}) {
         cacheMissBreak: ser.byPf[h.id]?.cacheMissBreak || null
       }));
 
-  const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
-  const rawMaxY = arrMax(ys, 0);
-  const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
-  const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
+  const W=980, H=136, pL=44, pR=16, pT=9, pB=20;
+  let xAt, yAt, mainCallCtx = null;
 
-  const W=980, H=136, pL=44, pR=16, pT=9, pB=20, n=ser.labels.length;
-  const xAt = i => n===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, n-1))*(W-pL-pR);
-  const yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
-  const showDots = n <= 32, dotR = n > 14 ? 1.6 : 2.5;
-  const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
-  const mainErrDiamonds = activeSeries.filter(s=>s.show).map(s => (s.retryCnt||[]).map((rc, i) => {
-    const val = s.vals[i];
-    if (!rc || val === null || val === undefined) return '';
-    const cx = xAt(i), cy = yAt(val);
-    return `<polygon points="${cx},${cy-3.8} ${cx+3.8},${cy} ${cx},${cy+3.8} ${cx-3.8},${cy}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
-  }).join('')).join('');
+  if (useCallMode && mainCallView && mainCallView.pts.length > 0) {
+    const pts = mainCallView.pts;
+    const cn = pts.length;
+    const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
+    const rawMaxY = arrMax(ys, 0);
+    const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
+    const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), mainCallView.ttlCnt > 0 ? 0 : 80) - (mainCallView.ttlCnt > 0 ? 0 : 6)) : 0;
+    xAt = i => cn===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, cn-1))*(W-pL-pR);
+    yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
+    const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+    const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
+      ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
+      : [];
+    const mainTtlLines = renderTtlLinesSvg(ttlXs, pT, pB, H, rCol, false);
+    const mainErrDiamonds = ST.zoomOpt.showErr ? pts.map((p, i) => {
+      if (!p.isErr || p.val === null || p.val === undefined) return '';
+      return `<polygon points="${diamondPts(xAt(i), yAt(p.val), 3.6)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
+    }).join('') : '';
+    const tickSet = new Set(pickNiceTickIndices(cn, xAt, 108));
+    const ttlLeg = ST.kpi === 'cache'
+      ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${mainCallView.ttlCnt?` (${mainCallView.ttlCnt})`:''}</button>`
+      : '';
+    document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
+      ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
+      : activeHarnesses.map(h => {
+          const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
+          return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
+        }).join(''))
+      + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
+      + ttlLeg;
+    document.getElementById('main-chart').innerHTML = `
+      <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
+        ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
+        ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 1.5, 1.8, mainCallView.hasEst)}
+        ${mainTtlLines}
+        ${mainErrDiamonds}
+        <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+        <circle id="m-call-h" cx="-10" cy="-10" r="3.6" fill="${cCol}" stroke="${sf}" stroke-width="1.8" opacity="0"/>
+        <polygon id="m-call-hd" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>
+        ${pts.map((p, i) => {
+          if (!tickSet.has(i)) return '';
+          const anc = cn===1 ? 'middle' : i===0 ? 'start' : i===cn-1 ? 'end' : 'middle';
+          return `<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(fmtCallTs(p.ts, ST.rng, false))}</text>`;
+        }).join('')}
+        <rect class="m-call-hit cursor-crosshair" x="${pL}" y="${pT}" width="${W-pL-pR}" height="${H-pT}" fill="transparent"/>
+      </svg>
+      <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[172px]"></div>`;
+    mainCallCtx = { pts, pL, pR, t, hById };
+  } else {
+    const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
+    const rawMaxY = arrMax(ys, 0);
+    const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
+    const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
+    const n = ser.labels.length;
+    xAt = i => n===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, n-1))*(W-pL-pR);
+    yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
+    const showDots = n <= 32, dotR = n > 14 ? 1.6 : 2.5;
+    const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+    const ttlBucketXs = [];
+    let ttlBucketCnt = 0;
+    if (ST.kpi === 'cache') {
+      for (let i = 0; i < n; i++) {
+        if (hasTtlExpiredInCmb(getMainBucketCacheMissBreak(ser, activeSeries, i))) {
+          ttlBucketCnt += 1;
+          if (ST.zoomOpt.showTtl) ttlBucketXs.push(xAt(i));
+        }
+      }
+    }
+    const mainTtlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, false);
+    const mainErrDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s=>s.show).map(s => (s.retryCnt||[]).map((rc, i) => {
+      const val = s.vals[i];
+      if (!rc || val === null || val === undefined) return '';
+      return `<polygon points="${diamondPts(xAt(i), yAt(val), 3.8)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
+    }).join('')).join('') : '';
+    const ttlLeg = ST.kpi === 'cache'
+      ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${ttlBucketCnt?` (${ttlBucketCnt})`:''}</button>`
+      : '';
+    document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
+      ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
+      : activeHarnesses.map(h => {
+          const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
+          return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
+        }).join(''))
+      + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
+      + ttlLeg;
 
-  document.getElementById('main-chart').innerHTML = `
-    <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
-      ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
-      ${activeSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], showDots?1.9:1.65, showDots, dotR, sf, true, s.isEst ? '4.5 2.5' : '')).join('')}
-      ${mainErrDiamonds}
-      <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
-      ${activeSeries.map((s,si)=>`<circle id="m-h-${si}" cx="-10" cy="-10" r="3.4" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="1.8" opacity="0"/>`).join('')}
-      ${ser.labels.map((lb,i)=>{
-        const showLb = (i%ser.step===0)||i===n-1, bw=n===1?(W-pL-pR):(W-pL-pR)/Math.max(1,n-1);
-        const anc = n===1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
-        return `${showLb?`<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
-                <rect class="m-hit cursor-crosshair" data-i="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
-      }).join('')}
-    </svg>
-    <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[152px]"></div>`;
+    document.getElementById('main-chart').innerHTML = `
+      <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
+        ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
+        ${activeSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], showDots?1.9:1.65, showDots, dotR, sf, true, s.isEst ? '4.5 2.5' : '')).join('')}
+        ${mainTtlLines}
+        ${mainErrDiamonds}
+        <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+        ${activeSeries.map((s,si)=>`<circle id="m-h-${si}" cx="-10" cy="-10" r="3.4" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="1.8" opacity="0"/><polygon id="m-hd-${si}" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>`).join('')}
+        ${ser.labels.map((lb,i)=>{
+          const showLb = (i%ser.step===0)||i===n-1, bw=n===1?(W-pL-pR):(W-pL-pR)/Math.max(1,n-1);
+          const anc = n===1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
+          return `${showLb?`<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
+                  <rect class="m-hit cursor-crosshair" data-i="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
+        }).join('')}
+      </svg>
+      <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[152px]"></div>`;
+  }
 
   // ROW 3: PLATFORM PANORAMA
   const dmMeta = {
@@ -9984,7 +10453,7 @@ function render(opts = {}) {
 
   syncDynamicArtSlots({ updateQuota: quotaUpdated });
   LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
-  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM);
+  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx);
 }
 
 function renderSessionsOnly() {
@@ -10294,7 +10763,8 @@ function renderSessionsSection(sctx, opts = {}) {
       let inner = '';
       const sErrCnt = dispTurns.filter(tr => isTurnErr(tr)).length;
       const sCpCnt = dispTurns.filter(tr => tr.compaction).length;
-      const anomHint = (sErrCnt || sCpCnt) ? ` · ${sErrCnt?`◆${L('报错','Err')}${sErrCnt}`:''}${sErrCnt&&sCpCnt?' ':''}${sCpCnt?`┆${L('压','Cmp')}${sCpCnt}`:''}` : '';
+      const sTtlCnt = dispTurns.filter(tr => tr.cmr === 'ttl_expired').length;
+      const anomHint = (sErrCnt || sCpCnt || sTtlCnt) ? ` · ${[sErrCnt?`◆${L('报错','Err')}${sErrCnt}`:'', sTtlCnt?`┆${L('过期','TTL')}${sTtlCnt}`:'', sCpCnt?`┆${L('压','Cmp')}${sCpCnt}`:''].filter(Boolean).join(' ')}` : '';
       let defaultRd = `Turn #${chartTurns[0].n}–#${chartTurns[chartTurns.length-1].n}${anomHint} · ${L('悬停看时间戳','Hover for timestamps')}`;
 
       if (subMode === 'cache_gap') {
@@ -10306,12 +10776,14 @@ function renderSessionsSection(sctx, opts = {}) {
         const cPts = chartTurns.map((tr,i)=>[sx(i),yc(tr.cache)]);
         const maxGLbl = rawMaxG > 3600 ? '≥60m' : maxG >= 120 ? `${Math.round(maxG/60)}m` : `${maxG}s`;
         const cpLines = chartTurns.map((tr,i)=>tr.compaction?`<line x1="${sx(i)}" y1="${spT}" x2="${sx(i)}" y2="${SH-spB}" stroke="${rCol}" stroke-dasharray="2.5 2.5" opacity="0.55"/>`:'').join('');
-        const errDiamonds = chartTurns.map((tr,i)=>isTurnErr(tr)?`<polygon points="${sx(i)},${yc(tr.cache)-4} ${sx(i)+4},${yc(tr.cache)} ${sx(i)},${yc(tr.cache)+4} ${sx(i)-4},${yc(tr.cache)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
+        const ttlLines = renderTtlLinesSvg(chartTurns.map((tr, i) => tr.cmr === 'ttl_expired' ? sx(i) : null).filter(x => x !== null), spT, spB, SH, wCol, false);
+        const errDiamonds = chartTurns.map((tr,i)=>isTurnErr(tr)?`<polygon points="${diamondPts(sx(i), yc(tr.cache), 4)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`:'').join('');
         inner = `
           <line x1="${spL}" y1="${yc(100)}" x2="${SW-spR}" y2="${yc(100)}" stroke="${grid}"/>
           <line x1="${spL}" y1="${yc(50)}" x2="${SW-spR}" y2="${yc(50)}" stroke="${grid}"/>
           <line x1="${spL}" y1="${yc(0)}" x2="${SW-spR}" y2="${yc(0)}" stroke="${grid}"/>
           ${cpLines}
+          ${ttlLines}
           ${chartTurns.map((tr,i)=>{ const gh=Math.max(tr.gap>0?2:0, yg(tr.gap)); return `<rect x="${sx(i)-Math.min(6,bw*0.35)}" y="${SH-spB-gh}" width="${Math.max(2,Math.min(12,bw*0.7))}" height="${gh}" rx="2" fill="${ink3}" opacity="0.28"/>`; }).join('')}
           ${sn>1?`<polyline points="${pStr(cPts)}" fill="none" stroke="${col}" stroke-width="2.0"/>`:''}
           ${sn<=24?cPts.map(([x,y])=>`<circle cx="${x}" cy="${y}" r="2.4" fill="${sf}" stroke="${col}" stroke-width="1.5"/>`).join(''):''}
@@ -11000,7 +11472,7 @@ function _applyPlatformSelection(nextPf) {
   return true;
 }
 
-function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM) {
+function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx) {
   document.querySelectorAll('.pf-b').forEach(el => el.onclick = () => {
     const p = snapScopeState();
     if (!_applyPlatformSelection(el.dataset.pf)) return;
@@ -11031,6 +11503,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   });
   document.querySelectorAll('[data-pcard]').forEach(el => el.onclick = () => togglePf(el.dataset.pcard));
   document.querySelectorAll('[data-ml]').forEach(el => el.onclick = () => { ST.visMain[el.dataset.ml] = !ST.visMain[el.dataset.ml]; render(); });
+  document.querySelectorAll('[data-mgran]').forEach(el => el.onclick = () => { if (ST.mainGran !== el.dataset.mgran) { ST.mainGran = el.dataset.mgran; render(); } });
+  document.querySelectorAll('[data-mopt]').forEach(el => el.onclick = () => { ST.zoomOpt[el.dataset.mopt] = !ST.zoomOpt[el.dataset.mopt]; render(); });
   document.querySelectorAll('[data-tmet]').forEach(el => el.onclick = () => { ST.tpsMetric = el.dataset.tmet; render(); });
   document.querySelectorAll('[data-tl]').forEach(el => el.onclick = () => { ST.visTps[el.dataset.tl] = !ST.visTps[el.dataset.tl]; render(); });
   document.querySelectorAll('[data-gl]').forEach(el => el.onclick = () => { ST.visGap[el.dataset.gl] = !ST.visGap[el.dataset.gl]; render(); });
@@ -11096,7 +11570,54 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
 
   const mSvg=document.getElementById('m-svg'), mXh=document.getElementById('m-xh'), mTip=document.getElementById('m-tip');
   const fmt = v => ST.kpi==='cost'?`$${v.toFixed(2)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${v.toFixed(1)}%`:ST.kpi==='calls'?`${v}`:ST.kpi==='tps'?`${v} t/s`:fmtTokM(v);
-  if (mSvg && mTip) {
+  if (mSvg && mTip && mainCallCtx && mainCallCtx.pts.length > 0) {
+    const { pts, pL: cPL, pR: cPR, t: cT, hById: cHById } = mainCallCtx;
+    const mCallH = document.getElementById('m-call-h');
+    const mCallHd = document.getElementById('m-call-hd');
+    bindContinuousSvgHover(
+      mSvg, W, H, cPL, cPR, pts.length,
+      i => {
+        const p = pts[i];
+        if (!p) return;
+        const x = xAt(i);
+        mXh.setAttribute('x1', x); mXh.setAttribute('x2', x); mXh.setAttribute('opacity', '1');
+        let pyVal = H / 2;
+        if (p.val !== null && p.val !== undefined) {
+          pyVal = yAt(p.val);
+          if (p.isErr && ST.zoomOpt.showErr) {
+            if (mCallH) mCallH.setAttribute('opacity', '0');
+            if (mCallHd) { mCallHd.setAttribute('points', diamondPts(x, pyVal, 5.2)); mCallHd.setAttribute('opacity', '1'); }
+          } else {
+            const ph = cHById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
+            if (mCallHd) mCallHd.setAttribute('opacity', '0');
+            if (mCallH) { mCallH.setAttribute('cx', x); mCallH.setAttribute('cy', pyVal); mCallH.setAttribute('fill', cT[ph.colKey] || cT.c); mCallH.setAttribute('opacity', '1'); }
+          }
+        } else {
+          if (mCallH) mCallH.setAttribute('opacity', '0');
+          if (mCallHd) mCallHd.setAttribute('opacity', '0');
+        }
+        mTip.innerHTML = fmtCallPointReadoutHtml(p, i, pts.length, ST.kpi, ST.tpsMetric, ST.rng, cHById, false);
+        mTip.classList.remove('hidden');
+        const rect = mSvg.getBoundingClientRect();
+        const boxW = rect.width || 900, boxH = rect.height || H;
+        const sc = Math.min(boxW / W, boxH / H);
+        const offX = (boxW - W * sc) / 2, offY = (boxH - H * sc) / 2;
+        const px = offX + x * sc;
+        const py = offY + pyVal * sc;
+        const tw = mTip.offsetWidth || 180, th = mTip.offsetHeight || 84;
+        const left = (px + 14 + tw <= boxW - 4) ? (px + 14) : Math.max(4, px - tw - 14);
+        const top = Math.max(2, Math.min(py - th / 2, boxH - th - 4));
+        mTip.style.left = `${Math.round(left)}px`;
+        mTip.style.top = `${Math.round(top)}px`;
+      },
+      () => {
+        mXh.setAttribute('opacity', '0');
+        if (mCallH) mCallH.setAttribute('opacity', '0');
+        if (mCallHd) mCallHd.setAttribute('opacity', '0');
+        mTip.classList.add('hidden');
+      }
+    );
+  } else if (mSvg && mTip) {
     bindChartReadout(
       mSvg,
       '.m-hit',
@@ -11107,42 +11628,30 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
         const visibleY = [];
         const rowsHtml = activeSeries.map((s, si) => {
           const dot = document.getElementById(`m-h-${si}`);
+          const hd = document.getElementById(`m-hd-${si}`);
           const val = s.vals[i];
           if (s.show && val !== null && val !== undefined) {
             const cy = yAt(val);
             visibleY.push(cy);
-            if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('opacity', '1'); }
-            const estPre = (ST.kpi === 'tps' && s.isEst) ? estPfx() : '';
             const rc = (s.retryCnt && s.retryCnt[i]) ? s.retryCnt[i] : 0;
-            const rcHtml = rc > 0 ? ` <span class="anom-err">${L('报错','Err')}×${rc}</span>` : '';
+            if (rc > 0 && ST.zoomOpt.showErr) {
+              if (dot) dot.setAttribute('opacity', '0');
+              if (hd) { hd.setAttribute('points', diamondPts(x, cy, 5.2)); hd.setAttribute('opacity', '1'); }
+            } else {
+              if (hd) hd.setAttribute('opacity', '0');
+              if (dot) { dot.setAttribute('cx', x); dot.setAttribute('cy', cy); dot.setAttribute('opacity', '1'); }
+            }
+            const estPre = (ST.kpi === 'tps' && s.isEst) ? estPfx() : '';
+            const rcHtml = rc > 0 ? ` <span class="anom-err">${L('报错重试','Err/Retry')}×${rc}</span>` : '';
             return `<div class="flex justify-between items-center gap-3"><span style="color:var(--${s.h.txKey})">${escHtml(s.h.id)}</span><span><strong style="color:var(--ink)">${estPre}${fmt(val)}</strong>${rcHtml}</span></div>`;
           } else {
             if (dot) dot.setAttribute('opacity', '0');
+            if (hd) hd.setAttribute('opacity', '0');
             if (s.show) return `<div class="flex justify-between gap-4"><span style="color:var(--${s.h.txKey})">${escHtml(s.h.id)}</span><span style="color:var(--ink3)">${L('无调用 (—)','No calls (—)')}</span></div>`;
           }
           return '';
         }).join('');
-        let tipExtra = '';
-        if (ST.kpi === 'waste') {
-          const eb = getMainBucketErrBreak(ser, activeSeries, i);
-          const ebHtml = fmtErrBreakHtml(eb);
-          if (ebHtml) {
-            const topSample = getErrBreakTopSample(eb);
-            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}${topSample ? `<div class="m-tip-sample">${escHtml(topSample)}</div>` : ''}</div>`;
-          }
-        } else if (ST.kpi === 'cache') {
-          const cmb = getMainBucketCacheMissBreak(ser, activeSeries, i);
-          const cmbHtml = fmtCacheMissBreakHtml(cmb);
-          if (cmbHtml) {
-            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('0%命中','0%-hit')}:</span> ${cmbHtml}</div>`;
-          }
-        } else if (activeSeries.some(s => s.show && s.retryCnt && s.retryCnt[i] > 0)) {
-          const eb = getMainBucketErrBreak(ser, activeSeries, i);
-          const ebHtml = fmtErrBreakHtml(eb);
-          if (ebHtml) {
-            tipExtra = `<div class="m-tip-break"><span style="color:var(--w-tx);font-weight:600;">${L('报错','Errors')}:</span> ${ebHtml}</div>`;
-          }
-        }
+        const tipExtra = buildBucketExtraHtml(ser, activeSeries, i, false);
         mTip.innerHTML = `<div class="l4 font-semibold mb-0.5">${escHtml(ser.labels[i])}</div>${rowsHtml}${tipExtra}`;
         mTip.classList.remove('hidden');
         const rect = mSvg.getBoundingClientRect();
@@ -11160,7 +11669,10 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
       },
       () => {
         mXh.setAttribute('opacity','0');
-        activeSeries.forEach((_,si)=>{ const d=document.getElementById(`m-h-${si}`); if(d) d.setAttribute('opacity','0'); });
+        activeSeries.forEach((_,si)=>{
+          const d=document.getElementById(`m-h-${si}`); if(d) d.setAttribute('opacity','0');
+          const hd=document.getElementById(`m-hd-${si}`); if(hd) hd.setAttribute('opacity','0');
+        });
         mTip.classList.add('hidden');
       }
     );

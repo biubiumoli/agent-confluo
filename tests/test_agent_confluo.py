@@ -3167,6 +3167,115 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(agy_turns[5]["errKind"], "capacity_503")
             self.assertIn("No capacity", agy_turns[5]["errSum"])
 
+            # Verify series.callTimeline covers all 4 platforms chronologically with exact TTL & error attribution
+            ct = snap["series"]["callTimeline"]
+            self.assertEqual(ct["total"], 9)
+            self.assertEqual(ct["shown"], 9)
+            self.assertFalse(ct["sampled"])
+            self.assertEqual(ct["ttlTotal"], 1)
+            self.assertEqual(ct["errTotal"], 4)
+            ts_seq = [pt[0] for pt in ct["pts"]]
+            self.assertEqual(ts_seq, sorted(ts_seq))
+            self.assertEqual(set(ct["pfs"]), {"Antigravity", "Codex", "Claude Code", "Pi"})
+            self.assertIn("ttl_expired", ct["cmrs"])
+            self.assertTrue({"capacity_503", "aborted", "rate_limit_429", "timeout"}.issubset(set(ct["errKinds"])))
+
+            # Verify retryCnt sums match errBreak sums across every bucket
+            agg_ser = snap["series"]["agg"]
+            for bi, rc in enumerate(agg_ser["retryCnt"]):
+                eb = agg_ser["errBreak"][bi]
+                eb_sum = sum(item[1] for item in (eb or []))
+                self.assertEqual(rc, eb_sum)
+
+    def test_call_timeline_downsampling_redaction_and_retry_parity(self) -> None:
+        from agent_confluo.aggregator import _build_call_timeline, _enrich_call_tuples
+        from agent_confluo.cloud_sync import _redact_snapshot_titles
+
+        # Construct 90 synthetic enriched rows spanning 2 sessions, including 3 ttl_expired & 4 error/retry rows
+        raw_rows = []
+        base_ts = 1797000000.0
+        for i in range(90):
+            ts = base_ts + i * 15.0
+            is_err = 1 if i in (10, 30, 50) else 0
+            is_ret = 0
+            rcnt = 2 if i == 70 else 0  # retry_count > 0 ONLY (must still be counted as retry!)
+            cr = 0 if i in (5, 25, 65, 10) else 9000
+            raw_rows.append(
+                (
+                    "Antigravity" if i % 2 == 0 else "Codex",
+                    f"sid-{i % 2}",
+                    ts,
+                    "Gemini 4 Neon xhigh" if i % 2 == 0 else "GPT-6.2-Sol",
+                    "xhigh",
+                    "native",
+                    10000 - cr,
+                    cr,
+                    0,
+                    200,
+                    50,
+                    10000,
+                    10200,
+                    0.02,
+                    0.05,
+                    2.5,
+                    None,
+                    0.0,
+                    15.0,
+                    is_err,
+                    is_ret,
+                    0,
+                    0,
+                    i + 1,
+                    rcnt,
+                    None,
+                    "net_disconnect" if is_err else "",
+                    "broken pipe" if is_err else "",
+                )
+            )
+        enriched = _enrich_call_tuples(raw_rows, has_turn_cols=False)
+        # Mark rows 5, 25, 65 as ttl_expired in cm_by_id
+        cm_by_id = {
+            id(enriched[5]): ("ttl_expired", 420.0),
+            id(enriched[25]): ("ttl_expired", 900.0),
+            id(enriched[65]): ("ttl_expired", 1800.0),
+            id(enriched[10]): ("error_retry", None),
+        }
+        sess_meta = {
+            ("Antigravity", "sid-0"): {"title": "Secret Workspace Alpha"},
+            ("Codex", "sid-1"): {"title": "Private Repo Beta"},
+        }
+        ct = _build_call_timeline(
+            enriched,
+            cm_by_id,
+            sess_meta,
+            {},
+            {},
+            max_points=30,
+        )
+        self.assertEqual(ct["total"], 90)
+        self.assertEqual(ct["shown"], 30)
+        self.assertTrue(ct["sampled"])
+        self.assertEqual(ct["ttlTotal"], 3)
+        self.assertEqual(ct["errTotal"], 4)  # includes row 70 with retry_count=2!
+
+        # Every TTL expiration and every error/retry row must survive anomaly-preserving downsampling
+        kept_ts = {pt[0] for pt in ct["pts"]}
+        for must_idx in (0, 5, 10, 25, 30, 50, 65, 70, 89):
+            self.assertIn(int(base_ts + must_idx * 15.0), kept_ts)
+
+        # Row 70 (retry_count=2, is_error=0) must be classified as retry_recovered
+        row70 = [pt for pt in ct["pts"] if pt[0] == int(base_ts + 70 * 15.0)][0]
+        self.assertEqual(row70[11] & 1, 1)
+        self.assertEqual(ct["errKinds"][row70[12]], "retry_recovered")
+
+        # Cloud title redaction must also redact callTimeline.sess
+        snap_mock = {"sessions": [{"pf": "Antigravity", "title": "Secret Workspace Alpha"}], "series": {"callTimeline": ct}}
+        _redact_snapshot_titles(snap_mock)
+        for s_title in snap_mock["series"]["callTimeline"]["sess"]:
+            self.assertNotIn("Secret", s_title)
+            self.assertNotIn("Private", s_title)
+            self.assertTrue(s_title.startswith("Session #"))
+
 
 if __name__ == "__main__":
     unittest.main()
