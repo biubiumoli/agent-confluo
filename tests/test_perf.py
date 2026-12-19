@@ -2363,6 +2363,74 @@ vm.runInContext(`
             )
             self.assertEqual(proc.returncode, 0, f"Frontend state-machine test failed:\n{proc.stderr}\n{proc.stdout}")
 
+    def test_incremental_turns_ver_cache_and_stale_snap_cache_pruning(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_dir = root / "codex" / "sessions" / "2026" / "12" / "19"
+            cdx_dir.mkdir(parents=True)
+
+            def _write_sess(path: Path, sid: str, ts_v: float, out_tok: int) -> None:
+                lines = [
+                    {"timestamp": _iso(ts_v - 2), "type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/p", "originator": "Codex"}},
+                    {"timestamp": _iso(ts_v - 1), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {
+                        "timestamp": _iso(ts_v),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1500, "output_tokens": out_tok, "reasoning_output_tokens": 20, "total_tokens": 2000 + out_tok},
+                                "last_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1500, "output_tokens": out_tok, "reasoning_output_tokens": 20, "total_tokens": 2000 + out_tok},
+                            },
+                        },
+                    },
+                ]
+                path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+            f1 = cdx_dir / "rollout-2026-12-19-s1.jsonl"
+            f2 = cdx_dir / "rollout-2026-12-19-s2.jsonl"
+            _write_sess(f1, "s1-unchanged", now - 7200.0, 100)
+            _write_sess(f2, "s2-mutated", now - 3600.0, 100)
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            snap1 = build_live_snapshot(store, rng="7d", now_ts=now, include_turns=False)
+            self.assertIn(("Codex", "s1-unchanged"), store._turns_ver_cache)
+            self.assertIn(("Codex", "s2-mutated"), store._turns_ver_cache)
+            v1_orig = store._turns_ver_cache[("Codex", "s1-unchanged")]
+            v2_orig = store._turns_ver_cache[("Codex", "s2-mutated")]
+
+            # Mutating ONLY f2 must keep s1-unchanged hot in _turns_ver_cache and evict ONLY s2-mutated
+            _write_sess(f2, "s2-mutated", now - 1800.0, 450)
+            store.sync()
+            self.assertIn(("Codex", "s1-unchanged"), store._turns_ver_cache)
+            self.assertNotIn(("Codex", "s2-mutated"), store._turns_ver_cache)
+            snap2 = build_live_snapshot(store, rng="7d", now_ts=now, include_turns=False)
+            s_by_id = {s["rawId"]: s["turnsVer"] for s in snap2["sessions"]}
+            self.assertEqual(s_by_id["s1-unchanged"], v1_orig)
+            self.assertNotEqual(s_by_id["s2-mutated"], v2_orig)
+
+            # ConfluoContext: cache_store=False must not pollute _snap_cache, and stale revisions must be pruned
+            ctx = ConfluoContext(store=store, demo=False)
+            ctx.get_snapshot_bytes(rng="7d", pf="Codex", client="all", mod=None, include_turns=False, skip_sync=True, cache_store=False)
+            self.assertEqual(len(ctx._snap_cache), 0)
+            ctx.get_snapshot_entry(rng="today", pf="all", client="all", mod=None, include_turns=False, skip_sync=True, cache_store=True)
+            self.assertEqual(len(ctx._snap_cache), 1)
+            # Advance revision -> next insert must immediately prune stale revision entry
+            store.revision += 1
+            ctx.get_snapshot_entry(rng="1h", pf="all", client="all", mod=None, include_turns=False, skip_sync=True, cache_store=True)
+            self.assertEqual(len(ctx._snap_cache), 1)
+            only_key = next(iter(ctx._snap_cache.keys()))
+            self.assertEqual(only_key[0], ("all", store.revision, store.meta_revision))
+
 
 if __name__ == "__main__":
     unittest.main()

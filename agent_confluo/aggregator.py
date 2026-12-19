@@ -2799,7 +2799,7 @@ def build_live_snapshot(
     max_attempts = 3
     for attempt in range(max_attempts):
         pinned_rev, pinned_meta_rev, pinned_db_gen = _read_store_state(store)
-        snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx = _build_live_snapshot_attempt(
+        snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig = _build_live_snapshot_attempt(
             store,
             rng=rng,
             pf=pf,
@@ -2838,6 +2838,10 @@ def build_live_snapshot(
                     if len(mod_fit_cache) + len(pending_fit_writes) >= 512:
                         mod_fit_cache.clear()
                     mod_fit_cache.update(pending_fit_writes)
+            if pending_tv_writes and tv_db_sig is not None:
+                put_tv = getattr(store, "put_cached_turns_ver", None)
+                if callable(put_tv):
+                    put_tv(pending_tv_writes, expected_db_gen=pinned_db_gen, db_sig=tv_db_sig)
             return snapshot
         if (
             (pinned_rev, pinned_meta_rev, pinned_db_gen) == (rev_after, meta_rev_after, db_gen_after)
@@ -2877,11 +2881,15 @@ def _build_live_snapshot_attempt(
     list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]],
     dict[tuple[Any, ...], Any],
     int,
+    dict[tuple[str, str], str],
+    Any,
 ]:
     """Execute one generation-pinned SQLite read transaction for `build_live_snapshot`."""
     nb = len(b_labels)
     pending_ann_put: list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]] = []
     pending_fit_writes: dict[tuple[Any, ...], Any] = {}
+    pending_tv_writes: dict[tuple[str, str], str] = {}
+    tv_db_sig: Any = None
 
     # Hold one single read-only SQLite snapshot transaction across db_generation check,
     # source summary, calls/sessions, annual activity, and Codex rate_limits for zero torn reads!
@@ -2894,7 +2902,9 @@ def _build_live_snapshot_attempt(
         ).fetchone()
         db_gen_in_tx = int(row_gen[0]) if row_gen is not None else 0
         if db_gen_in_tx != pinned_db_gen:
-            return {}, pending_ann_put, pending_fit_writes, db_gen_in_tx
+            return {}, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig
+        ext_sig_fn = getattr(store, "_db_external_sig", None)
+        tv_db_sig = ext_sig_fn() if callable(ext_sig_fn) else None
 
         installed, sources = store.get_source_summary(con=con)
 
@@ -3907,34 +3917,50 @@ def _build_live_snapshot_attempt(
                 # Compute canonical `turnsVer` for every active parent & child session over its
                 # complete unfiltered DB turns so `build_live_snapshot` (include_turns=False/True)
                 # and `get_session_all_turns()` produce bit-for-bit identical digests.
-                in_mem_all_by_key: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
-                for r in all_rows:
-                    rk_all = (r[_I_PF], r[_I_SID])
-                    if rk_all in active_bound_keys_set:
-                        in_mem_all_by_key[rk_all].append(r)
+                get_tv_fn = getattr(store, "get_cached_turns_ver", None)
+                canonical_turns_ver: dict[tuple[str, str], str] = (
+                    get_tv_fn(active_bound_keys_set, expected_db_gen=db_gen_in_tx, db_sig=tv_db_sig)
+                    if (callable(get_tv_fn) and tv_db_sig is not None)
+                    else {}
+                )
+                uncached_bound_keys = [bk for bk in active_bound_keys_set if bk not in canonical_turns_ver]
+                if uncached_bound_keys:
+                    uncached_set = set(uncached_bound_keys)
+                    in_mem_all_by_key: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
+                    for r in all_rows:
+                        rk_all = (r[_I_PF], r[_I_SID])
+                        if rk_all in uncached_set:
+                            in_mem_all_by_key[rk_all].append(r)
 
-                canonical_turns_ver: dict[tuple[str, str], str] = {}
-                missing_ver_keys: list[tuple[str, str]] = []
-                can_reuse_fetched_full = include_turns and client == "all" and not mod
-                for bk in active_bound_keys_set:
-                    sb = sess_bounds.get(bk)
-                    total_cnt = sb[2] if sb is not None else 0
-                    if total_cnt == 0:
-                        canonical_turns_ver[bk] = _compute_turns_ver_from_enriched([])
-                        continue
-                    mem_rows = in_mem_all_by_key.get(bk)
-                    if mem_rows is not None and len(mem_rows) == total_cnt:
-                        canonical_turns_ver[bk] = _compute_turns_ver_from_enriched(mem_rows)
-                        continue
-                    if can_reuse_fetched_full:
-                        full_rows = fetched_main_full.get(bk)
-                        if full_rows is not None and len(full_rows) == total_cnt:
-                            canonical_turns_ver[bk] = _compute_turns_ver_from_enriched(full_rows)
+                    missing_ver_keys: list[tuple[str, str]] = []
+                    can_reuse_fetched_full = include_turns and client == "all" and not mod
+                    for bk in uncached_bound_keys:
+                        sb = sess_bounds.get(bk)
+                        total_cnt = sb[2] if sb is not None else 0
+                        if total_cnt == 0:
+                            tv = _compute_turns_ver_from_enriched([])
+                            canonical_turns_ver[bk] = tv
+                            pending_tv_writes[bk] = tv
                             continue
-                    missing_ver_keys.append(bk)
+                        mem_rows = in_mem_all_by_key.get(bk)
+                        if mem_rows is not None and len(mem_rows) == total_cnt:
+                            tv = _compute_turns_ver_from_enriched(mem_rows)
+                            canonical_turns_ver[bk] = tv
+                            pending_tv_writes[bk] = tv
+                            continue
+                        if can_reuse_fetched_full:
+                            full_rows = fetched_main_full.get(bk)
+                            if full_rows is not None and len(full_rows) == total_cnt:
+                                tv = _compute_turns_ver_from_enriched(full_rows)
+                                canonical_turns_ver[bk] = tv
+                                pending_tv_writes[bk] = tv
+                                continue
+                        missing_ver_keys.append(bk)
 
-                if missing_ver_keys:
-                    canonical_turns_ver.update(_fetch_canonical_turns_ver(con, missing_ver_keys))
+                    if missing_ver_keys:
+                        fetched_tvs = _fetch_canonical_turns_ver(con, missing_ver_keys)
+                        canonical_turns_ver.update(fetched_tvs)
+                        pending_tv_writes.update(fetched_tvs)
 
                 for spf, root_sid in ranked_roots:
                     member_map = root_groups[(spf, root_sid)]
@@ -4455,4 +4481,4 @@ def _build_live_snapshot_attempt(
         },
         "sessions": sessions_out,
     }
-    return snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx
+    return snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig

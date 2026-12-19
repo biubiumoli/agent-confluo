@@ -160,6 +160,8 @@ class TelemetryStore:
         self._annual_activity_cache: OrderedDict[
             tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]
         ] = OrderedDict()
+        self._turns_ver_cache: dict[tuple[str, str], str] = {}
+        self._turns_ver_sig: tuple[int, Any] | None = None
         self._source_summary_cache: tuple[tuple[Any, ...], dict[str, bool], list[dict[str, Any]]] | None = None
         self._discovered_codex_paths: set[str] = set()
         self._unindexed_codex_zst_count: int = 0
@@ -180,6 +182,8 @@ class TelemetryStore:
         """Release in-memory caches cleanly (all SQLite connections are already closed per operation)."""
         with self._mem_cache_lock:
             self._annual_activity_cache.clear()
+            self._turns_ver_cache.clear()
+            self._turns_ver_sig = None
             self._source_summary_cache = None
             self._codex_hist_cache = None
             self._claude_hist_cache = None
@@ -1318,6 +1322,8 @@ class TelemetryStore:
                 )
 
                 parsed_count = 0
+                touched_turn_keys: set[tuple[str, str]] = set()
+                t3_calls_mutated = False
                 succeeded_parse_paths: set[str] = set()
                 newly_found_bridge_orig = False
                 for pf, path, _eff_mtime_ns, _eff_size in to_parse:
@@ -1344,6 +1350,13 @@ class TelemetryStore:
                     if res.io_error:
                         continue
                     _ensure_write_tx()
+                    old_file_sids = [
+                        (str(r[0]), str(r[1]))
+                        for r in con.execute(
+                            "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
+                            (res.file_path,),
+                        ).fetchall()
+                    ]
                     con.execute("SAVEPOINT sp_file")
                     try:
                         data_changed = self._upsert_file_result(con, res)
@@ -1357,6 +1370,13 @@ class TelemetryStore:
                     succeeded_parse_paths.add(str(path))
                     if data_changed:
                         changed_platforms.add(pf)
+                        touched_turn_keys.update(old_file_sids)
+                        if res.session is not None:
+                            touched_turn_keys.add((res.session.platform, res.session.session_id))
+                        for xs in res.extra_sessions:
+                            touched_turn_keys.add((xs.platform, xs.session_id))
+                        for c in res.calls:
+                            touched_turn_keys.add((c.platform, c.session_id))
 
                 if newly_found_bridge_orig and not has_bridge_traces:
                     for bkind, bpath in discover_codex_bridge_files(
@@ -1447,6 +1467,13 @@ class TelemetryStore:
                         if bres.io_error:
                             continue
                         _ensure_write_tx()
+                        old_bridge_sids = [
+                            (str(r[0]), str(r[1]))
+                            for r in con.execute(
+                                "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
+                                (bres.file_path,),
+                            ).fetchall()
+                        ]
                         con.execute("SAVEPOINT sp_bridge")
                         try:
                             bridge_data_changed = self._upsert_file_result(con, bres)
@@ -1469,6 +1496,13 @@ class TelemetryStore:
                         parsed_count += 1
                         if bridge_data_changed:
                             changed_platforms.add("Codex")
+                            touched_turn_keys.update(old_bridge_sids)
+                            if bres.session is not None:
+                                touched_turn_keys.add((bres.session.platform, bres.session.session_id))
+                            for xs in bres.extra_sessions:
+                                touched_turn_keys.add((xs.platform, xs.session_id))
+                            for c in bres.calls:
+                                touched_turn_keys.add((c.platform, c.session_id))
 
                 meta_updated = bridge_pruned
                 if aux_changed:
@@ -1539,6 +1573,7 @@ class TelemetryStore:
                                     "UPDATE calls SET client = 't3' WHERE platform = ? AND session_id = ? AND client != 't3'",
                                     (mpf, msid),
                                 )
+                                t3_calls_mutated = True
                                 meta_updated += cur.rowcount
                                 changed_platforms.add(mpf)
                                 meta_global_changed = True
@@ -1568,6 +1603,7 @@ class TelemetryStore:
                                     "UPDATE calls SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
                                     (stale_pf, stale_sid),
                                 )
+                                t3_calls_mutated = True
                                 meta_updated += cur.rowcount
                                 changed_platforms.add(stale_pf)
                                 meta_global_changed = True
@@ -1739,6 +1775,21 @@ class TelemetryStore:
                     if not was_synced:
                         self._annual_activity_cache.clear()
                         self._source_summary_cache = None
+                    prev_db_gen = int(self._last_db_gen)
+                    if (
+                        external_db_gen_advanced
+                        or removed
+                        or bridge_pruned > 0
+                        or t3_calls_mutated
+                        or not was_synced
+                        or self._turns_ver_sig is None
+                        or self._turns_ver_sig[0] != prev_db_gen
+                    ):
+                        self._turns_ver_cache.clear()
+                    else:
+                        for tk in touched_turn_keys:
+                            self._turns_ver_cache.pop(tk, None)
+                    self._turns_ver_sig = (int(new_db_gen), self._last_db_sig)
                     self._last_db_gen = new_db_gen
                     self._has_synced_once = True
                     self.last_scan_ms = round(elapsed_ms, 1)
@@ -2050,9 +2101,48 @@ class TelemetryStore:
                 self._last_db_gen = obs
                 self.revision += 1
                 self._annual_activity_cache.clear()
+                self._turns_ver_cache.clear()
+                self._turns_ver_sig = None
                 self._source_summary_cache = None
                 return True
         return False
+
+    def get_cached_turns_ver(
+        self,
+        keys: set[tuple[str, str]] | list[tuple[str, str]],
+        *,
+        expected_db_gen: int,
+        db_sig: Any,
+    ) -> dict[tuple[str, str], str]:
+        """Return cached canonical `turnsVer` digests only when `(db_gen, external_db_sig)` strictly match."""
+        sig = (int(expected_db_gen), db_sig)
+        with self._mem_cache_lock:
+            if self._turns_ver_sig != sig or not self._turns_ver_cache:
+                return {}
+            cache = self._turns_ver_cache
+            return {k: cache[k] for k in keys if k in cache}
+
+    def put_cached_turns_ver(
+        self,
+        entries: dict[tuple[str, str], str],
+        *,
+        expected_db_gen: int,
+        db_sig: Any,
+    ) -> bool:
+        """Persist freshly computed `turnsVer` digests strictly for matching `(db_gen, external_db_sig)`."""
+        if not entries:
+            return False
+        sig = (int(expected_db_gen), db_sig)
+        with self._mem_cache_lock:
+            if int(self._last_db_gen) != int(expected_db_gen):
+                return False
+            if self._turns_ver_sig != sig:
+                self._turns_ver_cache.clear()
+                self._turns_ver_sig = sig
+            if len(self._turns_ver_cache) + len(entries) > 4096:
+                self._turns_ver_cache.clear()
+            self._turns_ver_cache.update(entries)
+            return True
 
     def get_cached_annual_activity(
         self,

@@ -398,7 +398,7 @@ def _build_cloud_snapshot_bundle(
     raw_limit = MAX_PACK_RAW_BYTES if max_pack_raw_bytes is None else max(1, int(max_pack_raw_bytes))
     gz_limit = MAX_PACK_GZ_BYTES if max_pack_gz_bytes is None else max(1, int(max_pack_gz_bytes))
 
-    ctx.ensure_fresh_logs()
+    ctx.ensure_fresh_logs(max_age_sec=2.0, blocking=True)
     ver = ctx.get_version_info()
     synced_at = int(time.time())
     rev_int = _as_int_revision(ver.get("revision"))
@@ -411,16 +411,20 @@ def _build_cloud_snapshot_bundle(
         "quotaRev": quota_rev_int,
     }
 
-    base_7d = json.loads(
-        ctx.get_snapshot_bytes(
-            rng="7d",
-            pf="all",
-            client="all",
-            mod=None,
-            mod_pf=None,
-            include_turns=ctx.demo,
-        ).decode("utf-8")
+    yield_fn = getattr(ctx, "yield_for_interactive", None)
+    if callable(yield_fn):
+        yield_fn()
+    base_7d_bytes = ctx.get_snapshot_bytes(
+        rng="7d",
+        pf="all",
+        client="all",
+        mod=None,
+        mod_pf=None,
+        include_turns=ctx.demo,
+        skip_sync=True,
+        cache_store=True,
     )
+    base_7d = json.loads(base_7d_bytes.decode("utf-8"))
     installed = base_7d.get("installed") or {}
     has_t3 = bool(installed.get("T3"))
     active_pfs = [k for k, v in installed.items() if v and k != "T3"]
@@ -464,16 +468,33 @@ def _build_cloud_snapshot_bundle(
         mod_pf: str | None = None,
     ) -> tuple[str, dict[str, Any], bytes, str]:
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
-        raw = json.loads(
-            ctx.get_snapshot_bytes(
-                rng=rng,
-                pf=pf,
-                client=client,
-                mod=mod,
-                mod_pf=mod_pf,
-                include_turns=ctx.demo,
-            ).decode("utf-8")
-        )
+        if rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None:
+            raw = json.loads(base_7d_bytes.decode("utf-8"))
+        else:
+            if callable(yield_fn):
+                yield_fn()
+            is_primary_base = mod is None and pf == "all" and client == "all"
+            raw_bytes: bytes | None = None
+            for _attempt in range(2):
+                try:
+                    raw_bytes = ctx.get_snapshot_bytes(
+                        rng=rng,
+                        pf=pf,
+                        client=client,
+                        mod=mod,
+                        mod_pf=mod_pf,
+                        include_turns=ctx.demo,
+                        skip_sync=True,
+                        cache_store=is_primary_base,
+                    )
+                    break
+                except RuntimeError as exc:
+                    if "snapshot_generation_conflict" in str(exc) and _attempt == 0:
+                        time.sleep(0.05)
+                        continue
+                    raise
+            assert raw_bytes is not None
+            raw = json.loads(raw_bytes.decode("utf-8"))
         if not include_titles:
             _redact_snapshot_titles(raw)
         if not ctx.demo:
@@ -613,12 +634,15 @@ def _build_cloud_snapshot_bundle(
     turn_entries_raw: list[tuple[str, bytes, str]] = []
     if not ctx.demo and ctx.store is not None:
         turn_raw_items: dict[str, bytes] = {}
+        turn_fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
         running_turn_raw = 10
-        for pf_id, sid in ordered_refs[:_MAX_TURNS_SESSIONS]:
+        for idx_t, (pf_id, sid) in enumerate(ordered_refs[:_MAX_TURNS_SESSIONS]):
             if running_turn_raw >= raw_limit:
                 break
+            if idx_t % 8 == 0 and callable(yield_fn):
+                yield_fn()
             try:
-                t_data = get_session_all_turns(ctx.store, pf_id, sid)
+                t_data = get_session_all_turns(ctx.store, pf_id, sid, fit_cache=turn_fit_cache)
                 if isinstance(t_data, dict) and t_data.get("ok"):
                     tkey = make_turn_key(pf_id, sid)
                     t_payload = _json_bytes(t_data)

@@ -6640,9 +6640,20 @@ async function fetchSnapshot(opts = {}) {
   if (Object.keys(fetchHeaders).length) fetchOpts.headers = fetchHeaders;
   if (ctrl) fetchOpts.signal = ctrl.signal;
   try {
-    const resp = await fetch(`/api/snapshot?${params.toString()}`, fetchOpts);
-    if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
-      return { ok: false, applied: false, aborted: true };
+    let resp = null;
+    for (let busyTry = 0; busyTry < 3; busyTry++) {
+      resp = await fetch(`/api/snapshot?${params.toString()}`, fetchOpts);
+      if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
+        return { ok: false, applied: false, aborted: true };
+      }
+      if (resp.status === 503 && !ST.isCloud && busyTry < 2) {
+        await new Promise(r => setTimeout(r, busyTry === 0 ? 150 : 350));
+        if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
+          return { ok: false, applied: false, aborted: true };
+        }
+        continue;
+      }
+      break;
     }
     if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
       ST.authExpired = true;

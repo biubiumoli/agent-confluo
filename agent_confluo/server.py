@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Callable
+import contextlib
 import errno
 import gzip
 import hashlib
@@ -55,10 +56,11 @@ _ADDR_IN_USE_ERRNOS = frozenset(
 _AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
 _MAX_CONTENT_LENGTH_DIGITS = 16
-_SNAPSHOT_CACHE_MAX = 96
-_PRIMARY_RANGES: tuple[str, ...] = ("7d", "1d", "today", "1h", "30d")
-_TURNS_CACHE_MAX = 48
-_TURNS_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_SNAPSHOT_CACHE_MAX = 32
+_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d", "30d")
+_FAST_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d")
+_TURNS_CACHE_MAX = 32
+_TURNS_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
 _ETAG_TOKEN_RE = re.compile(r'(?:^|,)\s*(\*|(?:W/)?"[^"]*")\s*(?=,|$)')
 
@@ -274,6 +276,11 @@ class ConfluoContext:
         self._warm_running: bool = False
         self._warm_pending: tuple[tuple[int, int, int], tuple[str, ...]] | None = None
         self._warm_thread: threading.Thread | None = None
+        self._last_30d_warm_ts: float = 0.0
+        self._interactive_lock = threading.Lock()
+        self._interactive_inflight: int = 0
+        self._interactive_idle = threading.Event()
+        self._interactive_idle.set()
         self._quota_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -491,10 +498,43 @@ class ConfluoContext:
             and key[8] is False
         )
 
+    @contextlib.contextmanager
+    def interactive_request(self):
+        """Mark an active interactive browser request so background warmers/cloud-sync yield the GIL."""
+        with self._interactive_lock:
+            self._interactive_inflight += 1
+            self._interactive_idle.clear()
+        try:
+            yield
+        finally:
+            with self._interactive_lock:
+                self._interactive_inflight = max(0, self._interactive_inflight - 1)
+                if self._interactive_inflight == 0:
+                    self._interactive_idle.set()
+
+    def yield_for_interactive(self, max_wait_sec: float = 0.35) -> None:
+        """Pause background work briefly whenever a foreground HTTP request is in flight."""
+        if not self._interactive_idle.is_set():
+            self._interactive_idle.wait(timeout=max_wait_sec)
+
     def _evict_snap_cache_locked(self) -> None:
         cur_rev = self.store.revision if self.store is not None else 0
         cur_meta_rev = self.store.meta_revision if self.store is not None else 0
         cur_qrev = self._quota_rev
+        # Drop stale-revision snapshot entries immediately so background log writes never bloat RAM
+        if self.store is not None:
+            cur_scope = ("all", cur_rev, cur_meta_rev)
+            stale_keys = [
+                k
+                for k in self._snap_cache
+                if isinstance(k, tuple)
+                and len(k) == 9
+                and isinstance(k[0], tuple)
+                and len(k[0]) == 3
+                and k[0] != cur_scope
+            ]
+            for sk in stale_keys:
+                self._snap_cache.pop(sk, None)
         while len(self._snap_cache) > _SNAPSHOT_CACHE_MAX:
             evict_key = None
             for cand in self._snap_cache:
@@ -542,6 +582,7 @@ class ConfluoContext:
                                     self._warm_pending = (cur_rev, _PRIMARY_RANGES)
                             break
                         try:
+                            self.yield_for_interactive(max_wait_sec=0.5)
                             self.get_snapshot_entry(
                                 rng=rng,
                                 pf="all",
@@ -550,7 +591,10 @@ class ConfluoContext:
                                 mod_pf=None,
                                 include_turns=False,
                                 blocking_sync=False,
+                                skip_sync=True,
                             )
+                            if rng == "30d":
+                                self._last_30d_warm_ts = time.time()
                         except Exception:
                             continue
             finally:
@@ -604,7 +648,13 @@ class ConfluoContext:
                 with self._bg_sync_lock:
                     self._bg_sync_running = False
             if rev_changed:
-                self.warm_primary_ranges_async()
+                now_w = time.time()
+                warm_rngs = (
+                    _PRIMARY_RANGES
+                    if (self._last_30d_warm_ts <= 0.0 or (now_w - self._last_30d_warm_ts) >= 45.0)
+                    else _FAST_PRIMARY_RANGES
+                )
+                self.warm_primary_ranges_async(ranges=warm_rngs)
 
         try:
             t = threading.Thread(target=_bg_worker, name="confluo-bg-sync", daemon=True)
@@ -624,6 +674,8 @@ class ConfluoContext:
         mod_pf: str | None = None,
         include_turns: bool = True,
         blocking_sync: bool = False,
+        skip_sync: bool = False,
+        cache_store: bool = True,
     ) -> tuple[bytes, bytes, str]:
         """Return cached `(raw_utf8_json, gzip_json, etag)` with single-flight deduplication and protected LRU."""
         if self.demo or self.store is None:
@@ -631,7 +683,8 @@ class ConfluoContext:
             raw = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             return _pack_snapshot_entry(raw)
 
-        self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
+        if not skip_sync:
+            self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
         # Full snapshots always include global harnesses, sources, actDays, quotas, and meta.revision,
         # so ALL platform scopes must key on global (revision, meta_revision).
@@ -648,6 +701,27 @@ class ConfluoContext:
             mod_pf or "",
             include_turns,
         )
+
+        if not cache_store:
+            with self._cache_lock:
+                cached = self._snap_cache.get(key)
+                if cached is not None:
+                    self._snap_cache.move_to_end(key)
+                    return _unpack_snapshot_entry(cached)
+            snap_fit_cache = self._get_snap_fit_cache()
+            snap = _invoke_build_live_snapshot(
+                self.store,
+                rng=rng,
+                pf=pf,
+                client=client,
+                mod=mod,
+                mod_pf=mod_pf,
+                include_turns=include_turns,
+                quota_rev=qrev,
+                mod_fit_cache=snap_fit_cache,
+            )
+            encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            return _pack_snapshot_entry(encoded)
 
         while True:
             wait_ev: threading.Event | None = None
@@ -699,8 +773,45 @@ class ConfluoContext:
         mod_pf: str | None = None,
         include_turns: bool = True,
         blocking_sync: bool = False,
+        skip_sync: bool = False,
+        cache_store: bool = True,
     ) -> bytes:
         """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
+        if not cache_store and not self.demo and self.store is not None:
+            if not skip_sync:
+                self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
+            now = time.time()
+            rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
+            qrev = self._quota_rev
+            key = (
+                rev_scope,
+                qrev,
+                snapshot_cache_slot(rng, now),
+                rng,
+                pf,
+                client,
+                mod or "",
+                mod_pf or "",
+                include_turns,
+            )
+            with self._cache_lock:
+                cached = self._snap_cache.get(key)
+                if cached is not None:
+                    self._snap_cache.move_to_end(key)
+                    return _unpack_snapshot_entry(cached)[0]
+            snap_fit_cache = self._get_snap_fit_cache()
+            snap = _invoke_build_live_snapshot(
+                self.store,
+                rng=rng,
+                pf=pf,
+                client=client,
+                mod=mod,
+                mod_pf=mod_pf,
+                include_turns=include_turns,
+                quota_rev=qrev,
+                mod_fit_cache=snap_fit_cache,
+            )
+            return json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
         return self.get_snapshot_entry(
             rng=rng,
             pf=pf,
@@ -709,6 +820,8 @@ class ConfluoContext:
             mod_pf=mod_pf,
             include_turns=include_turns,
             blocking_sync=blocking_sync,
+            skip_sync=skip_sync,
+            cache_store=cache_store,
         )[0]
 
     def get_session_turns_bytes(self, pf: str, sid: str, *, blocking_sync: bool = False) -> bytes:
@@ -1203,15 +1316,16 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     mod_pf = (qs.get("mod_pf") or [""])[0] or None
                     want_turns = (qs.get("turns") or ["0"])[0] == "1"
                     try:
-                        raw_body, gz_body, base_etag = ctx.get_snapshot_entry(
-                            rng=rng,
-                            pf=pf,
-                            client=client,
-                            mod=mod,
-                            mod_pf=mod_pf,
-                            include_turns=want_turns,
-                            blocking_sync=False,
-                        )
+                        with ctx.interactive_request():
+                            raw_body, gz_body, base_etag = ctx.get_snapshot_entry(
+                                rng=rng,
+                                pf=pf,
+                                client=client,
+                                mod=mod,
+                                mod_pf=mod_pf,
+                                include_turns=want_turns,
+                                blocking_sync=False,
+                            )
                     except RuntimeError as exc:
                         if "snapshot_generation_conflict" in str(exc):
                             self._send_json(
@@ -1260,7 +1374,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     if not pf_arg or not sid_arg:
                         self._send_json({"ok": False, "error": "missing_params"}, status=HTTPStatus.BAD_REQUEST)
                         return
-                    body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
+                    with ctx.interactive_request():
+                        body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
                     if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
                         self._send_bytes(
                             gzip.compress(body, compresslevel=5, mtime=0),
