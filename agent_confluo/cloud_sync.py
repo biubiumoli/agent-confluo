@@ -155,7 +155,15 @@ def load_cloud_config(config_path: Path | None = None) -> CloudSyncConfig | None
 def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
     for s in snap.get("sessions") or []:
         if isinstance(s, dict):
-            s["title"] = f"{s.get('pf') or 'Agent'} Session"
+            if s.get("isSkydive"):
+                s["title"] = "Skydive Session"
+                sky = s.get("skydive")
+                if isinstance(sky, dict) and isinstance(sky.get("tasks"), list):
+                    for ti, task in enumerate(sky["tasks"], 1):
+                        if isinstance(task, dict):
+                            task["title"] = f"Skydive Task #{ti}"
+            else:
+                s["title"] = f"{s.get('pf') or 'Agent'} Session"
             if "cwd" in s:
                 s["cwd"] = ""
             for ch in s.get("children") or []:
@@ -163,6 +171,16 @@ def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
                     ch["title"] = f"{ch.get('roleLabel') or 'Subagent'} Session"
                     if "cwd" in ch:
                         ch["cwd"] = ""
+    for q in snap.get("quotas") or []:
+        if isinstance(q, dict) and isinstance(q.get("skydive"), dict):
+            for ri, run in enumerate(q["skydive"].get("runs") or [], 1):
+                if isinstance(run, dict):
+                    run["title"] = f"Skydive Session #{ri}"
+    for h in snap.get("harnesses") or []:
+        if isinstance(h, dict) and isinstance(h.get("skydive"), dict):
+            for ri, run in enumerate(h["skydive"].get("runs") or [], 1):
+                if isinstance(run, dict):
+                    run["title"] = f"Skydive Session #{ri}"
     ser = snap.get("series")
     if isinstance(ser, dict):
         ct = ser.get("callTimeline")

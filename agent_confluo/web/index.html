@@ -399,6 +399,12 @@
       display: inline-flex; align-items: center; padding: 0 4.5px; height: 15px; border-radius: 4px;
       font-size: 10.5px; font-weight: 600; background: var(--pill-bg); color: var(--ink2); border: 1px solid var(--edge);
     }
+    #app .sky-badge {
+      display: inline-flex; align-items: center; padding: 0 5px; height: 15px; border-radius: 4px;
+      font-size: 10px; font-weight: 600; line-height: 1;
+      background: color-mix(in srgb, var(--r) 16%, transparent); color: var(--r-tx);
+      border: 1px solid color-mix(in srgb, var(--r) 32%, transparent);
+    }
 
     #modal-mask {
       position: fixed; inset: 0; background: rgba(10,14,24,0.42); backdrop-filter: blur(3px);
@@ -7363,6 +7369,16 @@ function getMainBucketCacheMissBreak(ser, activeSeries, i) {
   return null;
 }
 
+function fmtSec(sec) {
+  const s = Number(sec || 0);
+  if (!Number.isFinite(s) || s < 0) return '0s';
+  return s >= 3600
+    ? `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`
+    : s >= 60
+    ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}s`
+    : `${Math.round(s)}s`;
+}
+
 function diamondPts(cx, cy, r) {
   return `${cx.toFixed(1)},${(cy - r).toFixed(1)} ${(cx + r).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + r).toFixed(1)} ${(cx - r).toFixed(1)},${cy.toFixed(1)}`;
 }
@@ -9515,7 +9531,7 @@ function render(opts = {}) {
   const lowQuotas = quotaCols.filter(q => (q.rem7 !== null && q.rem7 <= 20) || (q.rem5 !== null && q.rem5 <= 20));
 
   const qStrip = document.getElementById('quota-strip');
-  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}`).join('|');
+  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}`).join('|');
   const quotaKey = `${quotaColsSig}#${ST.isCloud?1:0}#${ST.quotaSyncing?1:0}#${ST.quotaStatusNote}#${ST.cloudQuotaRefreshedAt}#${ST.quotaSyncTime}#${ST.quotaPolicy}#${ST.lang}#${ST.serverConnected?1:0}`;
   const quotaUpdated = quotaKey !== _lastQuotaRenderKey;
   if (quotaUpdated) {
@@ -9575,20 +9591,39 @@ function render(opts = {}) {
             const r7Txt = isStatic7 ? w7Reset : L(`${w7Reset}后重置`, `Resets in ${w7Reset}`);
             const r5Txt = q.w5h ? (isStatic5 ? w5Reset : L(`${w5Reset}后重置`, `Resets in ${w5Reset}`)) : '';
             const qLbl = trDyn(q.label), qPlan = trDyn(q.plan), qSrc = trDyn(q.source);
-            const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div><div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
+            const skyQ = (q.skydive && Number(q.skydive.activeSec || 0) > 0) ? q.skydive : null;
+            const skyRunsHtml = skyQ && Array.isArray(skyQ.runs) && skyQ.runs.length
+              ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;color:var(--ink2)">${skyQ.runs.slice(0, 6).map(r => `<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong> (${r.taskCount}${L('任务',' tasks')}) — ${escHtml(r.title)}</div>`).join('')}</div>`
+              : '';
+            const skyTipBlock = skyQ
+              ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池拆解 · 含 Skydive','Shared Pool · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div><div>• ${L(`按 ${escHtml(skyQ.planRef)} 估算：Skydive 约占 <strong>~${skyQ.skydiveEstPct}%</strong>`, `Est. share (${escHtml(skyQ.planRef)}): Skydive <strong>~${skyQ.skydiveEstPct}%</strong>`)}${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? L(` · Codex 约占 <strong>~${skyQ.codexEstPct}%</strong>`, ` · Codex <strong>~${skyQ.codexEstPct}%</strong>`) : ''}</div>${skyRunsHtml}</div>`
+              : '';
+            const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
             const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div><div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
             const val7Html = has7
               ? `7d ${q.isEst?ep:''}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
               : `<span class="p-lbl font-normal">${escHtml(w7Reset)}</span>`;
+            const skySubRow = skyQ ? `
+                <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
+                  <div class="flex items-baseline justify-between gap-1.5">
+                    <span class="p-lbl truncate">${L('其中 Skydive 共享池', 'Skydive share')}</span>
+                    <span class="p-val shrink-0" style="color:var(--r-tx)">${ep}${skyQ.skydiveEstPct}% <span class="p-lbl font-normal">· ${skyQ.activeHours}h${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? ` · Codex ${ep}${skyQ.codexEstPct}%` : ''}</span></span>
+                  </div>
+                  <div class="q-bar-track mt-0.5 flex">
+                    <div style="width:${Math.min(100, skyQ.skydiveEstPct || 0)}%;background:var(--r);height:100%;"></div>
+                    <div style="width:${Math.min(Math.max(0, 100 - (skyQ.skydiveEstPct || 0)), skyQ.codexEstPct || 0)}%;background:${col};opacity:0.55;height:100%;"></div>
+                  </div>
+                </div>` : '';
             return `
               <div class="min-w-0 space-y-1.5">
                 <div class="q-tip-host min-w-0" data-tip="${encodeURIComponent(tip7)}">
                   <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong></span>
+                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}</span>
                     <span class="p-val shrink-0" style="color:${low7?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
                   </div>
                   <div class="q-bar-track mt-1"><div class="q-bar-fill" style="width:${has7?q.rem7:0}%;background:${low7?'var(--w)':col}"></div></div>
                 </div>
+                ${skySubRow}
                 ${q.w5h ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip5)}">
                   <div class="flex items-baseline justify-between gap-1.5">
@@ -10065,6 +10100,16 @@ function render(opts = {}) {
         </div>
         <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${h.t3Pct}%</strong>`:`${L('原生','Native')} ${100-h.t3Pct}% · <strong style="color:var(--ink)">T3 ${h.t3Pct}%</strong> ($${h.t3Cost})`}</span>
       </div>` : '';
+    const hSky = (!selMod && h.id === 'Codex' && h.skydive && Number(h.skydive.activeSec || 0) > 0) ? h.skydive : null;
+    const hSkyTip = hSky ? encodeURIComponent(`<strong>Skydive · ${L('共享 Codex 额度池（实时流式）','Shared Codex Pool (Realtime Stream)')}</strong><div>• ${L('本窗活跃时长','Active in range')}: <strong>${hSky.activeHours}h</strong> (${hSky.sessions}${L('会话',' sess')} · ${hSky.taskCount}${L('任务',' tasks')} · ${Number(hSky.commands||0).toLocaleString()}${L('次桌面操控',' desktop cmds')})</div><div style="color:var(--ink3);margin-top:2px">${L('Skydive 走实时音视频流，本地不落盘 Token/缓存/TPS，因此不计入上方 Codex Token 汇总，但会在下方会话明细中以 Skydive 标签单独标出。','Skydive streams realtime audio/video without local token counts, so it stays excluded from Codex token totals and is tagged separately in Sessions below.')}</div>${Array.isArray(hSky.runs)&&hSky.runs.length?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;">${hSky.runs.slice(0,5).map(r=>`<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong> — ${escHtml(r.title)}</div>`).join('')}</div>`:''}`) : '';
+    const skyStrip = hSky ? `
+      <div class="pt-1 flex items-center justify-between gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${hSkyTip}">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="sky-badge shrink-0">Skydive</span>
+          <span class="p-lbl truncate">${isCompact ? `${hSky.activeHours}h · ${hSky.sessions}${L('会话','s')}` : L(`共享池 ${hSky.activeHours}h · ${hSky.sessions}会话 · ${hSky.taskCount}任务`, `Shared ${hSky.activeHours}h · ${hSky.sessions} sess · ${hSky.taskCount} tasks`)}</span>
+        </div>
+        <span class="p-lbl shrink-0" style="color:var(--r-tx)">${L('无Token','No Tok')}</span>
+      </div>` : '';
 
     const srcObj = isModOwner ? selMod : h;
     const ownerName = escHtml(isModOwner ? selMod.id : h.id);
@@ -10099,6 +10144,7 @@ function render(opts = {}) {
             </div>
           </div>
           ${t3Strip}
+          ${skyStrip}
         </div>`;
     }
     const wideRows = [
@@ -10129,6 +10175,7 @@ function render(opts = {}) {
           }).join('')}
         </div>
         ${t3Strip}
+        ${skyStrip}
       </div>`;
   }).join('') || `<div class="well p-4 text-center l5">${installedHarnesses.length > 0 ? L(`${rngLabel}内暂无平台调用记录`, `No platform calls in ${rngLabel}`) : L('未检测到本地平台日志','No local agent logs detected')}</div>`;
 
@@ -10498,7 +10545,6 @@ function renderSessionsSection(sctx, opts = {}) {
     <span>${L('🔒 云端登录态已过期，无法加载逐轮明细，请重新验证登录。', '🔒 Cloud session expired; unable to load turn details. Please sign in again.')}</span>
     <button type="button" class="turns-relogin-btn pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('重新验证登录', 'Sign in again')}</button>
   </div>`;
-  const fmtSec = sec => sec >= 3600 ? `${Math.floor(sec/3600)}h${String(Math.floor((sec%3600)/60)).padStart(2,'0')}m` : sec >= 60 ? `${Math.floor(sec/60)}m${String(Math.round(sec%60)).padStart(2,'0')}s` : `${Math.round(sec)}s`;
   const fmtK = k => k >= 1000 ? `${(k/1000).toFixed(2)}M` : `${k.toFixed(1)}k`;
   const calcSessStats = turns => {
     const inK = turns.reduce((a,tr)=>a+tr.inK, 0);
@@ -10527,12 +10573,18 @@ function renderSessionsSection(sctx, opts = {}) {
   const pageStart = (ST.sessPage - 1) * ST.sessPageSize;
   const pageSess = visSess.slice(pageStart, pageStart + ST.sessPageSize);
   const totalChildInScope = visSess.reduce((acc, s) => acc + ((s.children || []).length), 0);
+  const totalSkydiveInScope = visSess.filter(s => s.isSkydive).length;
 
   const sessCntEl = document.getElementById('sess-count');
-  if (sessCntEl) sessCntEl.textContent = L(
-    `${rngLabel} · ${totalMain} 条主会话${totalChildInScope?`（含 ${totalChildInScope} 子会话）`:''}`,
-    `${rngLabel} · ${totalMain} sessions${totalChildInScope?` (+${totalChildInScope} sub)`:''}`
-  );
+  if (sessCntEl) {
+    const subParts = [];
+    if (totalChildInScope) subParts.push(L(`${totalChildInScope} 子会话`, `${totalChildInScope} sub`));
+    if (totalSkydiveInScope) subParts.push(L(`${totalSkydiveInScope} Skydive`, `${totalSkydiveInScope} Skydive`));
+    sessCntEl.textContent = L(
+      `${rngLabel} · ${totalMain} 条主会话${subParts.length ? `（含 ${subParts.join(' · ')}）` : ''}`,
+      `${rngLabel} · ${totalMain} sessions${subParts.length ? ` (${subParts.join(' · ')})` : ''}`
+    );
+  }
   const sessDispMap = {};
   const sessFullMap = {};
   const sessGapMap = {};
@@ -10541,6 +10593,67 @@ function renderSessionsSection(sctx, opts = {}) {
     const h = hById[s.pf] || H_MAP[s.pf] || { colKey:'c', txKey:'cTx' };
     const sidEsc = escHtml(s.id);
     const open = ST.openSids.has(s.id), col = t[h.colKey], tx = t[h.txKey], subMode = ST.sessSub[s.id] || 'cache_gap';
+    if (s.isSkydive && s.skydive) {
+      const sk = s.skydive;
+      const skyTip = encodeURIComponent(L(
+        '<strong>Skydive 实时流式会话（共享 Codex 额度池）</strong><div>Skydive 通过实时音视频与屏幕流操控桌面，本地不落盘 Token / 缓存 / TTFT / TPS，只记录活跃时长、任务与桌面指令数。</div>',
+        '<strong>Skydive Realtime Session (Shared Codex Pool)</strong><div>Skydive operates via realtime audio/video streams without local token/cache/TPS counters; active duration, tasks, and desktop command counts are shown.</div>'
+      ));
+      const skyTasks = Array.isArray(sk.tasks) ? sk.tasks : [];
+      const skyExp = open ? `
+        <div class="sess-exp-panel px-3 pb-3 pt-2 mt-1 space-y-2" style="border-top:1px solid var(--edge);">
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2" style="background:var(--sf);border:1px solid var(--edge);">
+            <div class="flex flex-wrap items-center gap-2.5 p-lbl">
+              <span class="sky-badge">Skydive</span>
+              <span>${L('活跃时长','Active')}: <strong style="color:var(--r-tx)">${fmtSec(sk.activeSec)}</strong></span>
+              <span>${L('任务','Tasks')}: <strong style="color:var(--ink)">${sk.taskCount}</strong></span>
+              <span>${L('桌面操控','Commands')}: <strong style="color:var(--ink)">${Number(sk.commands||0).toLocaleString()}</strong></span>
+              <span>${L('推理步','Reasoning')}: <strong style="color:var(--ink)">${Number(sk.reasoning||0).toLocaleString()}</strong></span>
+            </div>
+            <span class="p-lbl" style="color:var(--ink3)">${L('共享 Codex 7d 额度池 · 实时流式无 Token 明细','Shared Codex 7d pool · realtime stream (no token log)')}</span>
+          </div>
+          ${skyTasks.length ? `
+          <div class="rounded-xl p-2.5 overflow-x-auto" style="background:var(--sf);border:1px solid var(--edge);">
+            <table class="w-full text-left border-collapse">
+              <thead><tr class="l5" style="border-bottom:1px solid var(--edge);"><th class="py-1 pr-2">${L('时间','Time')}</th><th class="py-1 px-2">${L('Skydive 任务','Skydive Task')}</th><th class="py-1 px-2 text-right">${L('时长','Dur')}</th><th class="py-1 pl-2 text-right">${L('状态','Status')}</th></tr></thead>
+              <tbody>${skyTasks.map(tk => `
+                <tr class="l5b" style="border-bottom:1px dashed var(--edge);">
+                  <td class="py-1 pr-2 whitespace-nowrap" style="color:var(--ink3)">${escHtml(tk.time || '—')}</td>
+                  <td class="py-1 px-2" style="color:var(--ink)">${escHtml(tk.title || '')}</td>
+                  <td class="py-1 px-2 text-right whitespace-nowrap" style="color:var(--ink2)">${tk.durSec > 0 ? fmtSec(tk.durSec) : '—'}</td>
+                  <td class="py-1 pl-2 text-right whitespace-nowrap" style="color:var(--ink3)">${escHtml(tk.reason || tk.state || 'done')}</td>
+                </tr>`).join('')}</tbody>
+            </table>
+          </div>` : ''}
+        </div>` : '';
+      return `
+        <div class="rounded-xl transition" style="background:${open?'var(--well)':'transparent'}">
+          <button data-sid="${sidEsc}" data-pf="Codex" data-rawid="" data-trunc="0" class="row-h w-full text-left px-3 py-2 rounded-xl grid grid-cols-12 items-center gap-2">
+            <div class="col-span-5 sm:col-span-4 lg:col-span-3 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="l5 w-3 shrink-0">${open?'▾':'▸'}</span>
+                <i class="w-2 h-2 rounded-full shrink-0" style="background:var(--r)"></i>
+                <span class="sky-badge shrink-0">Skydive</span>
+                <span class="l4 font-semibold truncate" title="${escHtml(s.title)}">${escHtml(s.title)}</span>
+              </div>
+              <div class="pl-5 mt-0.5 flex items-center gap-1.5 p-lbl truncate">
+                <span class="truncate">${escHtml(sk.timeRange || s.startedAt || '')}</span>
+                <span class="shrink-0 opacity-75">(${escHtml(trDyn(s.when))})</span>
+              </div>
+            </div>
+            <div class="hidden lg:block lg:col-span-2 min-w-0">
+              <div class="l5 font-medium truncate" style="color:var(--r-tx)">${L('Skydive · 实时流式','Skydive · Realtime')}</div>
+              <div class="p-lbl mt-0.5 truncate">${sk.taskCount}${L('任务',' tasks')} · ${Number(sk.commands||0).toLocaleString()}${L('次操控',' cmds')}</div>
+            </div>
+            <div class="hidden sm:block sm:col-span-2 lg:col-span-2 text-right l5 whitespace-nowrap q-tip-host" data-tip="${skyTip}"><span class="underline decoration-dotted">—</span></div>
+            <div class="col-span-2 sm:col-span-1 lg:col-span-1 text-right l5 whitespace-nowrap q-tip-host" data-tip="${skyTip}">—</div>
+            <div class="hidden sm:block sm:col-span-1 lg:col-span-1 text-right l5 whitespace-nowrap pr-2">—</div>
+            <div class="col-span-2 sm:col-span-2 lg:col-span-1 text-right l5 whitespace-nowrap">—</div>
+            <div class="col-span-3 sm:col-span-2 lg:col-span-2 text-right l5b whitespace-nowrap q-tip-host" data-tip="${skyTip}"><strong style="color:var(--r-tx)">${fmtSec(sk.activeSec)}</strong> · <span class="p-lbl">${L('共享池','Shared')}</span></div>
+          </button>
+          ${skyExp}
+        </div>`;
+    }
     const sExp = _sessTurnsExpect(s, false);
     const fullCache = ST.fullTurnsCache[s.id];
     const fullFresh = _isFullTurnsFresh(s, fullCache);

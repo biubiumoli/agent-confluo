@@ -39,6 +39,12 @@ from .pi_agent import (
     pi_session_dirs,
     pi_sidecar_paths,
 )
+from .skydive import (
+    default_skydive_root,
+    discover_skydive_dbs,
+    estimate_skydive_quota_share,
+    summarize_skydive_for_window,
+)
 from .t3_code import default_t3_db_paths, load_t3_session_map
 
 __all__ = [
@@ -52,12 +58,16 @@ __all__ = [
     "default_omp_sessions_dir",
     "default_pi_root",
     "default_pi_sessions_dir",
+    "default_skydive_root",
     "default_t3_db_paths",
     "discover_agy_files",
     "discover_claude_files",
     "discover_codex_bridge_files",
     "discover_codex_files",
     "discover_pi_files",
+    "discover_skydive_dbs",
+    "estimate_skydive_quota_share",
+    "summarize_skydive_for_window",
     "load_agy_titles",
     "load_cached_agy_quota",
     "load_claude_historical_daily_tokens",

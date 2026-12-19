@@ -23,9 +23,11 @@ from .cache import _META_DB_GEN, TelemetryStore
 from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
 from .parsers import (
     build_codex_quota_column,
+    estimate_skydive_quota_share,
     load_cached_agy_quota,
     load_claude_statusline_quota,
     load_codex_historical_daily_tokens,
+    summarize_skydive_for_window,
 )
 from .parsers.common import format_relative_age
 
@@ -910,12 +912,39 @@ def _build_quotas(
             cols.append(cl_col)
             latest_sync_ts = max(latest_sync_ts, cl_col.synced_ts or 0.0)
 
+    cdx_skydive_q: dict[str, Any] | None = None
     if installed.get("Codex"):
         rl, rl_ts = store.get_latest_codex_rate_limits(con=con)
         cdx_col = build_codex_quota_column(rl, rl_ts, now_ts=now_ts)
         if cdx_col:
             cols.append(cdx_col)
             latest_sync_ts = max(latest_sync_ts, rl_ts)
+            if isinstance(rl, dict):
+                pri = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
+                win_min = float(pri.get("window_minutes") or 10080)
+                resets_at = pri.get("resets_at")
+                if resets_at is not None:
+                    try:
+                        q_end = float(resets_at)
+                        q_start = q_end - win_min * 60.0
+                    except (TypeError, ValueError):
+                        q_start = now_ts - 7.0 * 86400.0
+                else:
+                    q_start = now_ts - 7.0 * 86400.0
+                sky_7d = summarize_skydive_for_window(
+                    q_start,
+                    now_ts,
+                    root=getattr(store, "skydive_root", None),
+                    now_ts=now_ts,
+                )
+                if sky_7d:
+                    used_raw = pri.get("used_percent")
+                    used_pct = float(used_raw) if used_raw is not None else None
+                    cdx_skydive_q = estimate_skydive_quota_share(
+                        sky_7d,
+                        codex_used_pct=used_pct,
+                        plan_type=str(rl.get("plan_type") or ""),
+                    )
 
     cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
     out = []
@@ -925,6 +954,8 @@ def _build_quotas(
         d["colKey"] = hmeta["colKey"]
         d["txKey"] = hmeta["txKey"]
         d["isEst"] = not c.live_local and (not c.synced_ts or (now_ts - c.synced_ts) > 1800)
+        if c.platform == "Codex" and cdx_skydive_q is not None:
+            d["skydive"] = cdx_skydive_q
         out.append(d)
     return out, latest_sync_ts
 
@@ -4139,6 +4170,100 @@ def _build_live_snapshot_attempt(
         quotas, latest_q_ts = _build_quotas(store, installed, now, con=con)
     finally:
         con.close()
+
+    # Optional Skydive attribution inside Codex (read-only, zero fake tokens, zero impact when absent)
+    if installed.get("Codex"):
+        sky_win = summarize_skydive_for_window(
+            start_ts,
+            end_ts,
+            root=getattr(store, "skydive_root", None),
+            now_ts=now,
+        )
+        if sky_win:
+            sky_card_summary = {
+                "activeSec": sky_win["activeSec"],
+                "activeHours": sky_win["activeHours"],
+                "sessions": sky_win["sessions"],
+                "taskCount": sky_win["taskCount"],
+                "commands": sky_win["commands"],
+                "reasoning": sky_win["reasoning"],
+                "runs": [
+                    {
+                        "title": r["title"],
+                        "timeRange": r["timeRange"],
+                        "activeSec": r["activeSec"],
+                        "taskCount": r["taskCount"],
+                        "commands": r["commands"],
+                    }
+                    for r in sky_win["runs"][:8]
+                ],
+            }
+            for h_obj in harnesses_out:
+                if h_obj.get("id") == "Codex":
+                    h_obj["skydive"] = sky_card_summary
+                    break
+            if pf in ("all", "Codex") and not mod and client in ("all", "native"):
+                for r in sky_win["runs"]:
+                    st_at, st_full = _fmt_short_and_full_dt(r["startTs"], now_year)
+                    la_at, la_full = _fmt_short_and_full_dt(r["endTs"], now_year)
+                    sessions_out.append(
+                        {
+                            "id": r["id"],
+                            "rawId": "",
+                            "turnsVer": "",
+                            "title": r["title"],
+                            "pf": "Codex",
+                            "client": "native",
+                            "cwd": "",
+                            "model": "Skydive (实时流式)",
+                            "models": ["Skydive (实时流式)"],
+                            "isSkydive": True,
+                            "extraTag": "Skydive",
+                            "when": format_relative_age(r["endTs"], now),
+                            "ageHours": round(max(0.0, (now - r["endTs"]) / 3600.0), 2),
+                            "startedTs": r["startTs"],
+                            "lastTs": r["endTs"],
+                            "startedAt": st_at,
+                            "lastActiveAt": la_at,
+                            "startedFull": st_full,
+                            "lastActiveFull": la_full,
+                            "calls": r["commands"],
+                            "mainCalls": r["commands"],
+                            "winCalls": r["commands"],
+                            "totalCalls": r["commands"],
+                            "truncated": False,
+                            "cache": 0.0,
+                            "tag": "Skydive · 共享 Codex 额度池",
+                            "rollup": {
+                                "totK": 0.0,
+                                "outK": 0.0,
+                                "cache": 0.0,
+                                "ttft": None,
+                                "ttftEst": False,
+                                "e2eTps": 0.0,
+                                "visTps": 0.0,
+                                "rawTps": None,
+                                "rawEst": False,
+                                "durSec": r["activeSec"],
+                                "idleSec": 0.0,
+                                "cost": 0.0,
+                            },
+                            "skydive": {
+                                "activeSec": r["activeSec"],
+                                "timeRange": r["timeRange"],
+                                "taskCount": r["taskCount"],
+                                "commands": r["commands"],
+                                "reasoning": r["reasoning"],
+                                "steps": r["steps"],
+                                "tasks": r["tasks"],
+                            },
+                            "gapBins": [],
+                            "children": [],
+                            "childSummary": None,
+                            "turns": [],
+                        }
+                    )
+                sessions_out.sort(key=lambda s: float(s.get("lastTs") or 0.0), reverse=True)
 
     q_sync_label = format_relative_age(latest_q_ts, now) if latest_q_ts > 0 else "未同步"
 

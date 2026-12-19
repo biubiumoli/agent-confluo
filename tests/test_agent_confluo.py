@@ -3390,6 +3390,116 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(snap["models"][0]["ttft"], 0.42)
             self.assertFalse(snap["models"][0]["ttftEst"])
 
+    def test_skydive_codex_shared_pool_attribution_and_redaction(self) -> None:
+        import sqlite3
+        from agent_confluo.aggregator import build_live_snapshot
+        from agent_confluo.cache import TelemetryStore
+        from agent_confluo.cloud_sync import _redact_snapshot_titles
+
+        now = time.time()
+
+        def _iso(ts: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Synthetic Codex rollout with 80% used 7d prolite quota
+            cdx_dir = root / "codex" / "sessions" / "2026" / "12" / "19"
+            cdx_dir.mkdir(parents=True)
+            resets_at = int(now + 5 * 86400)
+            cdx_lines = [
+                {"timestamp": _iso(now - 600), "type": "session_meta", "payload": {"id": "cdx-1", "cwd": "/tmp/demo", "originator": "Codex Desktop"}},
+                {"timestamp": _iso(now - 599), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {
+                    "timestamp": _iso(now - 590),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 200, "reasoning_output_tokens": 50, "total_tokens": 10200},
+                            "last_token_usage": {"input_tokens": 10000, "cached_input_tokens": 8000, "output_tokens": 200, "reasoning_output_tokens": 50, "total_tokens": 10200},
+                        },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "prolite",
+                            "primary": {"used_percent": 80.0, "window_minutes": 10080, "resets_at": resets_at},
+                        },
+                    },
+                },
+            ]
+            (cdx_dir / "rollout-2026-12-19-cdx1.jsonl").write_text("\n".join(json.dumps(x) for x in cdx_lines) + "\n", encoding="utf-8")
+
+            # 2. Synthetic Skydive primary.sqlite3 with 1 continuous 2.7h run (50% of 5.4h prolite pool!)
+            sky_root = root / "skydive"
+            sky_db_dir = sky_root / "Tasks" / "abc123"
+            sky_db_dir.mkdir(parents=True)
+            sky_db = sky_db_dir / "primary.sqlite3"
+            scon = sqlite3.connect(str(sky_db))
+            scon.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, record BLOB, wire_bytes INTEGER)")
+            scon.execute("CREATE TABLE history_items (id TEXT PRIMARY KEY, kind TEXT, created REAL, expires_at REAL, revision INTEGER, record BLOB)")
+            run_start = now - 11000.0
+            run_dur = 9720.0  # exactly 2.70h -> 50.0% of 5.4h
+            scon.execute(
+                "INSERT INTO tasks VALUES (?, ?, ?)",
+                (
+                    1,
+                    json.dumps({
+                        "id": 1, "title": "Secret Desktop Task", "state": "done", "reason": "success",
+                        "hidden": False, "created": run_start, "activated": run_start, "deactivated": run_start + 300.0,
+                    }).encode("utf-8"),
+                    128,
+                ),
+            )
+            # 163 steps spaced 60s apart = 162 * 60s = 9720s active runtime
+            for k in range(163):
+                ts_k = run_start + k * 60.0
+                kind_k = "command" if k % 3 == 0 else "reasoning"
+                scon.execute(
+                    "INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)",
+                    (f"s1/w0/i{k}", kind_k, ts_k, ts_k + 86400, 1, b'{"ciphertext":"sealed-opaque-blob"}'),
+                )
+            scon.commit()
+            scon.close()
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+                skydive_root=sky_root,
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="7d", pf="all", now_ts=now, include_turns=False)
+
+            # Codex KPI tokens & calls MUST remain 100% pure (zero fake Skydive tokens!)
+            self.assertEqual(snap["kpi"]["calls"], 1)
+            self.assertAlmostEqual(snap["kpi"]["totTokM"], 0.01, delta=0.002)
+
+            # Codex quota column carries accurate Skydive 7d share attribution (2.7h / 5.4h = 50.0%, Codex = 30.0%)
+            cdx_q = [q for q in snap["quotas"] if q["platform"] == "Codex"][0]
+            self.assertIn("skydive", cdx_q)
+            self.assertAlmostEqual(cdx_q["skydive"]["activeHours"], 2.7, delta=0.02)
+            self.assertAlmostEqual(cdx_q["skydive"]["skydiveEstPct"], 50.0, delta=0.2)
+            self.assertAlmostEqual(cdx_q["skydive"]["codexEstPct"], 30.0, delta=0.2)
+
+            # Codex platform card carries Skydive shared-pool summary
+            cdx_h = [h for h in snap["harnesses"] if h["id"] == "Codex"][0]
+            self.assertEqual(cdx_h["skydive"]["sessions"], 1)
+            self.assertEqual(cdx_h["skydive"]["taskCount"], 1)
+
+            # Session list cleanly labels the Skydive session inside Codex
+            sky_sessions = [s for s in snap["sessions"] if s.get("isSkydive")]
+            self.assertEqual(len(sky_sessions), 1)
+            self.assertEqual(sky_sessions[0]["pf"], "Codex")
+            self.assertEqual(sky_sessions[0]["title"], "Secret Desktop Task")
+
+            # Cloud title redaction must scrub all Skydive titles & tasks
+            _redact_snapshot_titles(snap)
+            self.assertEqual(sky_sessions[0]["title"], "Skydive Session")
+            self.assertNotIn("Secret", json.dumps(snap))
+
 
 if __name__ == "__main__":
     unittest.main()

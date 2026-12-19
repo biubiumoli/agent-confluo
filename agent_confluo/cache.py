@@ -112,6 +112,7 @@ class TelemetryStore:
         claude_root: Path | None = None,
         pi_root: Path | None = None,
         t3_db_paths: list[Path] | None = None,
+        skydive_root: Path | None = None,
     ) -> None:
         self.cache_dir = cache_dir or default_cache_dir()
         if self.cache_dir.is_symlink():
@@ -133,6 +134,13 @@ class TelemetryStore:
         self.claude_root = claude_root
         self.pi_root = pi_root
         self.t3_db_paths = t3_db_paths
+        # Keep isolated test stores hermetically sealed from host Skydive DB unless explicitly set
+        if skydive_root is not None:
+            self.skydive_root: Path | None = skydive_root
+        elif codex_root is not None:
+            self.skydive_root = codex_root / "_skydive_disabled"
+        else:
+            self.skydive_root = None
 
         self._sync_lock = threading.RLock()
         self._mem_cache_lock = threading.RLock()
