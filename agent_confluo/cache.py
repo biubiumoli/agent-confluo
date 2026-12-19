@@ -2042,6 +2042,18 @@ class TelemetryStore:
         with self._mem_cache_lock:
             return (self.revision, self.meta_revision, int(self._last_db_gen))
 
+    def reconcile_external_db_gen(self, observed_db_gen: int) -> bool:
+        """Advance in-memory `db_gen` and clear stale caches when another process updated SQLite."""
+        obs = int(observed_db_gen)
+        with self._mem_cache_lock:
+            if obs > int(self._last_db_gen):
+                self._last_db_gen = obs
+                self.revision += 1
+                self._annual_activity_cache.clear()
+                self._source_summary_cache = None
+                return True
+        return False
+
     def get_cached_annual_activity(
         self,
         key: tuple[Any, ...],

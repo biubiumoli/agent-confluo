@@ -2732,6 +2732,13 @@ def build_live_snapshot(
                         mod_fit_cache.clear()
                     mod_fit_cache.update(pending_fit_writes)
             return snapshot
+        if (
+            (pinned_rev, pinned_meta_rev, pinned_db_gen) == (rev_after, meta_rev_after, db_gen_after)
+            and db_gen_in_tx > pinned_db_gen
+        ):
+            reconcile_fn = getattr(store, "reconcile_external_db_gen", None)
+            if callable(reconcile_fn) and reconcile_fn(db_gen_in_tx):
+                continue
         if attempt + 1 < max_attempts and db_gen_in_tx != db_gen_after:
             time.sleep(0.005)
     raise RuntimeError("snapshot_generation_conflict")
