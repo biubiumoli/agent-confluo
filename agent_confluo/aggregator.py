@@ -7,6 +7,7 @@ strictly from normalized SQLite call events — ZERO synthetic scaling multiplie
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import sqlite3
 import statistics
@@ -23,13 +24,14 @@ from .cache import _META_DB_GEN, TelemetryStore
 from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
 from .parsers import (
     build_codex_quota_column,
+    calibrate_skydive_burn_rate,
     estimate_skydive_quota_share,
     load_cached_agy_quota,
     load_claude_statusline_quota,
     load_codex_historical_daily_tokens,
     summarize_skydive_for_window,
 )
-from .parsers.common import format_relative_age
+from .parsers.common import format_relative_age, parse_ts
 
 try:
     _PT_ZONE: ZoneInfo | None = ZoneInfo("America/Los_Angeles")
@@ -873,6 +875,94 @@ def _build_annual_activity(
     return result
 
 
+def _pick_codex_w7_slot(rl: dict[str, Any]) -> dict[str, Any]:
+    """Select the 7-day quota slot (`window_minutes >= 1440`) from Codex `rate_limits`."""
+    pri = rl.get("primary") if isinstance(rl.get("primary"), dict) else None
+    sec = rl.get("secondary") if isinstance(rl.get("secondary"), dict) else None
+    for slot in (pri, sec):
+        if slot is None:
+            continue
+        try:
+            wm = float(slot.get("window_minutes") or 0)
+        except (TypeError, ValueError):
+            wm = 0.0
+        if wm >= 1440.0:
+            return slot
+    return pri or sec or {}
+
+
+def _calibrate_skydive_from_store(
+    store: TelemetryStore,
+    sky_7d: dict[str, Any],
+    q_start: float,
+    now_ts: float,
+    target_resets_at: float | None,
+    con: sqlite3.Connection | None = None,
+) -> dict[str, Any] | None:
+    """Query current-cycle Codex `rate_limits` snapshots + call tokens to calibrate Skydive `%/h`."""
+    runs = sky_7d.get("runs") or []
+    if not runs:
+        return None
+    own_con: sqlite3.Connection | None = None
+    c = con
+    try:
+        if c is None:
+            own_con = store._connect(readonly=True)
+            c = own_con
+        rl_rows = c.execute(
+            """
+            SELECT rate_limit_ts, rate_limit_json FROM indexed_files
+            WHERE platform = 'Codex' AND rate_limit_json IS NOT NULL
+              AND rate_limit_ts >= ? AND rate_limit_ts <= ?
+            ORDER BY rate_limit_ts ASC
+            """,
+            (q_start - 3600.0, now_ts + 3600.0),
+        ).fetchall()
+        rl_snaps: list[tuple[float, float]] = []
+        for row in rl_rows:
+            ts_v = row[0]
+            raw_j = row[1]
+            if ts_v is None or not raw_j:
+                continue
+            try:
+                rl_obj = json.loads(raw_j)
+                if not isinstance(rl_obj, dict):
+                    continue
+                slot = _pick_codex_w7_slot(rl_obj)
+                used_raw = slot.get("used_percent")
+                if used_raw is None or isinstance(used_raw, bool):
+                    continue
+                if target_resets_at is not None and slot.get("resets_at") is not None:
+                    r_at = parse_ts(slot.get("resets_at"))
+                    if r_at > 0.0 and abs(r_at - target_resets_at) > 120.0:
+                        continue
+                rl_snaps.append((float(ts_v), float(used_raw)))
+            except Exception:
+                continue
+        if len(rl_snaps) < 2:
+            return None
+        t_lo = min(s[0] for s in rl_snaps) - 60.0
+        t_hi = max(s[0] for s in rl_snaps) + 60.0
+        call_rows = c.execute(
+            """
+            SELECT ts, total_tokens FROM calls
+            WHERE platform = 'Codex' AND ts >= ? AND ts <= ?
+            ORDER BY ts ASC
+            """,
+            (t_lo, t_hi),
+        ).fetchall()
+        cdx_calls = [(float(r[0]), int(r[1] or 0)) for r in call_rows if r[0] is not None]
+        return calibrate_skydive_burn_rate(runs, rl_snaps, cdx_calls)
+    except Exception:
+        return None
+    finally:
+        if own_con is not None:
+            try:
+                own_con.close()
+            except Exception:
+                pass
+
+
 def _build_quotas(
     store: TelemetryStore,
     installed: dict[str, bool],
@@ -920,14 +1010,19 @@ def _build_quotas(
             cols.append(cdx_col)
             latest_sync_ts = max(latest_sync_ts, rl_ts)
             if isinstance(rl, dict):
-                pri = rl.get("primary") if isinstance(rl.get("primary"), dict) else {}
-                win_min = float(pri.get("window_minutes") or 10080)
-                resets_at = pri.get("resets_at")
-                if resets_at is not None:
-                    try:
-                        q_end = float(resets_at)
-                        q_start = q_end - win_min * 60.0
-                    except (TypeError, ValueError):
+                w7_slot = _pick_codex_w7_slot(rl)
+                try:
+                    win_min = float(w7_slot.get("window_minutes") or 10080)
+                except (TypeError, ValueError):
+                    win_min = 10080.0
+                resets_raw = w7_slot.get("resets_at")
+                target_resets_at: float | None = None
+                if resets_raw is not None:
+                    r_ts = parse_ts(resets_raw)
+                    if r_ts > 0.0:
+                        target_resets_at = r_ts
+                        q_start = r_ts - win_min * 60.0
+                    else:
                         q_start = now_ts - 7.0 * 86400.0
                 else:
                     q_start = now_ts - 7.0 * 86400.0
@@ -938,12 +1033,21 @@ def _build_quotas(
                     now_ts=now_ts,
                 )
                 if sky_7d:
-                    used_raw = pri.get("used_percent")
-                    used_pct = float(used_raw) if used_raw is not None else None
+                    used_raw = w7_slot.get("used_percent")
+                    used_pct = float(used_raw) if (used_raw is not None and not isinstance(used_raw, bool)) else None
+                    sky_cal = _calibrate_skydive_from_store(
+                        store,
+                        sky_7d,
+                        q_start,
+                        now_ts,
+                        target_resets_at,
+                        con=con,
+                    )
                     cdx_skydive_q = estimate_skydive_quota_share(
                         sky_7d,
                         codex_used_pct=used_pct,
                         plan_type=str(rl.get("plan_type") or ""),
+                        calibration=sky_cal,
                     )
 
     cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
@@ -4194,6 +4298,7 @@ def _build_live_snapshot_attempt(
                 "taskCount": sky_win["taskCount"],
                 "commands": sky_win["commands"],
                 "reasoning": sky_win["reasoning"],
+                "inputStats": sky_win.get("inputStats"),
                 "runs": [
                     {
                         "title": r["title"],
@@ -4262,6 +4367,11 @@ def _build_live_snapshot_attempt(
                                 "commands": r["commands"],
                                 "reasoning": r["reasoning"],
                                 "steps": r["steps"],
+                                "cmdP50": r.get("cmdP50"),
+                                "cmdP95": r.get("cmdP95"),
+                                "cmdsPerMin": r.get("cmdsPerMin", 0.0),
+                                "inputStats": r.get("inputStats"),
+                                "bins": r.get("bins") or [],
                                 "tasks": r["tasks"],
                             },
                             "gapBins": [],

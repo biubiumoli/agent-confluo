@@ -3500,6 +3500,179 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertEqual(sky_sessions[0]["title"], "Skydive Session")
             self.assertNotIn("Secret", json.dumps(snap))
 
+    def test_skydive_dynamic_calibration_input_stats_and_task_telemetry(self) -> None:
+        import sqlite3
+        from datetime import datetime
+        from agent_confluo.aggregator import build_live_snapshot
+        from agent_confluo.cache import TelemetryStore
+
+        # Anchor on a clean whole hour so run1 sits neatly inside exact known local hours
+        now = float(int(time.time() // 3600) * 3600 + 1800)
+
+        def _iso(ts: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        def _write_codex(path: Path, sid: str, ts_val: float, used_pct: float, resets_at: int, in_tok: int = 10000) -> None:
+            lines = [
+                {"timestamp": _iso(ts_val - 5), "type": "session_meta", "payload": {"id": sid, "cwd": "/tmp/demo", "originator": "Codex Desktop"}},
+                {"timestamp": _iso(ts_val - 4), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                {
+                    "timestamp": _iso(ts_val),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": in_tok, "cached_input_tokens": int(in_tok * 0.8), "output_tokens": 200, "reasoning_output_tokens": 50, "total_tokens": in_tok + 200},
+                            "last_token_usage": {"input_tokens": in_tok, "cached_input_tokens": int(in_tok * 0.8), "output_tokens": 200, "reasoning_output_tokens": 50, "total_tokens": in_tok + 200},
+                        },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "prolite",
+                            "primary": {"used_percent": used_pct, "window_minutes": 10080, "resets_at": resets_at},
+                        },
+                    },
+                },
+            ]
+            path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_dir = root / "codex" / "sessions" / "2026" / "12" / "19"
+            cdx_dir.mkdir(parents=True)
+            resets_at = int(now + 5 * 86400)
+
+            t0 = now - 10800.0  # -3h
+            t1 = t0 + 7440.0    # +2h04m (after a pure 2.00h Skydive run!)
+            t2 = t1 + 1800.0    # +30m later (mixed window with heavy 10M Codex call!)
+
+            _write_codex(cdx_dir / "rollout-2026-12-19-a.jsonl", "cdx-a", t0, 20.0, resets_at, in_tok=10_000)
+            _write_codex(cdx_dir / "rollout-2026-12-19-b.jsonl", "cdx-b", t1, 60.0, resets_at, in_tok=10_000)
+            # Mixed window: heavy 10M-token Codex call strictly inside (t1+30, t2-30) MUST be filtered out!
+            _write_codex(cdx_dir / "rollout-2026-12-19-mid.jsonl", "cdx-mid", t1 + 900.0, 70.0, resets_at, in_tok=10_000_000)
+            _write_codex(cdx_dir / "rollout-2026-12-19-c.jsonl", "cdx-c", t2, 80.0, resets_at, in_tok=10_000)
+
+            # Synthetic Skydive primary.sqlite3:
+            # Run 1 (pure window): exactly 2.00h (7200s) with linked task_ids=[1] + 0.40s command latency pairs
+            # Run 2 (mixed window): exactly 0.25h (900s) inside [t1+100, t1+1000]
+            sky_root = root / "skydive"
+            sky_db_dir = sky_root / "Tasks" / "cal123"
+            sky_db_dir.mkdir(parents=True)
+            sky_db = sky_db_dir / "primary.sqlite3"
+            scon = sqlite3.connect(str(sky_db))
+            scon.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, record BLOB, wire_bytes INTEGER)")
+            scon.execute("CREATE TABLE history_items (id TEXT PRIMARY KEY, kind TEXT, created REAL, expires_at REAL, revision INTEGER, record BLOB)")
+
+            r1_s = t0 + 120.0
+            scon.execute(
+                "INSERT INTO tasks VALUES (?, ?, ?)",
+                (
+                    1,
+                    json.dumps({
+                        "id": 1, "title": "Desktop Calibration Task", "state": "done", "reason": "success",
+                        "hidden": False, "created": r1_s, "activated": r1_s, "deactivated": r1_s + 7200.0,
+                    }).encode("utf-8"),
+                    128,
+                ),
+            )
+            # 121 steps every 60s (= 7200s exact span): command at ts_k, command_result at ts_k+0.40, reasoning at ts_k+10
+            rec_t1 = json.dumps({"task_ids": [1], "ciphertext": "opaque"}).encode("utf-8")
+            idx_i = 0
+            for k in range(121):
+                ts_k = r1_s + k * 60.0
+                if k < 120:
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/c{idx_i}", "command", ts_k, ts_k + 86400, 1, rec_t1))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/r{idx_i}", "command_result", ts_k + 0.40, ts_k + 86400, 1, rec_t1))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/t{idx_i}", "reasoning", ts_k + 10.0, ts_k + 86400, 1, rec_t1))
+                    idx_i += 1
+                else:
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/end", "reasoning", ts_k, ts_k + 86400, 1, rec_t1))
+
+            # Run 2 (0.25h = 900s inside mixed window)
+            r2_s = t1 + 100.0
+            scon.execute(
+                "INSERT INTO tasks VALUES (?, ?, ?)",
+                (
+                    2,
+                    json.dumps({
+                        "id": 2, "title": "Mixed Window Task", "state": "done", "reason": "success",
+                        "hidden": False, "created": r2_s, "activated": r2_s, "deactivated": r2_s + 900.0,
+                    }).encode("utf-8"),
+                    128,
+                ),
+            )
+            rec_t2 = json.dumps({"task_ids": [2], "ciphertext": "opaque"}).encode("utf-8")
+            for k in range(16):
+                ts_k = r2_s + k * 60.0
+                scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r2/i{k}", "command" if k % 2 == 0 else "reasoning", ts_k, ts_k + 86400, 1, rec_t2))
+            scon.commit()
+            scon.close()
+
+            # Synthetic LocalInputStatistics/activity.sqlite3 covering Run 1's first local hour
+            act_dir = sky_root / "LocalInputStatistics"
+            act_dir.mkdir(parents=True)
+            act_db = act_dir / "activity.sqlite3"
+            acon = sqlite3.connect(str(act_db))
+            acon.execute("CREATE TABLE activity (local_hour TEXT NOT NULL, metric TEXT NOT NULL, total REAL NOT NULL, PRIMARY KEY (local_hour, metric))")
+            hr_r1 = datetime.fromtimestamp(r1_s).strftime("%Y-%m-%dT%H")
+            for m_name, m_val in [
+                ("clicks", 420.0),
+                ("keyPresses", 1850.0),
+                ("scrolls", 55.0),
+                ("drags", 6.0),
+                ("characters", 1400.0),
+                ("words", 210.0),
+                ("millimeters", 42500.0),
+            ]:
+                acon.execute("INSERT INTO activity VALUES (?, ?, ?)", (hr_r1, m_name, m_val))
+            acon.commit()
+            acon.close()
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+                skydive_root=sky_root,
+            )
+            store.sync()
+            snap = build_live_snapshot(store, rng="7d", pf="all", now_ts=now, include_turns=False)
+
+            # 1. Dynamic empty-window calibration: pure Run 1 (+40% / 2.0h = 20.0%/h, 5.0h/week), mixed Run 2 excluded!
+            cdx_q = [q for q in snap["quotas"] if q["platform"] == "Codex"][0]
+            sq = cdx_q["skydive"]
+            self.assertTrue(sq["calibrated"])
+            self.assertEqual(sq["calWinCount"], 1)
+            self.assertAlmostEqual(sq["ratePctPerH"], 20.0, delta=0.2)
+            self.assertAlmostEqual(sq["weeklyRefH"], 5.0, delta=0.05)
+            self.assertAlmostEqual(sq["usedPct"], 80.0, delta=0.1)
+            # Total Skydive active = 2.00h + 0.25h = 2.25h -> 2.25 / 5.0 = 45.0%, Codex = 80 - 45 = 35.0%
+            self.assertAlmostEqual(sq["activeHours"], 2.25, delta=0.02)
+            self.assertAlmostEqual(sq["skydiveEstPct"], 45.0, delta=0.3)
+            self.assertAlmostEqual(sq["codexEstPct"], 35.0, delta=0.3)
+            self.assertIsNotNone(sq["inputStats"])
+            self.assertEqual(sq["inputStats"]["clicks"], 420)
+            self.assertEqual(sq["inputStats"]["keyPresses"], 1850)
+            self.assertAlmostEqual(sq["inputStats"]["meters"], 42.5, delta=0.1)
+
+            # 2. Codex platform card carries desktop input stats
+            cdx_h = [h for h in snap["harnesses"] if h["id"] == "Codex"][0]
+            self.assertEqual(cdx_h["skydive"]["inputStats"]["keyPresses"], 1850)
+
+            # 3. Expanded Skydive session carries per-task commands/reasoning/cmdP50, per-run latency, inputStats & activity bins
+            sky_by_title = {s["title"]: s for s in snap["sessions"] if s.get("isSkydive")}
+            self.assertIn("Desktop Calibration Task", sky_by_title)
+            r1 = sky_by_title["Desktop Calibration Task"]["skydive"]
+            self.assertAlmostEqual(r1["cmdP50"], 0.4, delta=0.02)
+            self.assertAlmostEqual(r1["cmdP95"], 0.4, delta=0.02)
+            self.assertGreater(r1["cmdsPerMin"], 0.5)
+            self.assertGreaterEqual(len(r1["bins"]), 2)
+            self.assertEqual(r1["inputStats"]["clicks"], 420)
+            self.assertEqual(r1["tasks"][0]["commands"], 120)
+            self.assertEqual(r1["tasks"][0]["reasoning"], 121)
+            self.assertAlmostEqual(r1["tasks"][0]["cmdP50"], 0.4, delta=0.02)
+
 
 if __name__ == "__main__":
     unittest.main()

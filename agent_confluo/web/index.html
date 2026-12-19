@@ -405,6 +405,12 @@
       background: color-mix(in srgb, var(--r) 16%, transparent); color: var(--r-tx);
       border: 1px solid color-mix(in srgb, var(--r) 32%, transparent);
     }
+    #app .sky-kpi-grid {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    }
+    @media (min-width: 640px) {
+      #app .sky-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
 
     #modal-mask {
       position: fixed; inset: 0; background: rgba(10,14,24,0.42); backdrop-filter: blur(3px);
@@ -6842,6 +6848,7 @@ let _sessHoverTimer = null;
 let _sessPrefetchTimer = null;
 let _sessPrefetchGen = 0;
 let _SESS_RENDER_CTX = null;
+let _skyBinsMap = {};
 
 function _sessTurnsExpect(obj, isChild = false) {
   if (!obj) return { turnsVer: null, calls: null };
@@ -9531,7 +9538,7 @@ function render(opts = {}) {
   const lowQuotas = quotaCols.filter(q => (q.rem7 !== null && q.rem7 <= 20) || (q.rem5 !== null && q.rem5 <= 20));
 
   const qStrip = document.getElementById('quota-strip');
-  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}`).join('|');
+  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}:${q.skydive?.usedPct ?? ''}:${q.skydive?.calibrated?1:0}:${q.skydive?.ratePctPerH ?? ''}`).join('|');
   const quotaKey = `${quotaColsSig}#${ST.isCloud?1:0}#${ST.quotaSyncing?1:0}#${ST.quotaStatusNote}#${ST.cloudQuotaRefreshedAt}#${ST.quotaSyncTime}#${ST.quotaPolicy}#${ST.lang}#${ST.serverConnected?1:0}`;
   const quotaUpdated = quotaKey !== _lastQuotaRenderKey;
   if (quotaUpdated) {
@@ -9592,11 +9599,25 @@ function render(opts = {}) {
             const r5Txt = q.w5h ? (isStatic5 ? w5Reset : L(`${w5Reset}后重置`, `Resets in ${w5Reset}`)) : '';
             const qLbl = trDyn(q.label), qPlan = trDyn(q.plan), qSrc = trDyn(q.source);
             const skyQ = (q.skydive && Number(q.skydive.activeSec || 0) > 0) ? q.skydive : null;
+            const skyUsedDisp = (skyQ && skyQ.usedPct !== null && skyQ.usedPct !== undefined)
+              ? (Number.isInteger(Number(skyQ.usedPct)) ? String(Number(skyQ.usedPct)) : Number(skyQ.usedPct).toFixed(1))
+              : null;
             const skyRunsHtml = skyQ && Array.isArray(skyQ.runs) && skyQ.runs.length
               ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;color:var(--ink2)">${skyQ.runs.slice(0, 6).map(r => `<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong> (${r.taskCount}${L('任务',' tasks')}) — ${escHtml(r.title)}</div>`).join('')}</div>`
               : '';
+            const skyInLine = skyQ && skyQ.inputStats
+              ? `<div>• ${L('桌面输入统计','Desktop input')}: ${L('点击','clicks')} <strong>${Number(skyQ.inputStats.clicks||0).toLocaleString()}</strong> · ${L('按键','keys')} <strong>${Number(skyQ.inputStats.keyPresses||0).toLocaleString()}</strong> · ${L('滚轮','scrolls')} <strong>${Number(skyQ.inputStats.scrolls||0).toLocaleString()}</strong> · ${L('鼠标','cursor')} <strong>${skyQ.inputStats.meters}m</strong></div>`
+              : '';
+            const skyCalLine = skyQ
+              ? (skyQ.calibrated
+                ? `<div>• ${L(`动态空窗校准：本周期 ${skyQ.calWinCount} 段纯 Skydive 空窗实测（+${skyQ.calSampleDeltaPct}% / ${skyQ.calSampleH}h = <strong>${skyQ.ratePctPerH}%/h</strong> · 满额约 ${skyQ.weeklyRefH}h）`, `Dynamic calibration: ${skyQ.calWinCount} pure-Skydive gap(s) (+${skyQ.calSampleDeltaPct}% / ${skyQ.calSampleH}h = <strong>${skyQ.ratePctPerH}%/h</strong> · ~${skyQ.weeklyRefH}h/wk)`)}</div>`
+                : `<div>• ${L(`套餐参考口径：按 ${escHtml(skyQ.planRef)} 估算（约 ${skyQ.ratePctPerH ?? ''}%/h，待出现纯 Skydive 空窗后自动校准）`, `Plan baseline: ${escHtml(skyQ.planRef)} (~${skyQ.ratePctPerH ?? ''}%/h; auto-calibrates on pure-Skydive gaps)`)}</div>`)
+              : '';
+            const skySplitLine = skyQ
+              ? `<div>• ${skyUsedDisp !== null ? L(`本周期已用 <strong>${skyUsedDisp}%</strong> 拆解`, `Split of <strong>${skyUsedDisp}%</strong> used`) : L('本周期估算占比', 'Est. weekly share')}：Skydive <strong>~${skyQ.skydiveEstPct}%</strong>${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? L(` · Codex <strong>~${skyQ.codexEstPct}%</strong>（两者之和 = 已用 ${skyUsedDisp ?? ''}%）`, ` · Codex <strong>~${skyQ.codexEstPct}%</strong> (sum = ${skyUsedDisp ?? ''}% used)`) : ''}</div>`
+              : '';
             const skyTipBlock = skyQ
-              ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池拆解 · 含 Skydive','Shared Pool · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div><div>• ${L(`按 ${escHtml(skyQ.planRef)} 估算：Skydive 约占 <strong>~${skyQ.skydiveEstPct}%</strong>`, `Est. share (${escHtml(skyQ.planRef)}): Skydive <strong>~${skyQ.skydiveEstPct}%</strong>`)}${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? L(` · Codex 约占 <strong>~${skyQ.codexEstPct}%</strong>`, ` · Codex <strong>~${skyQ.codexEstPct}%</strong>`) : ''}</div>${skyRunsHtml}</div>`
+              ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池已用拆分 · 含 Skydive','Shared Pool Used Split · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div>${skyInLine}${skyCalLine}${skySplitLine}${skyRunsHtml}</div>`
               : '';
             const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
             const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div><div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
@@ -9606,8 +9627,8 @@ function render(opts = {}) {
             const skySubRow = skyQ ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
                   <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate">${L('其中 Skydive 共享池', 'Skydive share')}</span>
-                    <span class="p-val shrink-0" style="color:var(--r-tx)">${ep}${skyQ.skydiveEstPct}% <span class="p-lbl font-normal">· ${skyQ.activeHours}h${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? ` · Codex ${ep}${skyQ.codexEstPct}%` : ''}</span></span>
+                    <span class="p-lbl truncate">${skyUsedDisp !== null ? L(`已用 ${skyUsedDisp}% 拆分`, `Used ${skyUsedDisp}% split`) : L('Skydive 共享池', 'Skydive share')}</span>
+                    <span class="p-val shrink-0" style="color:var(--r-tx)">Skydive ${ep}${skyQ.skydiveEstPct}% <span class="p-lbl font-normal">(${skyQ.activeHours}h)${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? ` · Codex ${ep}${skyQ.codexEstPct}%` : ''}</span></span>
                   </div>
                   <div class="q-bar-track mt-0.5 flex">
                     <div style="width:${Math.min(100, skyQ.skydiveEstPct || 0)}%;background:var(--r);height:100%;"></div>
@@ -10101,12 +10122,15 @@ function render(opts = {}) {
         <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${h.t3Pct}%</strong>`:`${L('原生','Native')} ${100-h.t3Pct}% · <strong style="color:var(--ink)">T3 ${h.t3Pct}%</strong> ($${h.t3Cost})`}</span>
       </div>` : '';
     const hSky = (!selMod && h.id === 'Codex' && h.skydive && Number(h.skydive.activeSec || 0) > 0) ? h.skydive : null;
-    const hSkyTip = hSky ? encodeURIComponent(`<strong>Skydive · ${L('共享 Codex 额度池（实时流式）','Shared Codex Pool (Realtime Stream)')}</strong><div>• ${L('本窗活跃时长','Active in range')}: <strong>${hSky.activeHours}h</strong> (${hSky.sessions}${L('会话',' sess')} · ${hSky.taskCount}${L('任务',' tasks')} · ${Number(hSky.commands||0).toLocaleString()}${L('次桌面操控',' desktop cmds')})</div><div style="color:var(--ink3);margin-top:2px">${L('Skydive 走实时音视频流，本地不落盘 Token/缓存/TPS，因此不计入上方 Codex Token 汇总，但会在下方会话明细中以 Skydive 标签单独标出。','Skydive streams realtime audio/video without local token counts, so it stays excluded from Codex token totals and is tagged separately in Sessions below.')}</div>${Array.isArray(hSky.runs)&&hSky.runs.length?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;">${hSky.runs.slice(0,5).map(r=>`<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong> — ${escHtml(r.title)}</div>`).join('')}</div>`:''}`) : '';
+    const hSkyInLine = hSky && hSky.inputStats
+      ? `<div>• ${L('桌面输入统计','Desktop input')}: ${L('点击','clicks')} <strong>${Number(hSky.inputStats.clicks||0).toLocaleString()}</strong> · ${L('按键','keys')} <strong>${Number(hSky.inputStats.keyPresses||0).toLocaleString()}</strong> · ${L('滚轮','scrolls')} <strong>${Number(hSky.inputStats.scrolls||0).toLocaleString()}</strong> · ${L('拖拽','drags')} <strong>${Number(hSky.inputStats.drags||0).toLocaleString()}</strong> · ${L('鼠标','cursor')} <strong>${hSky.inputStats.meters}m</strong></div>`
+      : '';
+    const hSkyTip = hSky ? encodeURIComponent(`<strong>Skydive · ${L('共享 Codex 额度池（实时流式）','Shared Codex Pool (Realtime Stream)')}</strong><div>• ${L('本窗活跃时长','Active in range')}: <strong>${hSky.activeHours}h</strong> (${hSky.sessions}${L('会话',' sess')} · ${hSky.taskCount}${L('任务',' tasks')} · ${Number(hSky.commands||0).toLocaleString()}${L('次桌面操控',' desktop cmds')})</div>${hSkyInLine}<div style="color:var(--ink3);margin-top:2px">${L('Skydive 走实时音视频流，本地不落盘 Token/缓存/TPS，因此不计入上方 Codex Token 汇总，但会在下方会话明细中以 Skydive 标签单独标出。','Skydive streams realtime audio/video without local token counts, so it stays excluded from Codex token totals and is tagged separately in Sessions below.')}</div>${Array.isArray(hSky.runs)&&hSky.runs.length?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;">${hSky.runs.slice(0,5).map(r=>`<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong> — ${escHtml(r.title)}</div>`).join('')}</div>`:''}`) : '';
     const skyStrip = hSky ? `
       <div class="pt-1 flex items-center justify-between gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${hSkyTip}">
         <div class="flex items-center gap-1.5 min-w-0">
           <span class="sky-badge shrink-0">Skydive</span>
-          <span class="p-lbl truncate">${isCompact ? `${hSky.activeHours}h · ${hSky.sessions}${L('会话','s')}` : L(`共享池 ${hSky.activeHours}h · ${hSky.sessions}会话 · ${hSky.taskCount}任务`, `Shared ${hSky.activeHours}h · ${hSky.sessions} sess · ${hSky.taskCount} tasks`)}</span>
+          <span class="p-lbl truncate">${isCompact ? `${hSky.activeHours}h · ${hSky.sessions}${L('会话','s')}` : L(`共享池 ${hSky.activeHours}h · ${hSky.sessions}会话 · ${Number(hSky.commands||0).toLocaleString()}操控`, `Shared ${hSky.activeHours}h · ${hSky.sessions} sess · ${Number(hSky.commands||0).toLocaleString()} cmds`)}</span>
         </div>
         <span class="p-lbl shrink-0" style="color:var(--r-tx)">${L('无Token','No Tok')}</span>
       </div>` : '';
@@ -10588,6 +10612,15 @@ function renderSessionsSection(sctx, opts = {}) {
   const sessDispMap = {};
   const sessFullMap = {};
   const sessGapMap = {};
+  _skyBinsMap = {};
+
+  const fmtSkyStatus = (reason, state) => {
+    const raw = String(reason || state || 'done').trim().toLowerCase();
+    if (raw === 'success' || raw === 'done' || raw === 'completed') return L('完成', 'done');
+    if (raw === 'cancelled' || raw === 'canceled' || raw === 'interrupted' || raw === 'stopped') return L('中断', 'stopped');
+    if (raw === 'failed' || raw === 'error') return L('失败', 'failed');
+    return raw || L('完成', 'done');
+  };
 
   document.getElementById('sess-box').innerHTML = pageSess.map(s => {
     const h = hById[s.pf] || H_MAP[s.pf] || { colKey:'c', txKey:'cTx' };
@@ -10596,36 +10629,130 @@ function renderSessionsSection(sctx, opts = {}) {
     if (s.isSkydive && s.skydive) {
       const sk = s.skydive;
       const skyTip = encodeURIComponent(L(
-        '<strong>Skydive 实时流式会话（共享 Codex 额度池）</strong><div>Skydive 通过实时音视频与屏幕流操控桌面，本地不落盘 Token / 缓存 / TTFT / TPS，只记录活跃时长、任务与桌面指令数。</div>',
-        '<strong>Skydive Realtime Session (Shared Codex Pool)</strong><div>Skydive operates via realtime audio/video streams without local token/cache/TPS counters; active duration, tasks, and desktop command counts are shown.</div>'
+        '<strong>Skydive 实时流式会话（共享 Codex 额度池）</strong><div>Skydive 通过实时音视频与屏幕流操控桌面，本地不落盘 Token / 缓存 / TTFT / TPS，已展示活跃时长、任务明细、桌面操控/推理步、指令执行延迟与桌面输入统计。</div>',
+        '<strong>Skydive Realtime Session (Shared Codex Pool)</strong><div>Skydive operates via realtime audio/video streams without local token/cache/TPS counters; active duration, tasks, desktop commands/reasoning, command execution latency, and desktop input counters are shown.</div>'
       ));
       const skyTasks = Array.isArray(sk.tasks) ? sk.tasks : [];
-      const skyExp = open ? `
-        <div class="sess-exp-panel px-3 pb-3 pt-2 mt-1 space-y-2" style="border-top:1px solid var(--edge);">
-          <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2" style="background:var(--sf);border:1px solid var(--edge);">
-            <div class="flex flex-wrap items-center gap-2.5 p-lbl">
-              <span class="sky-badge">Skydive</span>
-              <span>${L('活跃时长','Active')}: <strong style="color:var(--r-tx)">${fmtSec(sk.activeSec)}</strong></span>
-              <span>${L('任务','Tasks')}: <strong style="color:var(--ink)">${sk.taskCount}</strong></span>
-              <span>${L('桌面操控','Commands')}: <strong style="color:var(--ink)">${Number(sk.commands||0).toLocaleString()}</strong></span>
-              <span>${L('推理步','Reasoning')}: <strong style="color:var(--ink)">${Number(sk.reasoning||0).toLocaleString()}</strong></span>
+      const skyBins = Array.isArray(sk.bins) ? sk.bins : [];
+      let skyExp = '';
+      if (open) {
+        const reasPerCmd = sk.commands > 0 ? (sk.reasoning / sk.commands).toFixed(1) : '—';
+        const skyIn = sk.inputStats || null;
+        const skyInTip = encodeURIComponent(L(
+          '<strong>Skydive 桌面输入统计</strong><div>来自本地 <code>LocalInputStatistics/activity.sqlite3</code> 按小时汇总的 Skydive 键鼠计数，按各会话重叠时长比例拆入本会话（仅读取汇总数值，绝不记录按键内容）。</div>',
+          '<strong>Skydive Desktop Input Stats</strong><div>Read from local hourly counters in <code>LocalInputStatistics/activity.sqlite3</code> and proportionally allocated across overlapping sessions (aggregate counts only, never keystrokes).</div>'
+        ));
+        const skyInStrip = skyIn ? `
+          <div class="rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2" style="background:var(--sf);border:1px solid var(--edge);">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 p-lbl">
+              <span class="q-tip-host underline decoration-dotted font-medium" style="color:var(--ink2)" data-tip="${skyInTip}">${L('桌面输入','Desktop Input')}</span>
+              <span>${L('点击','Clicks')} <strong style="color:var(--ink)">${Number(skyIn.clicks||0).toLocaleString()}</strong></span>
+              <span>${L('按键','Keys')} <strong style="color:var(--ink)">${Number(skyIn.keyPresses||0).toLocaleString()}</strong></span>
+              <span>${L('滚轮','Scrolls')} <strong style="color:var(--ink)">${Number(skyIn.scrolls||0).toLocaleString()}</strong></span>
+              <span>${L('拖拽','Drags')} <strong style="color:var(--ink)">${Number(skyIn.drags||0).toLocaleString()}</strong></span>
+              <span>${L('输入','Typed')} <strong style="color:var(--ink)">${Number(skyIn.characters||0).toLocaleString()}</strong>${L('字',' chars')} (${Number(skyIn.words||0).toLocaleString()}${L('词','w')})</span>
+              <span>${L('鼠标移动','Cursor')} <strong style="color:var(--ink)">${skyIn.meters}m</strong></span>
             </div>
-            <span class="p-lbl" style="color:var(--ink3)">${L('共享 Codex 7d 额度池 · 实时流式无 Token 明细','Shared Codex 7d pool · realtime stream (no token log)')}</span>
+          </div>` : '';
+
+        let skyChartHtml = '';
+        if (skyBins.length >= 2) {
+          _skyBinsMap[s.id] = skyBins;
+          const nb = skyBins.length;
+          const sW = 920, sH = 122, sPl = 36, sPr = 16, sPt = 10, sPb = 20;
+          const sIw = sW - sPl - sPr, sIh = sH - sPt - sPb;
+          const maxCmd = Math.max(1, ...skyBins.map(b => Number(b[1] || 0)));
+          const maxReas = Math.max(1, ...skyBins.map(b => Number(b[2] || 0)));
+          const slotW = sIw / nb;
+          const barW = Math.max(4, Math.min(26, slotW * 0.58));
+          const cx = i => sPl + (i + 0.5) * slotW;
+          const yCmd = v => sPt + sIh - (Math.max(0, Number(v || 0)) / maxCmd) * sIh;
+          const yReas = v => sPt + sIh - (Math.max(0, Number(v || 0)) / maxReas) * sIh;
+          const tickIdxs = [...new Set([0, Math.floor((nb - 1) / 3), Math.floor((2 * (nb - 1)) / 3), nb - 1])];
+          const barsSvg = skyBins.map((b, i) => {
+            const bh = Math.max(0, sPt + sIh - yCmd(b[1]));
+            return `<rect x="${(cx(i) - barW / 2).toFixed(1)}" y="${yCmd(b[1]).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="2" fill="var(--r)" opacity="0.72"/>`;
+          }).join('');
+          const reasPts = skyBins.map((b, i) => `${cx(i).toFixed(1)},${yReas(b[2]).toFixed(1)}`).join(' ');
+          const hitsSvg = skyBins.map((b, i) => `<rect class="sky-hit" data-sky-sid="${sidEsc}" data-idx="${i}" x="${(sPl + i * slotW).toFixed(1)}" y="${sPt}" width="${slotW.toFixed(1)}" height="${sIh}" fill="transparent" style="cursor:crosshair"/>`).join('');
+          const skyChartDef = L(`操控与推理活跃节律（${nb} 个时段）· 悬停查看操控次数、推理步与指令均耗`, `Activity rhythm (${nb} bins) · hover for commands, reasoning & avg latency`);
+          skyChartHtml = `
+            <div class="rounded-xl p-2.5 space-y-1.5 sky-chart-wrap" data-sky-wrap="${sidEsc}" data-def="${escHtml(skyChartDef)}" style="background:var(--sf);border:1px solid var(--edge);">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="l5 font-medium" style="color:var(--ink2)">${L('活跃节律曲线（桌面操控柱 × 推理步折线）','Activity Rhythm (Commands Bars × Reasoning Line)')}</span>
+                <div class="flex items-center gap-3 p-lbl">
+                  <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-sm" style="background:var(--r);opacity:0.78"></i>${L('桌面操控','Commands')} (max ${maxCmd})</span>
+                  <span class="inline-flex items-center gap-1"><i class="w-2.5 h-[2px]" style="background:var(--c)"></i>${L('推理步','Reasoning')} (max ${maxReas})</span>
+                </div>
+              </div>
+              <svg viewBox="0 0 ${sW} ${sH}" class="w-full block" style="height:auto;max-height:140px">
+                <line x1="${sPl}" x2="${sW - sPr}" y1="${sPt}" y2="${sPt}" stroke="var(--grid)" stroke-dasharray="2,2"/>
+                <line x1="${sPl}" x2="${sW - sPr}" y1="${(sPt + sIh / 2).toFixed(1)}" y2="${(sPt + sIh / 2).toFixed(1)}" stroke="var(--grid)" stroke-dasharray="2,2"/>
+                <line x1="${sPl}" x2="${sW - sPr}" y1="${sPt + sIh}" y2="${sPt + sIh}" stroke="var(--grid)"/>
+                <text x="${sPl - 6}" y="${sPt + 4}" text-anchor="end" fill="var(--ink3)" font-size="10.5">${maxCmd}</text>
+                <text x="${sPl - 6}" y="${(sPt + sIh / 2 + 3.5).toFixed(1)}" text-anchor="end" fill="var(--ink3)" font-size="10.5">${Math.round(maxCmd / 2)}</text>
+                <text x="${sPl - 6}" y="${sPt + sIh + 3.5}" text-anchor="end" fill="var(--ink3)" font-size="10.5">0</text>
+                ${barsSvg}
+                <polyline fill="none" stroke="var(--c)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" points="${reasPts}"/>
+                <line id="skyxh-${sidEsc}" x1="0" x2="0" y1="${sPt}" y2="${sPt + sIh}" stroke="var(--ink3)" stroke-width="1.1" stroke-dasharray="2.5,2.5" opacity="0"/>
+                <circle id="skydot-${sidEsc}" cx="0" cy="0" r="3.4" fill="var(--c)" stroke="var(--sf)" stroke-width="1.4" opacity="0"/>
+                ${tickIdxs.map(ti => `<text x="${cx(ti).toFixed(1)}" y="${sH - 4}" text-anchor="${ti===0?'start':ti===nb-1?'end':'middle'}" fill="var(--ink3)" font-size="10.5">${escHtml(skyBins[ti][0] || '')}</text>`).join('')}
+                ${hitsSvg}
+              </svg>
+              <div id="skyrd-${sidEsc}" class="p-lbl flex flex-wrap items-center justify-between gap-2 px-1" style="min-height:16px"><span>${escHtml(skyChartDef)}</span></div>
+            </div>`;
+        }
+
+        const taskNote = skyTasks.length < sk.taskCount
+          ? L(`显示 ${skyTasks.length} 条主任务 / 共 ${sk.taskCount} 项（含子任务）`, `Showing ${skyTasks.length} primary / ${sk.taskCount} total tasks`)
+          : L(`共 ${skyTasks.length} 条任务`, `${skyTasks.length} tasks`);
+        skyExp = `
+        <div class="sess-exp-panel px-3 pb-3 pt-2 mt-1 space-y-2" style="border-top:1px solid var(--edge);">
+          <div class="sky-kpi-grid">
+            <div class="rounded-xl px-2.5 py-2" style="background:var(--sf);border:1px solid var(--edge);">
+              <div class="p-lbl flex items-center gap-1.5"><span class="sky-badge">Skydive</span><span>${L('活跃时长','Active Time')}</span></div>
+              <div class="l3 font-semibold mt-0.5" style="color:var(--r-tx)">${fmtSec(sk.activeSec)}</div>
+              <div class="p-lbl mt-0.5">${sk.taskCount} ${L('项任务','tasks')} · ${Number(sk.steps||0).toLocaleString()} ${L('事件','events')}</div>
+            </div>
+            <div class="rounded-xl px-2.5 py-2" style="background:var(--sf);border:1px solid var(--edge);">
+              <div class="p-lbl">${L('桌面操控 Commands','Desktop Commands')}</div>
+              <div class="l3 font-semibold mt-0.5" style="color:var(--ink)">${Number(sk.commands||0).toLocaleString()}</div>
+              <div class="p-lbl mt-0.5">${sk.cmdsPerMin || 0} ${L('次/分','cmds/min')}</div>
+            </div>
+            <div class="rounded-xl px-2.5 py-2" style="background:var(--sf);border:1px solid var(--edge);">
+              <div class="p-lbl">${L('推理步 Reasoning','Reasoning Steps')}</div>
+              <div class="l3 font-semibold mt-0.5" style="color:var(--c-tx)">${Number(sk.reasoning||0).toLocaleString()}</div>
+              <div class="p-lbl mt-0.5">${reasPerCmd} ${L('步/操控','steps/cmd')}</div>
+            </div>
+            <div class="rounded-xl px-2.5 py-2" style="background:var(--sf);border:1px solid var(--edge);">
+              <div class="p-lbl">${L('指令执行延迟','Cmd Latency')}</div>
+              <div class="l3 font-semibold mt-0.5" style="color:var(--ink)">${sk.cmdP50 !== null && sk.cmdP50 !== undefined ? `P50 ${sk.cmdP50}s` : '—'}</div>
+              <div class="p-lbl mt-0.5">${sk.cmdP95 !== null && sk.cmdP95 !== undefined ? `P95 ${sk.cmdP95}s` : L('无成对采样','No pairs')}</div>
+            </div>
           </div>
+          ${skyInStrip}
+          ${skyChartHtml}
           ${skyTasks.length ? `
           <div class="rounded-xl p-2.5 overflow-x-auto" style="background:var(--sf);border:1px solid var(--edge);">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-1" style="border-bottom:1px solid var(--edge);">
+              <span class="l5 font-medium" style="color:var(--ink2)">${L('Skydive 任务明细','Skydive Tasks')} <span class="p-lbl font-normal">· ${taskNote}</span></span>
+              <span class="p-lbl" style="color:var(--ink3)">${L('共享 Codex 7d 额度池 · 实时流式无 Token 明细','Shared Codex 7d pool · realtime stream (no token log)')}</span>
+            </div>
             <table class="w-full text-left border-collapse">
-              <thead><tr class="l5" style="border-bottom:1px solid var(--edge);"><th class="py-1 pr-2">${L('时间','Time')}</th><th class="py-1 px-2">${L('Skydive 任务','Skydive Task')}</th><th class="py-1 px-2 text-right">${L('时长','Dur')}</th><th class="py-1 pl-2 text-right">${L('状态','Status')}</th></tr></thead>
+              <thead><tr class="l5" style="border-bottom:1px solid var(--edge);"><th class="py-1 pr-2">${L('时间','Time')}</th><th class="py-1 px-2">${L('Skydive 任务','Skydive Task')}</th><th class="py-1 px-2 text-right whitespace-nowrap">${L('操控 / 推理','Cmds / Reas')}</th><th class="py-1 px-2 text-right whitespace-nowrap">${L('延迟 P50','Cmd P50')}</th><th class="py-1 px-2 text-right whitespace-nowrap">${L('时长','Dur')}</th><th class="py-1 pl-2 text-right whitespace-nowrap">${L('状态','Status')}</th></tr></thead>
               <tbody>${skyTasks.map(tk => `
                 <tr class="l5b" style="border-bottom:1px dashed var(--edge);">
                   <td class="py-1 pr-2 whitespace-nowrap" style="color:var(--ink3)">${escHtml(tk.time || '—')}</td>
                   <td class="py-1 px-2" style="color:var(--ink)">${escHtml(tk.title || '')}</td>
+                  <td class="py-1 px-2 text-right whitespace-nowrap">${(tk.commands || tk.reasoning) ? `<strong style="color:var(--r-tx)">${Number(tk.commands||0).toLocaleString()}</strong> <span style="color:var(--ink3)">/</span> <span style="color:var(--ink2)">${Number(tk.reasoning||0).toLocaleString()}</span>` : '<span style="color:var(--ink3)">—</span>'}</td>
+                  <td class="py-1 px-2 text-right whitespace-nowrap" style="color:var(--ink2)">${tk.cmdP50 !== null && tk.cmdP50 !== undefined ? `${tk.cmdP50}s` : '—'}</td>
                   <td class="py-1 px-2 text-right whitespace-nowrap" style="color:var(--ink2)">${tk.durSec > 0 ? fmtSec(tk.durSec) : '—'}</td>
-                  <td class="py-1 pl-2 text-right whitespace-nowrap" style="color:var(--ink3)">${escHtml(tk.reason || tk.state || 'done')}</td>
+                  <td class="py-1 pl-2 text-right whitespace-nowrap" style="color:var(--ink3)">${escHtml(fmtSkyStatus(tk.reason, tk.state))}</td>
                 </tr>`).join('')}</tbody>
             </table>
           </div>` : ''}
-        </div>` : '';
+        </div>`;
+      }
       return `
         <div class="rounded-xl transition" style="background:${open?'var(--well)':'transparent'}">
           <button data-sid="${sidEsc}" data-pf="Codex" data-rawid="" data-trunc="0" class="row-h w-full text-left px-3 py-2 rounded-xl grid grid-cols-12 items-center gap-2">
@@ -11345,6 +11472,39 @@ function wireSessionsSection(sessDispMap, sessGapMap) {
       if (xh) xh.setAttribute('opacity', '0');
       if (rd) rd.innerHTML = `<span>${L('本会话轮间间隔 × 缓存命中趋势（悬停看各区间样本数 n）','Session turn-gap × cache hit curve (hover for sample counts)')}</span>`;
     };
+  });
+
+  const showSkyBin = (sid, idx) => {
+    const bins = _skyBinsMap[sid] || [], b = bins[idx];
+    if (!b || !bins.length) return;
+    const sPl = 36, sPr = 16, sPt = 10, sPb = 20, sW = 920, sH = 122;
+    const sIw = sW - sPl - sPr, sIh = sH - sPt - sPb;
+    const slotW = sIw / bins.length;
+    const cx = sPl + (idx + 0.5) * slotW;
+    const maxReas = Math.max(1, ...bins.map(x => Number(x[2] || 0)));
+    const cy = sPt + sIh - (Math.max(0, Number(b[2] || 0)) / maxReas) * sIh;
+    const xh = document.getElementById(`skyxh-${sid}`), dot = document.getElementById(`skydot-${sid}`), rd = document.getElementById(`skyrd-${sid}`);
+    if (xh) { xh.setAttribute('x1', cx.toFixed(1)); xh.setAttribute('x2', cx.toFixed(1)); xh.setAttribute('opacity', '1'); }
+    if (dot) { dot.setAttribute('cx', cx.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1)); dot.setAttribute('opacity', '1'); }
+    if (rd) {
+      const latPart = (b[3] !== null && b[3] !== undefined) ? ` · ${L('指令均耗','Avg lat')} <strong>${b[3]}s</strong>` : '';
+      rd.innerHTML = `<strong style="color:var(--ink)">${escHtml(b[0] || '')}</strong><span>${L('桌面操控','Commands')} <strong style="color:var(--r-tx)">${Number(b[1]||0).toLocaleString()}</strong> · ${L('推理步','Reasoning')} <strong style="color:var(--c-tx)">${Number(b[2]||0).toLocaleString()}</strong>${latPart}</span>`;
+    }
+  };
+  sessBox.querySelectorAll('.sky-hit').forEach(r => {
+    const sid = r.dataset.skySid, idx = Number(r.dataset.idx);
+    r.addEventListener('pointerenter', e => { if (e.pointerType === 'mouse') showSkyBin(sid, idx); });
+    r.addEventListener('click', e => { e.stopPropagation(); showSkyBin(sid, idx); });
+  });
+  sessBox.querySelectorAll('.sky-chart-wrap[data-sky-wrap]').forEach(wrap => {
+    const sid = wrap.dataset.skyWrap, defTxt = wrap.dataset.def || '';
+    wrap.addEventListener('pointerleave', e => {
+      if (e.pointerType !== 'mouse') return;
+      const xh = document.getElementById(`skyxh-${sid}`), dot = document.getElementById(`skydot-${sid}`), rd = document.getElementById(`skyrd-${sid}`);
+      if (xh) xh.setAttribute('opacity', '0');
+      if (dot) dot.setAttribute('opacity', '0');
+      if (rd && defTxt) rd.innerHTML = `<span>${escHtml(defTxt)}</span>`;
+    });
   });
 }
 

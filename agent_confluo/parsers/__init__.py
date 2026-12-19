@@ -40,6 +40,8 @@ from .pi_agent import (
     pi_sidecar_paths,
 )
 from .skydive import (
+    calibrate_skydive_burn_rate,
+    default_skydive_activity_db,
     default_skydive_root,
     discover_skydive_dbs,
     estimate_skydive_quota_share,
@@ -50,6 +52,7 @@ from .t3_code import default_t3_db_paths, load_t3_session_map
 __all__ = [
     "agy_file_stat_sig",
     "build_codex_quota_column",
+    "calibrate_skydive_burn_rate",
     "claude_config_roots",
     "default_agy_cli_root",
     "default_agy_root",
@@ -58,6 +61,7 @@ __all__ = [
     "default_omp_sessions_dir",
     "default_pi_root",
     "default_pi_sessions_dir",
+    "default_skydive_activity_db",
     "default_skydive_root",
     "default_t3_db_paths",
     "discover_agy_files",
