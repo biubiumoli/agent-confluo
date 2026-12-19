@@ -263,8 +263,6 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
 
     runs: list[dict[str, Any]] = []
     tasks_list: list[dict[str, Any]] = []
-    # Per-task step counters populated directly from `history_items.record.task_ids`
-    task_step_stats: dict[int, list[Any]] = {}  # tid -> [cmds, reas, results, min_ts, max_ts, lats]
     con: sqlite3.Connection | None = None
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
@@ -301,6 +299,8 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                 )
 
         # 2. Group `history_items` timestamps into continuous streaming runs (gap <= 60s)
+        #    and attribute every active dt conservatively across concurrent `task_ids` (`dt / k`)
+        #    so `sum(task.exclSec) + unlinkedSec == run.activeSec` with zero double-counting.
         if "history_items" in tables:
             cur_start = 0.0
             cur_prev = 0.0
@@ -312,6 +312,24 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
             cur_lats: list[float] = []
             cur_events: list[tuple[float, str, float | None]] = []
             last_cmd_ts: float | None = None
+            # Per-run task stats: tid -> [cmds, reas, results, excl_sec, first_ts, last_ts, lats]
+            cur_task_stats: dict[int, list[Any]] = {}
+            cur_unlinked_sec = 0.0
+            cur_unlinked_cmds = 0
+            cur_unlinked_reas = 0
+            prev_tids: list[int] = []
+
+            def _ensure_tstat(tid_i: int, ts_v: float) -> list[Any]:
+                slot = cur_task_stats.get(tid_i)
+                if slot is None:
+                    slot = [0, 0, 0, 0.0, ts_v, ts_v, []]
+                    cur_task_stats[tid_i] = slot
+                else:
+                    if ts_v < slot[4]:
+                        slot[4] = ts_v
+                    if ts_v > slot[5]:
+                        slot[5] = ts_v
+                return slot
 
             def _flush_run() -> None:
                 if cur_steps <= 0 or cur_start <= 0.0:
@@ -333,6 +351,10 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                         "cmdsPerMin": round(cur_cmds / max(1.0 / 60.0, eff_active / 60.0), 1) if cur_cmds > 0 else 0.0,
                         "bins": _build_run_activity_bins(cur_events, cur_start, run_end),
                         "hourWeights": _compute_run_hour_weights(cur_start, run_end),
+                        "unlinkedSec": round(cur_unlinked_sec, 1),
+                        "unlinkedCommands": cur_unlinked_cmds,
+                        "unlinkedReasoning": cur_unlinked_reas,
+                        "_taskStats": cur_task_stats,
                     }
                 )
 
@@ -345,6 +367,21 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                     continue
                 if ts <= 0.0:
                     continue
+
+                # Extract unencrypted `task_ids` (never touches `ciphertext`)
+                cur_tids: list[int] = []
+                rec_obj = _decode_json_blob(raw_rec)
+                if rec_obj and isinstance(rec_obj.get("task_ids"), list):
+                    seen_tid: set[int] = set()
+                    for raw_tid in rec_obj["task_ids"]:
+                        try:
+                            tid_i = int(raw_tid)
+                        except (TypeError, ValueError):
+                            continue
+                        if tid_i not in seen_tid:
+                            seen_tid.add(tid_i)
+                            cur_tids.append(tid_i)
+
                 if cur_steps == 0:
                     cur_start = ts
                     cur_prev = ts
@@ -354,6 +391,14 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                     if dt <= _RUN_GAP_SEC:
                         if dt > 0.0:
                             cur_active += dt
+                            tids_for_dt = cur_tids if cur_tids else prev_tids
+                            if tids_for_dt:
+                                share = dt / float(len(tids_for_dt))
+                                for tid_i in tids_for_dt:
+                                    slot = _ensure_tstat(tid_i, ts)
+                                    slot[3] += share
+                            else:
+                                cur_unlinked_sec += dt
                         cur_prev = ts
                     else:
                         _flush_run()
@@ -367,6 +412,11 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                         cur_lats = []
                         cur_events = []
                         last_cmd_ts = None
+                        cur_task_stats = {}
+                        cur_unlinked_sec = 0.0
+                        cur_unlinked_cmds = 0
+                        cur_unlinked_reas = 0
+                        prev_tids = []
 
                 step_lat: float | None = None
                 cur_steps += 1
@@ -385,30 +435,23 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
                         last_cmd_ts = None
                 cur_events.append((ts, str(kind_v or ""), step_lat))
 
-                # Link step counts & latency to unencrypted `task_ids` (never touches `ciphertext`)
-                rec_obj = _decode_json_blob(raw_rec)
-                if rec_obj and isinstance(rec_obj.get("task_ids"), list):
-                    for raw_tid in rec_obj["task_ids"]:
-                        try:
-                            tid_i = int(raw_tid)
-                        except (TypeError, ValueError):
-                            continue
-                        slot = task_step_stats.get(tid_i)
-                        if slot is None:
-                            slot = [0, 0, 0, ts, ts, []]
-                            task_step_stats[tid_i] = slot
+                if cur_tids:
+                    for tid_i in cur_tids:
+                        slot = _ensure_tstat(tid_i, ts)
                         if kind_v == "command":
                             slot[0] += 1
                         elif kind_v == "reasoning":
                             slot[1] += 1
                         elif kind_v == "command_result":
                             slot[2] += 1
-                        if ts < slot[3]:
-                            slot[3] = ts
-                        if ts > slot[4]:
-                            slot[4] = ts
                         if step_lat is not None:
-                            slot[5].append(step_lat)
+                            slot[6].append(step_lat)
+                else:
+                    if kind_v == "command":
+                        cur_unlinked_cmds += 1
+                    elif kind_v == "reasoning":
+                        cur_unlinked_reas += 1
+                prev_tids = cur_tids
             _flush_run()
     except sqlite3.Error:
         return {"runs": [], "tasks": []}
@@ -419,28 +462,74 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
             except Exception:
                 pass
 
-    # Enrich each task with its exact linked command/reasoning counts & duration fallback
-    for t in tasks_list:
-        slot = task_step_stats.get(t["id"])
-        if slot is not None:
-            t["commands"] = slot[0]
-            t["reasoning"] = slot[1]
-            t["results"] = slot[2]
-            if t["durSec"] <= 0.0 and slot[4] > slot[3]:
-                t["durSec"] = round(slot[4] - slot[3], 1)
-            lats_t = sorted(slot[5])
-            t["cmdP50"] = _percentile_sorted(lats_t, 0.50)
-        else:
-            t["commands"] = 0
-            t["reasoning"] = 0
-            t["results"] = 0
-            t["cmdP50"] = None
+    tasks_by_id = {t["id"]: t for t in tasks_list}
 
-    # Attach matching tasks to each continuous run
+    # Attach per-run task breakdowns (strictly scoped to this run's events + time range)
     for idx, run in enumerate(runs):
         r_s = run["startTs"] - 5.0
         r_e = run["endTs"] + 10.0
-        matched = [t for t in tasks_list if r_s <= t["startTs"] <= r_e or r_s <= t["endTs"] <= r_e]
+        tstats: dict[int, list[Any]] = run.pop("_taskStats", {})
+        cand_ids: set[int] = set(tstats.keys())
+        for t in tasks_list:
+            if r_s <= t["startTs"] <= r_e or r_s <= t["endTs"] <= r_e:
+                cand_ids.add(t["id"])
+
+        matched: list[dict[str, Any]] = []
+        for tid_i in sorted(cand_ids):
+            meta = tasks_by_id.get(tid_i)
+            slot = tstats.get(tid_i)
+            if meta is not None:
+                title_v = meta["title"]
+                hidden_v = bool(meta["hidden"])
+                state_v = meta["state"]
+                reason_v = meta["reason"]
+                meta_start = float(meta["startTs"])
+                meta_dur = float(meta["durSec"])
+            else:
+                title_v = f"Skydive 任务 #{tid_i}"
+                hidden_v = True
+                state_v = "done"
+                reason_v = ""
+                meta_start = 0.0
+                meta_dur = 0.0
+
+            if slot is not None:
+                excl_sec = round(float(slot[3]), 1)
+                cmds_t = int(slot[0])
+                reas_t = int(slot[1])
+                res_t = int(slot[2])
+                t_start = float(slot[4]) if slot[4] > 0 else meta_start
+                lats_t = sorted(slot[6])
+                p50_t = _percentile_sorted(lats_t, 0.50)
+                time_attr = True
+                dur_v = excl_sec
+            else:
+                cmds_t = 0
+                reas_t = 0
+                res_t = 0
+                t_start = meta_start
+                p50_t = None
+                time_attr = False
+                dur_v = meta_dur
+
+            matched.append(
+                {
+                    "id": tid_i,
+                    "title": title_v,
+                    "hidden": hidden_v,
+                    "state": state_v,
+                    "reason": reason_v,
+                    "startTs": t_start,
+                    "durSec": dur_v,
+                    "timeAttributed": time_attr,
+                    "commands": cmds_t,
+                    "reasoning": reas_t,
+                    "results": res_t,
+                    "cmdP50": p50_t,
+                }
+            )
+
+        matched.sort(key=lambda x: (x["startTs"] if x["startTs"] > 0 else 1e18, x["id"]))
         vis_titles = [t["title"] for t in matched if not t["hidden"] and not t["title"].startswith("Skydive 任务 #")]
         any_titles = [t["title"] for t in matched if not t["title"].startswith("Skydive 任务 #")]
         run["tasks"] = matched
@@ -565,21 +654,50 @@ def summarize_skydive_for_window(
         if eff_active <= 0.0:
             continue
         short_rng, full_start = _fmt_run_range(r_s, r_e, now_year)
-        vis_tasks = [t for t in (run.get("tasks") or ()) if not t.get("hidden")]
-        src_tasks = vis_tasks if vis_tasks else list(run.get("tasks") or ())[:30]
+        all_run_tasks = list(run.get("tasks") or ())
+        # Surface all primary tasks AND all substantive background (`hidden=True`) tasks (>= 5s or >= 3 cmds)
+        shown_tasks = [
+            t for t in all_run_tasks
+            if (not t.get("hidden")) or float(t.get("durSec") or 0.0) >= 5.0 or int(t.get("commands") or 0) >= 3
+        ]
+        if len(shown_tasks) > 40:
+            top_ids = {t["id"] for t in sorted(shown_tasks, key=lambda x: (-float(x.get("durSec") or 0.0), -int(x.get("commands") or 0)))[:40]}
+            shown_tasks = [t for t in shown_tasks if t["id"] in top_ids]
+        shown_ids = {t["id"] for t in shown_tasks}
+        omitted_sec = sum(
+            float(t.get("durSec") or 0.0)
+            for t in all_run_tasks
+            if t["id"] not in shown_ids and t.get("timeAttributed")
+        )
+        omitted_cmds = sum(
+            int(t.get("commands") or 0)
+            for t in all_run_tasks
+            if t["id"] not in shown_ids
+        )
+        omitted_reas = sum(
+            int(t.get("reasoning") or 0)
+            for t in all_run_tasks
+            if t["id"] not in shown_ids
+        )
+        unlinked_sec = round((float(run.get("unlinkedSec") or 0.0) + omitted_sec) * frac, 1)
+        unlinked_cmds = int(run.get("unlinkedCommands") or 0) + omitted_cmds
+        unlinked_reas = int(run.get("unlinkedReasoning") or 0) + omitted_reas
+
         tasks_in = [
             {
                 "id": t["id"],
                 "title": t["title"],
+                "hidden": bool(t.get("hidden", False)),
                 "state": t["state"],
                 "reason": t["reason"],
-                "durSec": t["durSec"],
+                "durSec": round(float(t["durSec"]) * frac, 1) if t.get("timeAttributed") else float(t["durSec"]),
+                "timeAttributed": bool(t.get("timeAttributed", False)),
                 "commands": int(t.get("commands") or 0),
                 "reasoning": int(t.get("reasoning") or 0),
                 "cmdP50": t.get("cmdP50"),
                 "time": time.strftime("%H:%M:%S", time.localtime(t["startTs"])) if t["startTs"] > 0 else "—",
             }
-            for t in src_tasks[:30]
+            for t in shown_tasks
         ]
 
         r_in = run_input_map.get(run["id"])
@@ -622,6 +740,9 @@ def summarize_skydive_for_window(
                 "cmdsPerMin": run.get("cmdsPerMin", 0.0),
                 "inputStats": r_in_scaled,
                 "bins": run.get("bins") or [],
+                "unlinkedSec": unlinked_sec,
+                "unlinkedCommands": unlinked_cmds,
+                "unlinkedReasoning": unlinked_reas,
                 "tasks": tasks_in,
             }
         )
@@ -723,19 +844,13 @@ def calibrate_skydive_burn_rate(
     }
 
 
-def estimate_skydive_quota_share(
-    summary: dict[str, Any] | None,
-    *,
-    codex_used_pct: float | None,
+def resolve_skydive_rate_context(
     plan_type: str = "",
     calibration: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Estimate Skydive's share of Codex's shared 7-day subscription quota pool."""
-    if not summary or float(summary.get("activeSec") or 0.0) <= 0.0:
-        return None
+) -> dict[str, Any]:
+    """Resolve effective weekly full-quota hours and `%/h` burn rate (calibrated or plan baseline)."""
     p_key = (plan_type or "").strip().lower().replace("-", "_").replace(" ", "_")
     base_weekly_h, plan_ref = _PLAN_WEEKLY_HOURS.get(p_key, (5.4, "Pro 100 (~5h/周)"))
-
     calibrated = bool(calibration and calibration.get("calibrated") and calibration.get("weeklyRefH"))
     if calibrated and calibration is not None:
         weekly_h = float(calibration["weeklyRefH"])
@@ -749,7 +864,68 @@ def estimate_skydive_quota_share(
         cal_wins = 0
         cal_sample_h = 0.0
         cal_sample_du = 0.0
+    return {
+        "weeklyRefH": weekly_h,
+        "ratePctPerH": rate_pct_h,
+        "calibrated": calibrated,
+        "planRef": plan_ref,
+        "calWinCount": cal_wins,
+        "calSampleH": cal_sample_h,
+        "calSampleDeltaPct": cal_sample_du,
+    }
 
+
+def annotate_skydive_quota_shares(
+    summary: dict[str, Any] | None,
+    *,
+    rate_ctx: dict[str, Any],
+    cycle_start_ts: float | None = None,
+    cap_scale: float = 1.0,
+) -> None:
+    """Attach conservative per-run & per-task 7-day quota share estimates in-place."""
+    if not summary:
+        return
+    weekly_h = max(0.25, float(rate_ctx.get("weeklyRefH") or 5.4))
+    rate_pct_h = float(rate_ctx.get("ratePctPerH") or round(100.0 / weekly_h, 1))
+    calibrated = bool(rate_ctx.get("calibrated"))
+    plan_ref = str(rate_ctx.get("planRef") or "Pro 100 (~5h/周)")
+    scale_clamped = max(0.0, min(1.0, float(cap_scale)))
+
+    for r in summary.get("runs") or ():
+        in_cur = bool(cycle_start_ts is not None and float(r.get("endTs") or 0.0) >= float(cycle_start_ts))
+        eff_scale = scale_clamped if in_cur else 1.0
+        run_h = float(r.get("activeSec") or 0.0) / 3600.0
+        r["quotaEstPct"] = round((run_h / weekly_h) * 100.0 * eff_scale, 1)
+        r["inCurrentCycle"] = in_cur
+        r["quotaRatePctPerH"] = rate_pct_h
+        r["quotaWeeklyRefH"] = weekly_h
+        r["quotaCalibrated"] = calibrated
+        r["quotaPlanRef"] = plan_ref
+
+        for tk in r.get("tasks") or ():
+            if tk.get("timeAttributed"):
+                tk_h = float(tk.get("durSec") or 0.0) / 3600.0
+                tk["quotaEstPct"] = round((tk_h / weekly_h) * 100.0 * eff_scale, 2)
+            else:
+                tk["quotaEstPct"] = None
+
+        unl_h = float(r.get("unlinkedSec") or 0.0) / 3600.0
+        r["unlinkedQuotaEstPct"] = round((unl_h / weekly_h) * 100.0 * eff_scale, 2)
+
+
+def estimate_skydive_quota_share(
+    summary: dict[str, Any] | None,
+    *,
+    codex_used_pct: float | None,
+    plan_type: str = "",
+    calibration: dict[str, Any] | None = None,
+    cycle_start_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Estimate Skydive's share of Codex's shared 7-day subscription quota pool."""
+    if not summary or float(summary.get("activeSec") or 0.0) <= 0.0:
+        return None
+    rc = resolve_skydive_rate_context(plan_type=plan_type, calibration=calibration)
+    weekly_h = float(rc["weeklyRefH"])
     active_h = float(summary["activeSec"]) / 3600.0
     raw_est = round((active_h / weekly_h) * 100.0, 1)
     if codex_used_pct is not None and codex_used_pct >= 0.0:
@@ -760,6 +936,7 @@ def estimate_skydive_quota_share(
         used_p = None
         sky_est = round(min(100.0, raw_est), 1)
         cdx_est = None
+    cap_scale = (sky_est / raw_est) if (raw_est > 0.0 and sky_est < raw_est) else 1.0
 
     compact_runs = [
         {
@@ -768,6 +945,7 @@ def estimate_skydive_quota_share(
             "activeSec": r["activeSec"],
             "taskCount": r["taskCount"],
             "commands": r["commands"],
+            "quotaEstPct": round(((float(r["activeSec"]) / 3600.0) / weekly_h) * 100.0 * cap_scale, 1),
         }
         for r in (summary.get("runs") or ())[:12]
     ]
@@ -779,12 +957,14 @@ def estimate_skydive_quota_share(
         "commands": summary["commands"],
         "inputStats": summary.get("inputStats"),
         "weeklyRefH": weekly_h,
-        "ratePctPerH": rate_pct_h,
-        "calibrated": calibrated,
-        "calWinCount": cal_wins,
-        "calSampleH": cal_sample_h,
-        "calSampleDeltaPct": cal_sample_du,
-        "planRef": plan_ref,
+        "ratePctPerH": rc["ratePctPerH"],
+        "calibrated": rc["calibrated"],
+        "calWinCount": rc["calWinCount"],
+        "calSampleH": rc["calSampleH"],
+        "calSampleDeltaPct": rc["calSampleDeltaPct"],
+        "planRef": rc["planRef"],
+        "cycleStartTs": round(float(cycle_start_ts), 3) if cycle_start_ts is not None else None,
+        "capScale": round(cap_scale, 4),
         "usedPct": used_p,
         "skydiveEstPct": sky_est,
         "codexEstPct": cdx_est,

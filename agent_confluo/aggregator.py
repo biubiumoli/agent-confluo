@@ -23,12 +23,14 @@ from zoneinfo import ZoneInfo
 from .cache import _META_DB_GEN, TelemetryStore
 from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
 from .parsers import (
+    annotate_skydive_quota_shares,
     build_codex_quota_column,
     calibrate_skydive_burn_rate,
     estimate_skydive_quota_share,
     load_cached_agy_quota,
     load_claude_statusline_quota,
     load_codex_historical_daily_tokens,
+    resolve_skydive_rate_context,
     summarize_skydive_for_window,
 )
 from .parsers.common import format_relative_age, parse_ts
@@ -1048,6 +1050,7 @@ def _build_quotas(
                         codex_used_pct=used_pct,
                         plan_type=str(rl.get("plan_type") or ""),
                         calibration=sky_cal,
+                        cycle_start_ts=q_start,
                     )
 
     cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
@@ -4291,6 +4294,28 @@ def _build_live_snapshot_attempt(
             now_ts=now,
         )
         if sky_win:
+            cdx_q_entry = next((q for q in quotas if q.get("platform") == "Codex"), None)
+            cdx_sky_q = cdx_q_entry.get("skydive") if isinstance(cdx_q_entry, dict) else None
+            if isinstance(cdx_sky_q, dict) and cdx_sky_q.get("weeklyRefH"):
+                sky_rate_ctx = {
+                    "weeklyRefH": cdx_sky_q["weeklyRefH"],
+                    "ratePctPerH": cdx_sky_q.get("ratePctPerH"),
+                    "calibrated": bool(cdx_sky_q.get("calibrated")),
+                    "planRef": cdx_sky_q.get("planRef") or "Pro 100 (~5h/周)",
+                }
+                sky_cycle_start = cdx_sky_q.get("cycleStartTs")
+                sky_cap_scale = float(cdx_sky_q.get("capScale") or 1.0)
+            else:
+                plan_hint = str(cdx_q_entry.get("plan") or "") if isinstance(cdx_q_entry, dict) else ""
+                sky_rate_ctx = resolve_skydive_rate_context(plan_type=plan_hint)
+                sky_cycle_start = None
+                sky_cap_scale = 1.0
+            annotate_skydive_quota_shares(
+                sky_win,
+                rate_ctx=sky_rate_ctx,
+                cycle_start_ts=sky_cycle_start,
+                cap_scale=sky_cap_scale,
+            )
             sky_card_summary = {
                 "activeSec": sky_win["activeSec"],
                 "activeHours": sky_win["activeHours"],
@@ -4306,6 +4331,7 @@ def _build_live_snapshot_attempt(
                         "activeSec": r["activeSec"],
                         "taskCount": r["taskCount"],
                         "commands": r["commands"],
+                        "quotaEstPct": r.get("quotaEstPct"),
                     }
                     for r in sky_win["runs"][:8]
                 ],
@@ -4372,6 +4398,16 @@ def _build_live_snapshot_attempt(
                                 "cmdsPerMin": r.get("cmdsPerMin", 0.0),
                                 "inputStats": r.get("inputStats"),
                                 "bins": r.get("bins") or [],
+                                "quotaEstPct": r.get("quotaEstPct"),
+                                "inCurrentCycle": bool(r.get("inCurrentCycle", False)),
+                                "quotaRatePctPerH": r.get("quotaRatePctPerH"),
+                                "quotaWeeklyRefH": r.get("quotaWeeklyRefH"),
+                                "quotaCalibrated": bool(r.get("quotaCalibrated", False)),
+                                "quotaPlanRef": r.get("quotaPlanRef") or "",
+                                "unlinkedSec": r.get("unlinkedSec", 0.0),
+                                "unlinkedCommands": r.get("unlinkedCommands", 0),
+                                "unlinkedReasoning": r.get("unlinkedReasoning", 0),
+                                "unlinkedQuotaEstPct": r.get("unlinkedQuotaEstPct", 0.0),
                                 "tasks": r["tasks"],
                             },
                             "gapBins": [],

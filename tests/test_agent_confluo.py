@@ -3574,18 +3574,32 @@ class TestParsersAndReconciliation(unittest.TestCase):
                     128,
                 ),
             )
-            # 121 steps every 60s (= 7200s exact span): command at ts_k, command_result at ts_k+0.40, reasoning at ts_k+10
+            # Substantive hidden background task (T3) running concurrently with T1 during the 2nd hour
+            scon.execute(
+                "INSERT INTO tasks VALUES (?, ?, ?)",
+                (
+                    3,
+                    json.dumps({
+                        "id": 3, "title": "Background Verification Task", "state": "done", "reason": "success",
+                        "hidden": True, "created": r1_s + 3600.0, "activated": r1_s + 3600.0, "deactivated": r1_s + 7200.0,
+                    }).encode("utf-8"),
+                    128,
+                ),
+            )
+            # 121 steps every 60s (= 7200s exact span): first hour T1 only, second hour concurrent [1, 3]
             rec_t1 = json.dumps({"task_ids": [1], "ciphertext": "opaque"}).encode("utf-8")
+            rec_t13 = json.dumps({"task_ids": [1, 3], "ciphertext": "opaque"}).encode("utf-8")
             idx_i = 0
             for k in range(121):
                 ts_k = r1_s + k * 60.0
+                rec_cur = rec_t13 if k >= 60 else rec_t1
                 if k < 120:
-                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/c{idx_i}", "command", ts_k, ts_k + 86400, 1, rec_t1))
-                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/r{idx_i}", "command_result", ts_k + 0.40, ts_k + 86400, 1, rec_t1))
-                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/t{idx_i}", "reasoning", ts_k + 10.0, ts_k + 86400, 1, rec_t1))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/c{idx_i}", "command", ts_k, ts_k + 86400, 1, rec_cur))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/r{idx_i}", "command_result", ts_k + 0.40, ts_k + 86400, 1, rec_cur))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/t{idx_i}", "reasoning", ts_k + 10.0, ts_k + 86400, 1, rec_cur))
                     idx_i += 1
                 else:
-                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/end", "reasoning", ts_k, ts_k + 86400, 1, rec_t1))
+                    scon.execute("INSERT INTO history_items VALUES (?, ?, ?, ?, ?, ?)", (f"r1/end", "reasoning", ts_k, ts_k + 86400, 1, rec_cur))
 
             # Run 2 (0.25h = 900s inside mixed window)
             r2_s = t1 + 100.0
@@ -3651,27 +3665,47 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertAlmostEqual(sq["activeHours"], 2.25, delta=0.02)
             self.assertAlmostEqual(sq["skydiveEstPct"], 45.0, delta=0.3)
             self.assertAlmostEqual(sq["codexEstPct"], 35.0, delta=0.3)
+            # Per-run quotaEstPct in quota runs sums cleanly to skydiveEstPct (40.0% + 5.0% = 45.0%)
+            self.assertAlmostEqual(sum(r["quotaEstPct"] for r in sq["runs"]), 45.0, delta=0.3)
             self.assertIsNotNone(sq["inputStats"])
             self.assertEqual(sq["inputStats"]["clicks"], 420)
             self.assertEqual(sq["inputStats"]["keyPresses"], 1850)
             self.assertAlmostEqual(sq["inputStats"]["meters"], 42.5, delta=0.1)
 
-            # 2. Codex platform card carries desktop input stats
+            # 2. Codex platform card carries desktop input stats + per-run quotaEstPct
             cdx_h = [h for h in snap["harnesses"] if h["id"] == "Codex"][0]
             self.assertEqual(cdx_h["skydive"]["inputStats"]["keyPresses"], 1850)
+            self.assertAlmostEqual(sum(r["quotaEstPct"] for r in cdx_h["skydive"]["runs"]), 45.0, delta=0.3)
 
-            # 3. Expanded Skydive session carries per-task commands/reasoning/cmdP50, per-run latency, inputStats & activity bins
+            # 3. Expanded Skydive session: conservative dt/k time & quota conservation across concurrent T1 + hidden T3!
             sky_by_title = {s["title"]: s for s in snap["sessions"] if s.get("isSkydive")}
             self.assertIn("Desktop Calibration Task", sky_by_title)
             r1 = sky_by_title["Desktop Calibration Task"]["skydive"]
+            self.assertAlmostEqual(r1["quotaEstPct"], 40.0, delta=0.3)
+            self.assertTrue(r1["inCurrentCycle"])
+            self.assertTrue(r1["quotaCalibrated"])
             self.assertAlmostEqual(r1["cmdP50"], 0.4, delta=0.02)
             self.assertAlmostEqual(r1["cmdP95"], 0.4, delta=0.02)
             self.assertGreater(r1["cmdsPerMin"], 0.5)
             self.assertGreaterEqual(len(r1["bins"]), 2)
             self.assertEqual(r1["inputStats"]["clicks"], 420)
-            self.assertEqual(r1["tasks"][0]["commands"], 120)
-            self.assertEqual(r1["tasks"][0]["reasoning"], 121)
-            self.assertAlmostEqual(r1["tasks"][0]["cmdP50"], 0.4, delta=0.02)
+            t_by_id = {tk["id"]: tk for tk in r1["tasks"]}
+            self.assertIn(1, t_by_id)
+            self.assertIn(3, t_by_id)
+            self.assertTrue(t_by_id[3]["hidden"])
+            self.assertEqual(t_by_id[1]["commands"], 120)
+            self.assertEqual(t_by_id[1]["reasoning"], 121)
+            self.assertAlmostEqual(t_by_id[1]["cmdP50"], 0.4, delta=0.02)
+            # First hour exclusive to T1 (3600s -> 20%), second hour split 50/50 between T1 & T3 (+1800s -> +10% each)
+            self.assertAlmostEqual(t_by_id[1]["durSec"], 5400.0, delta=60.0)
+            self.assertAlmostEqual(t_by_id[3]["durSec"], 1800.0, delta=60.0)
+            self.assertAlmostEqual(t_by_id[1]["quotaEstPct"], 30.0, delta=0.5)
+            self.assertAlmostEqual(t_by_id[3]["quotaEstPct"], 10.0, delta=0.5)
+            # Exact conservation: sum(task durSec) + unlinkedSec == run activeSec, sum(task quota) + unlinked == run quota
+            tot_t_sec = sum(tk["durSec"] for tk in r1["tasks"]) + r1["unlinkedSec"]
+            tot_t_pct = sum(tk["quotaEstPct"] for tk in r1["tasks"]) + r1["unlinkedQuotaEstPct"]
+            self.assertAlmostEqual(tot_t_sec, r1["activeSec"], delta=0.5)
+            self.assertAlmostEqual(tot_t_pct, r1["quotaEstPct"], delta=0.2)
 
 
 if __name__ == "__main__":
