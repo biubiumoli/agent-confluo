@@ -23,7 +23,12 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
-from .aggregator import build_live_snapshot, get_session_all_turns
+from .aggregator import (
+    build_live_snapshot,
+    get_archive_month_sessions,
+    get_session_all_turns,
+    list_archive_months,
+)
 try:
     from .aggregator import snapshot_cache_slot as _aggregator_snapshot_cache_slot
 except ImportError:
@@ -36,7 +41,7 @@ from .otlp_receiver import (
     decode_otlp_body,
     extract_claude_otlp_timing_records,
 )
-from .parsers import sync_agy_quota
+from .parsers import sync_agy_quota, sync_codex_quota
 from .parsers.common import is_safe_regular_file
 from .themes import default_themes_dir, load_external_themes, read_theme_asset
 from .updater import check_for_updates, default_update_cache_path, load_cached_update_status
@@ -887,6 +892,39 @@ class ConfluoContext:
                 if ev is not None:
                     ev.set()
 
+    def get_archive_months_bytes(self) -> bytes:
+        if self.demo or self.store is None:
+            return json.dumps({"ok": True, "months": []}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        months = list_archive_months(self.store)
+        return json.dumps({"ok": True, "months": months}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def get_archive_month_bytes(
+        self,
+        month: str,
+        *,
+        pf: str = "all",
+        client: str = "all",
+        q: str = "",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[bytes, bool]:
+        if self.demo or self.store is None:
+            payload = {"ok": True, "month": month, "total": 0, "page": 1, "pageSize": page_size, "summary": {"sessions": 0, "calls": 0, "totTokM": 0.0, "costUsd": 0.0}, "sessions": []}
+            return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), True
+        data = get_archive_month_sessions(
+            self.store,
+            month,
+            pf=pf,
+            client=client,
+            q=q,
+            page=page,
+            page_size=page_size,
+            include_titles=True,
+            paginate=True,
+        )
+        ok = bool(data.get("ok"))
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"), ok
+
     def _get_update_cache_path(self) -> Path:
         if self.store is not None:
             return self.store.cache_dir / "update_cache.json"
@@ -934,17 +972,29 @@ class ConfluoContext:
         min_cooldown_sec: int | None = None,
     ) -> dict[str, Any]:
         if self.demo or self.store is None:
-            return {"status": "demo_synced", "synced": True, "syncedTs": time.time()}
+            return {"status": "demo_synced", "synced": True, "refreshed": True, "syncedTs": time.time()}
         if policy == "manual" and not force:
-            return {"status": "skipped_manual", "synced": False, "syncedTs": 0.0}
+            return {"status": "skipped_manual", "synced": False, "refreshed": False, "syncedTs": 0.0}
         cooldown = min_cooldown_sec if min_cooldown_sec is not None else (600 if policy == "active10m" else 900)
+        installed, _ = self.store.get_source_summary()
         with self._quota_lock:
-            cols, ts, note = sync_agy_quota(
+            cols, agy_ts, agy_note = sync_agy_quota(
                 self.store.quota_cache_path,
                 force=force,
                 min_cooldown_sec=cooldown,
             )
-            did_refresh = note == "synced"
+            cdx_ts = 0.0
+            cdx_note = "not_installed"
+            if installed.get("Codex"):
+                jsonl_rl, jsonl_ts = self.store.get_latest_codex_rate_limits()
+                _, cdx_ts, cdx_note = sync_codex_quota(
+                    self.store.quota_cache_path,
+                    force=force,
+                    min_cooldown_sec=cooldown,
+                    local_jsonl_ts=jsonl_ts,
+                    local_jsonl_rl=jsonl_rl,
+                )
+            did_refresh = (agy_note == "synced") or (cdx_note == "synced")
             if did_refresh:
                 self._quota_rev += 1
         if did_refresh:
@@ -952,13 +1002,29 @@ class ConfluoContext:
                 self.store.sync()
             with self._cache_lock:
                 self._snap_cache.clear()
-        synced_ok = note in ("synced", "cached", "cooldown_15s")
+        agy_ok = agy_note in ("synced", "cached", "cooldown_15s")
+        cdx_ok = cdx_note in ("synced", "cached", "cooldown_15s", "local_fresh")
+        synced_ok = agy_ok or cdx_ok
+        if did_refresh:
+            status = "synced"
+        elif agy_ok:
+            status = agy_note
+        elif cdx_ok:
+            status = cdx_note
+        elif installed.get("Antigravity") or not installed.get("Codex"):
+            status = agy_note
+        else:
+            status = cdx_note
         return {
-            "status": note,
+            "status": status,
             "synced": synced_ok,
             "refreshed": did_refresh,
-            "agyMissing": note == "agy_not_found",
-            "syncedTs": ts,
+            "agyMissing": agy_note == "agy_not_found",
+            "agyStatus": agy_note,
+            "codexStatus": cdx_note,
+            "codexSynced": cdx_note == "synced",
+            "codexMissing": cdx_note == "codex_not_found",
+            "syncedTs": max(agy_ts, cdx_ts),
             "agyPools": len(cols),
         }
 
@@ -1385,6 +1451,46 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         )
                     else:
                         self._send_bytes(body, "application/json; charset=utf-8", vary="Accept-Encoding")
+                    return
+
+                if path == "/api/sessions/archive":
+                    month_arg = (qs.get("month") or [""])[0].strip()
+                    list_arg = (qs.get("list") or [""])[0].strip().lower()
+                    with ctx.interactive_request():
+                        if not month_arg or list_arg in ("1", "true", "yes"):
+                            body = ctx.get_archive_months_bytes()
+                            ok_arch = True
+                        else:
+                            pf_arg = (qs.get("pf") or ["all"])[0]
+                            cl_arg = (qs.get("client") or ["all"])[0]
+                            q_arg = (qs.get("q") or [""])[0]
+                            try:
+                                pg_arg = int((qs.get("page") or ["1"])[0])
+                            except ValueError:
+                                pg_arg = 1
+                            try:
+                                ps_arg = int((qs.get("page_size") or ["20"])[0])
+                            except ValueError:
+                                ps_arg = 20
+                            body, ok_arch = ctx.get_archive_month_bytes(
+                                month_arg,
+                                pf=pf_arg,
+                                client=cl_arg,
+                                q=q_arg,
+                                page=pg_arg,
+                                page_size=ps_arg,
+                            )
+                    status_code = HTTPStatus.OK if ok_arch else HTTPStatus.BAD_REQUEST
+                    if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                        self._send_bytes(
+                            gzip.compress(body, compresslevel=5, mtime=0),
+                            "application/json; charset=utf-8",
+                            status=status_code,
+                            content_encoding="gzip",
+                            vary="Accept-Encoding",
+                        )
+                    else:
+                        self._send_bytes(body, "application/json; charset=utf-8", status=status_code, vary="Accept-Encoding")
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)

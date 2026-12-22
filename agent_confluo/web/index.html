@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-title" content="Agent Confluo" />
   <title>Agent Confluo · 多平台 Agent 本地用量与日志分析看板</title>
   <style>
-    #m-tip.hidden, #quota-strip.hidden, #live-refresh-btn.hidden, #ui-reload-btn.hidden { display: none !important; }
+    #m-tip.hidden, #quota-strip.hidden, #live-refresh-btn.hidden, #ui-reload-btn.hidden, #theme-row.hidden { display: none !important; }
     #app.is-range-loading #verdict-bar,
     #app.is-range-loading #overview-card,
     #app.is-range-loading #plat-card,
@@ -90,6 +90,35 @@
       font-weight: 600;
       box-shadow: var(--pill-sh);
     }
+    #app .hdr-sys {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid var(--edge);
+      background: color-mix(in srgb, var(--pill-bg) 68%, transparent);
+      color: var(--ink2);
+    }
+    #app .hdr-sys:hover {
+      border-color: var(--edge-strong);
+      color: var(--ink);
+    }
+    #app .hdr-sys.is-open {
+      background: var(--pill-act);
+      border-color: var(--edge-strong);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: var(--pill-sh);
+    }
+    #app .hdr-sep {
+      width: 1px;
+      height: 15px;
+      background: var(--edge-strong);
+      opacity: 0.6;
+      flex-shrink: 0;
+    }
 
     /* Single-line smooth horizontal scroll strip for theme bar (razor-thin 2px scrollbar on WebKit/Chromium) */
     #app .theme-scroll {
@@ -107,9 +136,6 @@
         scrollbar-color: var(--scroll-thumb) transparent;
       }
     }
-    @media (min-width: 768px) {
-      #alpha-wrap { margin-left: auto; }
-    }
     #mod-chip:empty { display: none; }
     #app .theme-scroll::-webkit-scrollbar { height: 2px; }
     #app .theme-scroll::-webkit-scrollbar-track { background: transparent; }
@@ -123,7 +149,9 @@
     @media (max-width: 767px) {
       #top-hdr { position: relative !important; }
       #top-hdr > div { padding: 8px 10px !important; gap: 6px !important; }
-      #top-hdr > div > div:last-child { flex-wrap: wrap; row-gap: 6px; width: 100%; }
+      #hdr-row-top, #hdr-row-filter { row-gap: 6px; }
+      #app .hdr-sep { display: none !important; }
+      #theme-row { flex-wrap: wrap; row-gap: 6px; width: 100%; }
       #app .theme-scroll { max-width: calc(100vw - 24px) !important; flex: 0 0 100%; width: 100%; order: 4; }
       #app main { padding-left: 10px !important; padding-right: 10px !important; }
       #scope-divider { gap: 6px !important; }
@@ -404,6 +432,12 @@
       font-size: 10px; font-weight: 600; line-height: 1;
       background: color-mix(in srgb, var(--r) 16%, transparent); color: var(--r-tx);
       border: 1px solid color-mix(in srgb, var(--r) 32%, transparent);
+    }
+    #app .q-stale-badge {
+      display: inline-flex; align-items: center; padding: 0 5px; height: 15px; border-radius: 4px;
+      font-size: 10px; font-weight: 600; line-height: 1;
+      background: color-mix(in srgb, var(--w) 16%, transparent); color: var(--w-tx);
+      border: 1px solid color-mix(in srgb, var(--w) 34%, transparent);
     }
     #app .sky-kpi-grid {
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
@@ -1505,45 +1539,79 @@
   <div id="ambient-back-art" aria-hidden="true"></div>
   <div id="ambient-interactive" class="fixed inset-0 pointer-events-none z-20 overflow-hidden"></div>
 
-  <!-- UNIFIED TOP BAR -->
+  <!-- UNIFIED TOP BAR (B2: 2-row utility/filter separation + collapsible 3rd theme strip) -->
   <header id="top-hdr" class="sticky top-0 z-30 backdrop-blur-md">
-    <div class="max-w-[1320px] mx-auto px-4 sm:px-5 py-2 flex flex-col gap-2 relative">
-      <div class="w-full flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2 min-w-0">
-          <div class="flex items-center gap-1.5 mr-1">
-            <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M4.2 15.8L11.0 9.0C12.7 7.3 15.4 7.3 17.1 9.0L19.8 11.7" stroke="var(--c)" stroke-width="2.8" stroke-linecap="round"/>
-              <path d="M4.2 8.6L7.9 12.3" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round"/>
-              <path d="M12.5 16.9C14.2 18.6 16.9 18.6 18.6 16.9L19.8 15.7" stroke="var(--g)" stroke-width="2.8" stroke-linecap="round"/>
-              <path d="M9.6 14.0L12.5 16.9" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
-            </svg>
-            <span class="l1 tracking-tight">Agent Confluo</span>
-            <button id="open-update" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;background:var(--pill-bg);color:var(--ink3);"></button>
-          </div>
-
-          <div class="pill-grp">
-            <button data-rng="1h" class="rng-b pill-b">近 1 小时</button>
-            <button data-rng="today" class="rng-b pill-b">今日</button>
-            <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
-            <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
-            <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
-          </div>
-
-          <div id="pf-bar" class="pill-grp"></div>
-          <div id="client-bar" class="pill-grp"></div>
-          <span id="mod-chip"></span>
+    <div class="max-w-[1320px] mx-auto px-4 sm:px-5 py-2 flex flex-col gap-1.5 relative">
+      <!-- ROW 1: Brand + Unified Global System & Preference Controls -->
+      <div id="hdr-row-top" class="w-full flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5 shrink-0">
+          <svg class="w-[18px] h-[18px] shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4.2 15.8L11.0 9.0C12.7 7.3 15.4 7.3 17.1 9.0L19.8 11.7" stroke="var(--c)" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M4.2 8.6L7.9 12.3" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M12.5 16.9C14.2 18.6 16.9 18.6 18.6 16.9L19.8 15.7" stroke="var(--g)" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M9.6 14.0L12.5 16.9" stroke="var(--a)" stroke-width="2.8" stroke-linecap="round" opacity="0.92"/>
+          </svg>
+          <span class="l1 tracking-tight">Agent Confluo</span>
+          <button id="open-update" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;background:var(--pill-bg);color:var(--ink3);"></button>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <button id="open-sources" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E6%9C%AC%E6%9C%BA%E6%95%B0%E6%8D%AE%E6%BA%90%E8%87%AA%E5%8A%A8%E6%8E%A2%E6%B5%8B%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%9F%A5%E7%9C%8B%E6%88%96%E6%A8%A1%E6%8B%9F%E5%B7%B2%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%EF%BC%8C%E6%9C%AA%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%E5%9C%A8%E4%B8%BB%E7%9C%8B%E6%9D%BF%E8%87%AA%E5%8A%A8%E9%9A%90%E8%97%8F%E3%80%82%3C%2Fdiv%3E"></button>
-          <button id="open-metrics" class="pill-b q-tip-host" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E5%85%A8%E6%8C%87%E6%A0%87%E5%8F%A3%E5%BE%84%E4%B8%8E%E7%AE%97%E6%B3%95%E8%AF%B4%E6%98%8E%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80%E5%BC%B9%E7%AA%97%E5%8D%A1%E7%89%87%EF%BC%8C%E6%B8%85%E6%99%B0%E6%9F%A5%E7%9C%8B%E6%AF%8F%E4%B8%AA%E6%8C%87%E6%A0%87%E6%98%AF%E5%8E%9F%E7%9B%98%E5%AE%9E%E6%B5%8B%E3%80%81%E5%85%AC%E5%BC%8F%E8%AE%A1%E7%AE%97%E8%BF%98%E6%98%AF%E5%9B%9E%E5%BD%92%E4%BC%B0%E7%AE%97%EF%BC%88%E5%90%AB%E5%AE%9E%E6%97%B6%E6%8B%9F%E5%90%88%E5%8F%82%E6%95%B0%EF%BC%89%E3%80%82%3C%2Fdiv%3E">ⓘ 指标口径</button>
-          <button id="ui-reload-btn" type="button" class="pill-b q-tip-host hidden" style="background:var(--pill-act);color:var(--c-tx);border:1px solid var(--c);"></button>
-          <button id="live-refresh-btn" class="pill-b q-tip-host hidden" style="background:var(--pill-bg);"></button>
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+          <button id="open-sources" class="pill-b hdr-sys q-tip-host" data-tip="%3Cstrong%3E%E6%9C%AC%E6%9C%BA%E6%95%B0%E6%8D%AE%E6%BA%90%E8%87%AA%E5%8A%A8%E6%8E%A2%E6%B5%8B%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%9F%A5%E7%9C%8B%E6%88%96%E6%A8%A1%E6%8B%9F%E5%B7%B2%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%EF%BC%8C%E6%9C%AA%E5%AE%89%E8%A3%85%E5%B9%B3%E5%8F%B0%E5%9C%A8%E4%B8%BB%E7%9C%8B%E6%9D%BF%E8%87%AA%E5%8A%A8%E9%9A%90%E8%97%8F%E3%80%82%3C%2Fdiv%3E"></button>
+          <button id="open-metrics" class="pill-b hdr-sys q-tip-host" data-tip="%3Cstrong%3E%E5%85%A8%E6%8C%87%E6%A0%87%E5%8F%A3%E5%BE%84%E4%B8%8E%E7%AE%97%E6%B3%95%E8%AF%B4%E6%98%8E%3C%2Fstrong%3E%3Cdiv%3E%E7%82%B9%E5%87%BB%E6%89%93%E5%BC%80%E5%BC%B9%E7%AA%97%E5%8D%A1%E7%89%87%EF%BC%8C%E6%B8%85%E6%99%B0%E6%9F%A5%E7%9C%8B%E6%AF%8F%E4%B8%AA%E6%8C%87%E6%A0%87%E6%98%AF%E5%8E%9F%E7%9B%98%E5%AE%9E%E6%B5%8B%E3%80%81%E5%85%AC%E5%BC%8F%E8%AE%A1%E7%AE%97%E8%BF%98%E6%98%AF%E5%9B%9E%E5%BD%92%E4%BC%B0%E7%AE%97%EF%BC%88%E5%90%AB%E5%AE%9E%E6%97%B6%E6%8B%9F%E5%90%88%E5%8F%82%E6%95%B0%EF%BC%89%E3%80%82%3C%2Fdiv%3E">ⓘ 指标口径</button>
+          <button id="theme-bar-toggle" type="button" class="pill-b hdr-sys q-tip-host" aria-expanded="false" aria-controls="theme-row"></button>
+          <div id="alpha-wrap" class="relative shrink-0">
+            <button id="alpha-btn" class="pill-b hdr-sys q-tip-host" data-tip="%3Cstrong%3E%E5%8D%A1%E7%89%87%E9%80%8F%E6%98%8E%E5%BA%A6%E4%B8%8E%E8%83%8C%E6%99%AF%E9%80%82%E9%85%8D%3C%2Fstrong%3E%3Cdiv%3E%E6%94%AF%E6%8C%81%200%25%20%E5%AE%9E%E5%BA%95%E8%87%B3%20100%25%20%E5%85%A8%E9%80%8F%E6%98%8E%EF%BC%88%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E6%96%87%E5%AD%97%E6%B8%85%E6%99%B0%E6%8A%A4%E7%9C%BC%E6%8F%8F%E6%99%95%EF%BC%89%E5%8F%8A%E8%83%8C%E6%99%AF%E6%AF%94%E4%BE%8B%E5%88%87%E6%8D%A2%E3%80%82%3C%2Fdiv%3E">
+              <span style="font-size:11px;line-height:1">◐</span><span id="alpha-lbl" class="num">透14%</span>
+            </button>
+            <div id="alpha-pop">
+              <div class="flex items-center justify-between mb-1.5">
+                <span id="alpha-title" class="l4 font-semibold" style="color:var(--ink)">卡片透明度</span>
+                <span id="alpha-readout" class="l5 num" style="color:var(--c-tx)">14% · 柔和</span>
+              </div>
+              <input id="alpha-range" type="range" min="0" max="100" step="1" value="14" />
+              <div class="flex items-center justify-between gap-1 mt-2">
+                <button type="button" data-tr="0" class="alpha-preset">实底 0%</button>
+                <button type="button" data-tr="14" class="alpha-preset">柔和 14%</button>
+                <button type="button" data-tr="38" class="alpha-preset">通透 38%</button>
+                <button type="button" data-tr="72" class="alpha-preset">轻纱 72%</button>
+                <button type="button" data-tr="100" class="alpha-preset">全透</button>
+              </div>
+              <div class="mt-2.5 pt-2 flex items-center justify-between gap-2" style="border-top:1px solid var(--edge)">
+                <span id="bgfit-title" class="l5" style="color:var(--ink2)">背景适配</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" data-bgfit="cover" class="alpha-preset bgfit-b active">铺满视口</button>
+                  <button type="button" data-bgfit="contain" class="alpha-preset bgfit-b">原比例完整</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="pill-grp shrink-0" id="lang-bar" title="Switch language / 切换语言">
+            <button type="button" data-lang="zh" class="lang-b pill-b">中</button>
+            <button type="button" data-lang="en" class="lang-b pill-b">EN</button>
+          </div>
+          <button id="ui-reload-btn" type="button" class="pill-b hdr-sys q-tip-host hidden" style="background:var(--pill-act);color:var(--c-tx);border-color:var(--c);"></button>
+          <button id="live-refresh-btn" class="pill-b hdr-sys q-tip-host hidden"></button>
         </div>
       </div>
 
-      <!-- 4-GROUP THEME SWITCHER + CARD OPACITY CONTROL: DAY (5) | NIGHT (7) | ART (8+) | CHINESE (8) | OPACITY -->
-      <div class="w-full flex items-center gap-1.5 min-w-0 max-w-full">
+      <!-- ROW 2: Dedicated High-Frequency Data Filters (Zero Layout Shift) -->
+      <div id="hdr-row-filter" class="w-full flex flex-wrap items-center gap-2 min-w-0">
+        <div class="pill-grp">
+          <button data-rng="1h" class="rng-b pill-b">近 1 小时</button>
+          <button data-rng="today" class="rng-b pill-b">今日</button>
+          <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
+          <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
+          <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
+        </div>
+        <span class="hdr-sep" aria-hidden="true"></span>
+        <div id="pf-bar" class="pill-grp"></div>
+        <span id="client-sep" class="hdr-sep" aria-hidden="true"></span>
+        <div id="client-bar" class="pill-grp"></div>
+        <span id="mod-chip"></span>
+      </div>
+
+      <!-- ROW 3 (COLLAPSIBLE): 4-GROUP THEME SWITCHER — DAY (5) | NIGHT (7) | ART (8+) | CHINESE (8) -->
+      <div id="theme-row" class="w-full flex items-center gap-1.5 min-w-0 max-w-full hidden">
         <div class="pill-grp shrink-0">
           <button data-tgrp="day" class="tg-b pill-b">☀ 日间</button>
           <button data-tgrp="night" class="tg-b pill-b">☾ 暗夜</button>
@@ -1551,36 +1619,6 @@
           <button data-tgrp="cn" class="tg-b pill-b">🏮 国风</button>
         </div>
         <div id="theme-bar" class="pill-grp theme-scroll"></div>
-        <div id="alpha-wrap" class="relative shrink-0">
-          <button id="alpha-btn" class="pill-b q-tip-host flex items-center gap-1" style="background:var(--pill-bg);" data-tip="%3Cstrong%3E%E5%8D%A1%E7%89%87%E9%80%8F%E6%98%8E%E5%BA%A6%E4%B8%8E%E8%83%8C%E6%99%AF%E9%80%82%E9%85%8D%3C%2Fstrong%3E%3Cdiv%3E%E6%94%AF%E6%8C%81%200%25%20%E5%AE%9E%E5%BA%95%E8%87%B3%20100%25%20%E5%85%A8%E9%80%8F%E6%98%8E%EF%BC%88%E8%87%AA%E5%8A%A8%E5%BC%80%E5%90%AF%E6%96%87%E5%AD%97%E6%B8%85%E6%99%B0%E6%8A%A4%E7%9C%BC%E6%8F%8F%E6%99%95%EF%BC%89%E5%8F%8A%E8%83%8C%E6%99%AF%E6%AF%94%E4%BE%8B%E5%88%87%E6%8D%A2%E3%80%82%3C%2Fdiv%3E">
-            <span style="font-size:11px;line-height:1">◐</span><span id="alpha-lbl" class="num">透14%</span>
-          </button>
-          <div id="alpha-pop">
-            <div class="flex items-center justify-between mb-1.5">
-              <span id="alpha-title" class="l4 font-semibold" style="color:var(--ink)">卡片透明度</span>
-              <span id="alpha-readout" class="l5 num" style="color:var(--c-tx)">14% · 柔和</span>
-            </div>
-            <input id="alpha-range" type="range" min="0" max="100" step="1" value="14" />
-            <div class="flex items-center justify-between gap-1 mt-2">
-              <button type="button" data-tr="0" class="alpha-preset">实底 0%</button>
-              <button type="button" data-tr="14" class="alpha-preset">柔和 14%</button>
-              <button type="button" data-tr="38" class="alpha-preset">通透 38%</button>
-              <button type="button" data-tr="72" class="alpha-preset">轻纱 72%</button>
-              <button type="button" data-tr="100" class="alpha-preset">全透</button>
-            </div>
-            <div class="mt-2.5 pt-2 flex items-center justify-between gap-2" style="border-top:1px solid var(--edge)">
-              <span id="bgfit-title" class="l5" style="color:var(--ink2)">背景适配</span>
-              <div class="flex items-center gap-1">
-                <button type="button" data-bgfit="cover" class="alpha-preset bgfit-b active">铺满视口</button>
-                <button type="button" data-bgfit="contain" class="alpha-preset bgfit-b">原比例完整</button>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="pill-grp shrink-0" id="lang-bar" title="Switch language / 切换语言">
-          <button type="button" data-lang="zh" class="lang-b pill-b">中</button>
-          <button type="button" data-lang="en" class="lang-b pill-b">EN</button>
-        </div>
       </div>
     </div>
     <!-- HANGING STARLIGHT FILAMENTS FOR A3 (ZERO LAYOUT HEIGHT, DRAPED GRACEFULLY FROM HEADER!) -->
@@ -1789,11 +1827,13 @@
 
     <!-- ROW 5: SINGLE SESSIONS -->
     <section id="sess-card" class="card p-3 space-y-1.5 relative">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 shrink-0">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <h2 id="sess-heading" class="l3">单会话明细</h2>
           <span class="q-badge" data-q="sess">?</span>
           <span id="sess-count" class="p-lbl px-1.5 py-0.5 rounded" style="background:var(--pill-bg)"></span>
+          <button id="sess-batch-toggle" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;border:1px solid var(--edge);background:var(--pill-bg);color:var(--ink2);"></button>
+          <button id="open-archive-btn" type="button" class="pill-b q-tip-host" style="padding:1.5px 7px;font-size:11px;border:1px solid var(--edge);background:var(--pill-bg);color:var(--ink2);">🗂 历史归档</button>
         </div>
         <div id="sess-mid-slot" class="art-mid-slot mid-xl"></div>
         <span id="sess-hint" class="l5 shrink-0">点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）</span>
@@ -2659,9 +2699,13 @@ const initLangRaw = (() => {
   const nav = (navigator.language || navigator.userLanguage || 'en').toLowerCase();
   return nav.startsWith('zh') ? 'zh' : 'en';
 })();
+const savedThemeBarOpenRaw = (() => {
+  try { return localStorage.getItem('confluo_theme_bar_open') === '1'; } catch(_) {}
+  return false;
+})();
 const ST = {
   lang: initLangRaw,
-  tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw,
+  tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw, themeBarOpen: savedThemeBarOpenRaw,
   rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', mainGran:'bucket', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:null,
@@ -2669,6 +2713,7 @@ const ST = {
   connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, observedRev:null, observedQuotaRev:null, observedCloudSyncedAt:0, appliedRev:null, appliedQuotaRev:null, appliedCloudSyncedAt:0, pendingRefresh:false, pendingQuotaChanged:false, unavailableScopes:new Map(), scopeNotice:null, lastCheckTs:0, lastCheckScanMs:null, serverVersion:null, serverHtmlEtag:null, uiUpgradeAvailable:false, uiUpgradeVer:'', extThemesDir:'', extThemeCount:0,
   committedScope:{ rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, sessPage:1 },
   openSids:new Set(), sessSub:{}, sessScope:{},
+  foldBatchOneTurn:true, openBatchGroups:new Set(), batchGroupPage:{},
   sessPage:1, sessPageSize:8, childPage:{}, openChildIds:new Set(),
   fullTurnsCache:{}, fullTurnsOrder:[], loadingTurns:new Set(), turnsEpoch:0, turnPage:{}, childTurnPage:{},
   visMain:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true },
@@ -2756,7 +2801,11 @@ const _EXACT_EN = {
   '演示数据 · 本地 ~/.codex/sessions JSONL 原生 rate_limits': 'Demo data · native rate_limits from local ~/.codex/sessions JSONL',
   '被动快照：Claude Code 官方 statusLine 本地落盘（零网络）': 'Passive local snapshot: Claude Code statusLine (zero network)',
   '实时直读：本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求）': 'Local disk read: native rate_limits from ~/.codex/sessions JSONL (zero network)',
+  '本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求；跨设备滞后可点「↻ 同步额度」）': 'Local ~/.codex/sessions JSONL native rate_limits (zero network; click "↻ Sync Quota" if stale)',
+  '官方 CLI `codex app-server` 按需同步（零凭证读取、零后台轮询；本机新对话优先直读本地 JSONL）': 'Official `codex app-server` on-demand sync (zero credential read, zero polling; fresh local JSONL takes precedence)',
+  '周期已过 · 待同步': 'Cycle reset · Sync',
   '需安装官方 agy CLI 才能同步 AGY 额度': 'Install official agy CLI to sync AGY quota',
+  '需安装官方 agy / codex CLI 才能同步订阅额度': 'Install official agy or codex CLI to sync quotas',
   '本地服务连接失败': 'Local server unreachable',
   '云端登录态已过期，请点击上方重新验证': 'Cloud session expired — tap Sign in above',
   '云端快照刷新失败，请稍后重试': 'Cloud snapshot refresh failed — please try again'
@@ -2825,6 +2874,7 @@ function syncStaticI18n() {
   }
   const tgMap = { day: L('☀ 日间', '☀ Day'), night: L('☾ 暗夜', '☾ Night'), art: L('🎨 艺术', '🎨 Art'), cn: L('🏮 国风', '🏮 Chinese') };
   document.querySelectorAll('.tg-b').forEach(b => { if (tgMap[b.dataset.tgrp]) b.textContent = tgMap[b.dataset.tgrp]; });
+  if (typeof syncThemeToggleUi === 'function') syncThemeToggleUi();
   const alphaBtn = document.getElementById('alpha-btn');
   if (alphaBtn) alphaBtn.dataset.tip = encodeURIComponent(L(
     '<strong>卡片透明度与背景适配</strong><div>支持 0% 实底至 100% 全透明（自动开启文字清晰护眼描晕）及背景比例切换。</div>',
@@ -2860,6 +2910,12 @@ function syncStaticI18n() {
   document.querySelectorAll('.bm-b').forEach(b => { if (bmMap[b.dataset.bm]) b.textContent = bmMap[b.dataset.bm]; });
   setTxt('heat-heading', '24h 吞吐热力', '24h Heatmap');
   setTxt('sess-heading', '单会话明细', 'Sessions');
+  setTxt('open-archive-btn', '🗂 历史归档', '🗂 Archive');
+  const archBtn = document.getElementById('open-archive-btn');
+  if (archBtn) archBtn.dataset.tip = encodeURIComponent(L(
+    '<strong>按月浏览历史归档会话（不限 30 天）</strong><div>支持按月份、平台和关键词检索更早的历史会话，并查看完整逐轮明细。</div>',
+    '<strong>Browse Historical Monthly Archives (Beyond 30d)</strong><div>Search and inspect older sessions by calendar month, platform, or keyword with full turn breakdowns.</div>'
+  ));
   setTxt('sess-hint', '点击任意会话展开逐轮走势与阶段耗时（悬停耗时条查看各阶段明细）', 'Click any session to inspect turn curves and stage latency (hover bars for breakdown)');
   setTxt('sess-swipe-hint', '← 左右滑动查看全部指标 · 点击行展开逐轮明细', '← Swipe horizontally for all metrics · Tap row to expand');
   const sessCols = isEn()
@@ -2947,9 +3003,9 @@ function putFullTurnsCache(key, data, meta = null) {
   }
 }
 const QUOTA_POLICIES = [
-  { id:'open15m', label:'打开时 >15m', labelEn:'On open >15m', tip:'默认策略（零后台定时器）：打开看板且距上次同步超 15m 时自动校准 1 次（Antigravity 需安装官方 agy CLI）', tipEn:'Default (zero background timers): syncs once on open if >15m old (Antigravity requires official agy CLI)' },
-  { id:'active10m', label:'活跃 10m', labelEn:'Active 10m', tip:'仅页面前台可见且检测到新 AGY 调用时，每 10m 最多校准 1 次（空闲 0 请求；需安装官方 agy CLI）', tipEn:'While visible and new AGY calls arrive, syncs at most once per 10m (0 requests when idle; requires official agy CLI)' },
-  { id:'manual', label:'仅手动', labelEn:'Manual only', tip:'彻底零自动调用：仅点击「↻ 同步额度」时执行官方 agy usage --json（Codex 本地日志仍实时直读）', tipEn:'Zero automatic syncs: runs agy usage --json only when clicking "↻ Sync Quota" (Codex local logs always stay live)' }
+  { id:'open15m', label:'打开时 >15m', labelEn:'On open >15m', tip:'默认策略（零后台定时器）：打开看板且距上次同步超 15m 时自动校准 1 次（AGY 走 agy CLI；Codex 仅在本地快照滞后/跨周期时按需走 codex app-server）', tipEn:'Default (zero background timers): syncs once on open if >15m old (AGY via agy CLI; Codex via codex app-server only when local JSONL is stale or expired)' },
+  { id:'active10m', label:'活跃 10m', labelEn:'Active 10m', tip:'仅页面前台可见且检测到新调用时，每 10m 最多校准 1 次（空闲 0 请求；本机 Codex 刚对话时优先零网络直读 JSONL）', tipEn:'While visible and new calls arrive, syncs at most once per 10m (0 requests when idle; fresh local Codex JSONL skips RPC)' },
+  { id:'manual', label:'仅手动', labelEn:'Manual only', tip:'彻底零自动调用：仅点击「↻ 同步额度」时执行官方 CLI 同步（本地 Codex JSONL 日志仍始终实时直读）', tipEn:'Zero automatic syncs: runs official CLIs only when clicking "↻ Sync Quota" (local Codex JSONL still updates live)' }
 ];
 const fmtTokM = m => m >= 1000 ? `${(m/1000).toFixed(2)}B` : m >= 0.1 ? `${m.toFixed(2)}M` : `${(m*1000).toFixed(1)}k`;
 const fmtTpm = k => k >= 1000 ? `${(k/1000).toFixed(2)}M/m` : `${Number(k||0).toFixed(1)}k/m`;
@@ -2963,7 +3019,15 @@ function buildCacheBreakdownTip({ title, read, write, warm, note, uncachedM, cac
     ? `<div style="margin-top:3px;color:var(--ink2)">${L('原盘输入拆分：缓存读','Input breakdown: Cache Read')} <strong style="color:var(--g-tx)">${fmtTokM(cacheReadM)}</strong>${cacheWriteM > 0 ? ` · ${L('缓存写','Cache Write')} <strong style="color:var(--r-tx)">${fmtTokM(cacheWriteM)}</strong>` : ''} · ${L('新输入','Uncached')} <strong style="color:var(--w-tx)">${fmtTokM(uncachedM)}</strong></div>`
     : '';
   const spLine = (speedup && speedup.hiP50 !== undefined && speedup.loP50 !== undefined)
-    ? `<div style="margin-top:3px;color:var(--ink2)">${L('实测缓存提速','Observed cache speedup')} (${speedup.metric==='ttft'?'TTFT':L('单轮耗时','Turn dur')} P50): ${L('高命中 ≥80%','High ≥80%')} <strong style="color:var(--g-tx)">${speedup.hiP50}s</strong> (n=${speedup.hiN}) vs ${L('低命中 <50%','Low <50%')} <strong style="color:var(--w-tx)">${speedup.loP50}s</strong> (n=${speedup.loN})</div>`
+    ? (() => {
+        const mLbl = speedup.metric === 'ttft' ? 'TTFT' : L('单轮耗时', 'Turn dur');
+        const stratTag = speedup.stratified
+          ? L(`同模型加权缓存提速 (${mLbl} P50 · ${speedup.modelCount} 模型按样本加权)`, `Same-model weighted speedup (${mLbl} P50 · ${speedup.modelCount} models)`)
+          : L(`实测缓存提速 (${mLbl} P50)`, `Observed cache speedup (${mLbl} P50)`);
+        const hiNStr = Number(speedup.hiN || 0).toLocaleString();
+        const loNStr = Number(speedup.loN || 0).toLocaleString();
+        return `<div style="margin-top:3px;color:var(--ink2)">${stratTag}: ${L('高命中 ≥80%','High ≥80%')} <strong style="color:var(--g-tx)">${speedup.hiP50}s</strong> (n=${hiNStr}) vs ${L('低命中 <50%','Low <50%')} <strong style="color:var(--w-tx)">${speedup.loP50}s</strong> (n=${loNStr})</div>`;
+      })()
     : '';
   return `<div style="color:var(--ink);font-weight:600;margin-bottom:4px">${escHtml(trDyn(title))}</div>
     <div style="display:flex;height:5px;border-radius:99px;overflow:hidden;background:var(--track);margin-bottom:5px">
@@ -5430,6 +5494,7 @@ function switchThemeFast(themeId, groupChanged = false) {
   }
   applyThemeTokens(t);
   renderSupportingArt(t);
+  syncThemeToggleUi();
 
   const actBtn = Array.from(document.querySelectorAll('#theme-bar .th-b')).find(el => el.dataset.th === ST.theme);
   if (actBtn && actBtn.scrollIntoView) actBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
@@ -5442,8 +5507,43 @@ function switchThemeFast(themeId, groupChanged = false) {
   });
 }
 
+function syncThemeToggleUi() {
+  const row = document.getElementById('theme-row');
+  const btn = document.getElementById('theme-bar-toggle');
+  const isOpen = !!ST.themeBarOpen;
+  if (row) row.classList.toggle('hidden', !isOpen);
+  if (!btn) return;
+  const th = THEMES[ST.theme] || {};
+  const dName = thName(th) || ST.theme;
+  btn.classList.toggle('is-open', isOpen);
+  btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  btn.innerHTML = `<span class="sw-pair"><i class="sw-dot" style="background:${escHtml(th.c || 'var(--c)')}"></i><i class="sw-dot" style="background:${escHtml(th.a || 'var(--a)')}"></i></span><span>${L('主题条', 'Themes')}</span><span style="font-size:10px;opacity:0.75;line-height:1">${isOpen ? '▴' : '▾'}</span>`;
+  btn.dataset.tip = encodeURIComponent(L(
+    `<strong>主题切换条（当前：${escHtml(dName)}）</strong><div>点击${isOpen ? '收起' : '展开'}第 3 行主题条（日间 / 暗夜 / 艺术 / 国风），状态自动记忆。</div>`,
+    `<strong>Theme Strip (Current: ${escHtml(dName)})</strong><div>Click to ${isOpen ? 'collapse' : 'expand'} the 3rd-row theme switcher (Day / Night / Art / Chinese); preference is remembered.</div>`
+  ));
+}
+
+function setThemeBarOpen(open) {
+  ST.themeBarOpen = !!open;
+  try { localStorage.setItem('confluo_theme_bar_open', ST.themeBarOpen ? '1' : '0'); } catch(_) {}
+  syncThemeToggleUi();
+  if (ST.themeBarOpen) {
+    const tb = document.getElementById('theme-bar');
+    const actBtn = tb && Array.from(tb.querySelectorAll('.th-b')).find(el => el.dataset.th === ST.theme);
+    if (actBtn && tb) {
+      const rLeft = actBtn.offsetParent === tb ? actBtn.offsetLeft : (actBtn.offsetLeft - tb.offsetLeft);
+      const rRight = rLeft + actBtn.offsetWidth;
+      if (rLeft < tb.scrollLeft || rRight > tb.scrollLeft + tb.clientWidth) {
+        tb.scrollLeft = Math.max(0, rLeft - (tb.clientWidth - actBtn.offsetWidth) / 2);
+      }
+    }
+  }
+}
+
 let _lastThemeBarKey = null;
 function renderThemeBar() {
+  syncThemeToggleUi();
   document.querySelectorAll('.tg-b').forEach(b => b.classList.toggle('active', b.dataset.tgrp === ST.tgrp));
   const ids = GROUPS[ST.tgrp] || [];
   const barKey = `${ST.tgrp}|${ST.lang}|${ST.extThemeCount}|${ids.join(',')}`;
@@ -5767,6 +5867,66 @@ function _isScopeUnavailableForCurRev(scopeKey) {
   return Boolean(scopeKey && ST.unavailableScopes && ST.unavailableScopes.get(scopeKey) === _currentRevTag());
 }
 
+let _cloudShared = null;
+
+function _deriveActDaysForClient(baseActDays, actT3, client) {
+  if (!Array.isArray(baseActDays)) return undefined;
+  if (!client || client === 'all') return baseActDays;
+  const t3Map = (actT3 && typeof actT3 === 'object') ? actT3 : {};
+  if (client === 't3') {
+    return baseActDays.map(day => {
+      const srcPf = day?.byPf || {};
+      const t3Day = t3Map[day?.d] || {};
+      const nextPf = {};
+      for (const k of Object.keys(srcPf)) {
+        nextPf[k] = Number(t3Day[k] || 0);
+      }
+      return { d: day.d, byPf: nextPf };
+    });
+  }
+  if (client === 'native') {
+    return baseActDays.map(day => {
+      const srcPf = day?.byPf || {};
+      const t3Day = t3Map[day?.d];
+      if (!t3Day) return day;
+      const nextPf = {};
+      for (const k of Object.keys(srcPf)) {
+        nextPf[k] = Math.max(0, +(Number(srcPf[k] || 0) - Number(t3Day[k] || 0)).toFixed(4));
+      }
+      return { d: day.d, byPf: nextPf };
+    });
+  }
+  return baseActDays;
+}
+
+function _filterCloudSessionsFromMaster(masterSessions, pf, client, mod, modPf) {
+  if (!Array.isArray(masterSessions)) return undefined;
+  const out = [];
+  for (const s of masterSessions) {
+    if (!s || typeof s !== 'object') continue;
+    if (pf && pf !== 'all' && s.pf !== pf) continue;
+    if (mod) {
+      if (s.isSkydive) continue;
+      if (modPf && s.pf !== modPf) continue;
+      const hasMod = s.model === mod
+        || (Array.isArray(s.models) && s.models.includes(mod))
+        || (Array.isArray(s.children) && s.children.some(c => c && c.model === mod));
+      if (!hasMod) continue;
+    }
+    if (client && client !== 'all') {
+      const matchRoot = s.client === client;
+      const matchKids = Array.isArray(s.children) ? s.children.filter(c => c && c.client === client) : [];
+      if (!matchRoot && matchKids.length === 0) continue;
+      if (Array.isArray(s.children) && matchKids.length !== s.children.length) {
+        out.push({ ...s, children: matchKids });
+        continue;
+      }
+    }
+    out.push(s);
+  }
+  return out;
+}
+
 function _isCloudSliceUnhydrated(data) {
   if (!data || typeof data !== 'object') return false;
   const isCloudSlice = Boolean(ST.isCloud || data.meta?.cloud?.enabled);
@@ -5774,10 +5934,12 @@ function _isCloudSliceUnhydrated(data) {
   const hasInstalled = Boolean(
     data.installed && typeof data.installed === 'object' && !Array.isArray(data.installed) && Object.keys(data.installed).length > 0
   );
+  const missingSessions = Boolean(data.meta?.cloud?.sessionsFromAll && !Array.isArray(data.sessions));
   return !Array.isArray(data.actDays)
     || !Array.isArray(data.quotas)
     || !Array.isArray(data.sources)
-    || !hasInstalled;
+    || !hasInstalled
+    || missingSessions;
 }
 
 function _snapSlotBucket(rng, tsMs = Date.now()) {
@@ -5799,97 +5961,138 @@ function _hydrateCloudSlimSlice(data, reqRng = ST.rng, reqClient = null, extraSl
   const isNonEmptyArr = v => Array.isArray(v) && v.length > 0;
   const isArr = v => Array.isArray(v);
   const isNonEmptyObj = v => Boolean(v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length > 0);
-  const isSlim = Boolean(data.meta?.cloud?.slimSlice)
+  const needsShared = Boolean(data.meta?.cloud?.slimSlice || data.meta?.cloud?.usesShared)
     || (isCloudSlice && (!Array.isArray(data.actDays) || !Array.isArray(data.actMonthCols) || !Array.isArray(data.quotas) || !Array.isArray(data.sources) || !isNonEmptyObj(data.installed)));
-  if (!isSlim) return data;
+  const needsSessions = Boolean(data.meta?.cloud?.sessionsFromAll && !Array.isArray(data.sessions));
+  if (!needsShared && !needsSessions) return data;
 
   const targetRng = reqRng || data.meta?.rng || ST.rng;
   const targetClient = reqClient || data.meta?.client || ST.client || 'all';
+  const targetPf = data.meta?.pf || 'all';
+  const targetMod = data.meta?.mod || null;
+  const targetModPf = data.meta?.modPf || null;
   const dataOwnRev = _extractOwnSnapRev(data);
   const dataNormRev = _normRev(_extractSnapRev(data));
   const dataSync = _normSyncedAt(data.meta?.cloud?.syncedAt);
   const dataQRev = _normQuotaRev(data.meta?.quotaRev ?? data.meta?.cloud?.quotaRev);
 
-  const candidates = [];
+  const sameVersion = (s, entryRev = null, entrySync = 0, entryQRev = null) => {
+    const candOwnRev = _extractOwnSnapRev(s) ?? _normRev(entryRev);
+    if (dataOwnRev !== null || candOwnRev !== null) {
+      if (candOwnRev !== dataOwnRev) return false;
+    } else if (_normRev(_extractSnapRev(s)) !== dataNormRev) {
+      return false;
+    }
+    const candSync = _normSyncedAt(s.meta?.cloud?.syncedAt) || _normSyncedAt(entrySync);
+    if (dataSync > 0 && candSync > 0 && candSync !== dataSync) return false;
+    const candQRev = _normQuotaRev(s.meta?.quotaRev ?? s.meta?.cloud?.quotaRev ?? entryQRev);
+    if (dataQRev !== null && candQRev !== null && candQRev !== dataQRev) return false;
+    return true;
+  };
+
+  // 1. Collect exact-client base candidates (legacy v1 compatible) AND global `all`-client master slices (v2)
+  const exactClientCands = [];
+  const allMasterCands = [];
+  let rangeMasterSnap = null;
   const seen = new Set();
-  const addCand = (s, keyHint = null, entryRev = null, entrySync = 0, entryQRev = null) => {
+
+  const inspectCand = (s, keyHint = null, entryRev = null, entrySync = 0, entryQRev = null) => {
     if (!s || typeof s !== 'object' || s === data || seen.has(s)) return;
-    if (_isCloudSliceUnhydrated(s)) return;
-    // Strictly require a base (pf === 'all', no mod) slice matching BOTH exact client AND exact normalized revision
     if (s.meta?.mod) return;
     if (s.meta?.pf && s.meta.pf !== 'all') return;
-    let keyClient = null;
+    let keyRng = null, keyClient = null;
     if (typeof keyHint === 'string') {
       const segs = keyHint.split('|');
       if (segs.length !== 5 || segs[1] !== 'all' || segs[3] !== '' || segs[4] !== '') return;
+      keyRng = segs[0] || null;
       keyClient = segs[2] || null;
     }
+    const candRng = s.meta?.rng ?? keyRng;
     const candClient = s.meta?.client ?? keyClient ?? null;
-    if (!candClient || candClient !== targetClient) return;
-    if (keyClient && keyClient !== targetClient) return;
-    if (s.meta?.client && s.meta.client !== targetClient) return;
-
-    const candOwnRev = _extractOwnSnapRev(s) ?? _normRev(entryRev);
-    if (dataOwnRev !== null || candOwnRev !== null) {
-      if (candOwnRev !== dataOwnRev) return;
-    } else if (_normRev(_extractSnapRev(s)) !== dataNormRev) {
-      return;
-    }
-
-    const candSync = _normSyncedAt(s.meta?.cloud?.syncedAt) || _normSyncedAt(entrySync);
-    if (dataSync > 0 && candSync > 0 && candSync !== dataSync) return;
-    const candQRev = _normQuotaRev(s.meta?.quotaRev ?? s.meta?.cloud?.quotaRev ?? entryQRev);
-    if (dataQRev !== null && candQRev !== null && candQRev !== dataQRev) return;
-
+    if (!candClient) return;
+    if (!sameVersion(s, entryRev, entrySync, entryQRev)) return;
     seen.add(s);
-    candidates.push(s);
+    if (candClient === 'all' && candRng === targetRng && Array.isArray(s.sessions)) {
+      rangeMasterSnap = s;
+    }
+    if (candClient === targetClient && !_isCloudSliceUnhydrated(s)) {
+      exactClientCands.push(s);
+    }
+    if (candClient === 'all' && Array.isArray(s.actDays)) {
+      allMasterCands.push(s);
+    }
   };
 
-  const rngBaseKey = `${targetRng}|all|${targetClient}||`;
-  const d7BaseKey = `7d|all|${targetClient}||`;
-  const baseSuffix = `|all|${targetClient}||`;
+  const rngClientKey = `${targetRng}|all|${targetClient}||`;
+  const rngAllKey = `${targetRng}|all|all||`;
+  const d7ClientKey = `7d|all|${targetClient}||`;
+  const d7AllKey = `7d|all|all||`;
+
   if (extraSlices && typeof extraSlices === 'object') {
-    addCand(extraSlices[rngBaseKey], rngBaseKey);
-    addCand(extraSlices[d7BaseKey], d7BaseKey);
+    inspectCand(extraSlices[rngClientKey], rngClientKey);
+    inspectCand(extraSlices[rngAllKey], rngAllKey);
+    inspectCand(extraSlices[d7ClientKey], d7ClientKey);
+    inspectCand(extraSlices[d7AllKey], d7AllKey);
     for (const [k, v] of Object.entries(extraSlices)) {
-      if (k.endsWith(baseSuffix)) addCand(v, k);
+      if (k.includes('|all|') && k.endsWith('||')) inspectCand(v, k);
     }
   }
-  const rngEntry = _snapMemCache.get(rngBaseKey);
-  if (rngEntry) addCand(rngEntry.data, rngBaseKey, rngEntry.rev, rngEntry.cloudSyncedAt, rngEntry.quotaRev);
-  const d7Entry = _snapMemCache.get(d7BaseKey);
-  if (d7Entry) addCand(d7Entry.data, d7BaseKey, d7Entry.rev, d7Entry.cloudSyncedAt, d7Entry.quotaRev);
+  for (const k of [rngClientKey, rngAllKey, d7ClientKey, d7AllKey]) {
+    const e = _snapMemCache.get(k);
+    if (e) inspectCand(e.data, k, e.rev, e.cloudSyncedAt, e.quotaRev);
+  }
   for (const [k, entry] of _snapMemCache.entries()) {
-    if (k.endsWith(baseSuffix)) addCand(entry?.data, k, entry?.rev, entry?.cloudSyncedAt, entry?.quotaRev);
+    if (k.includes('|all|') && k.endsWith('||')) {
+      inspectCand(entry?.data, k, entry?.rev, entry?.cloudSyncedAt, entry?.quotaRev);
+    }
   }
 
-  if (!candidates.length) return data;
-
-  const pickField = (field, isPrimary, isFallback = null) => {
+  const pickFrom = (cands, field, isPrimary, isFallback = null) => {
     if (isPrimary(data[field])) return data[field];
-    for (const c of candidates) {
+    for (const c of cands) {
       if (isPrimary(c[field])) return c[field];
     }
     if (isFallback) {
       if (isFallback(data[field])) return data[field];
-      for (const c of candidates) {
+      for (const c of cands) {
         if (isFallback(c[field])) return c[field];
       }
     }
     return data[field];
   };
-  const actDays = pickField('actDays', isNonEmptyArr, isArr);
-  const actMonthCols = pickField('actMonthCols', isNonEmptyArr, isArr);
-  const quotas = pickField('quotas', isArr);
-  const sources = pickField('sources', isNonEmptyArr, isArr);
-  const installed = pickField('installed', isNonEmptyObj);
+
+  // Prefer exact-client candidates first (v1), then derive seamlessly from `all` master + `_cloudShared` (v2)
+  let actDays = pickFrom(exactClientCands, 'actDays', isNonEmptyArr, isArr);
+  if (!isArr(actDays) && allMasterCands.length > 0) {
+    const baseAllAct = allMasterCands.find(c => isNonEmptyArr(c.actDays))?.actDays || allMasterCands[0].actDays;
+    if (isArr(baseAllAct)) {
+      if (targetClient === 'all' || _cloudShared) {
+        actDays = _deriveActDaysForClient(baseAllAct, _cloudShared?.actT3, targetClient);
+      }
+    }
+  }
+  const allCands = [...exactClientCands, ...allMasterCands];
+  const actMonthCols = pickFrom(allCands, 'actMonthCols', isNonEmptyArr, isArr);
+  let quotas = pickFrom(allCands, 'quotas', isArr);
+  if (!isArr(quotas) && _cloudShared && isArr(_cloudShared.quotas)) quotas = _cloudShared.quotas;
+  let sources = pickFrom(allCands, 'sources', isNonEmptyArr, isArr);
+  if (!isNonEmptyArr(sources) && _cloudShared && isNonEmptyArr(_cloudShared.sources)) sources = _cloudShared.sources;
+  let installed = pickFrom(allCands, 'installed', isNonEmptyObj);
+  if (!isNonEmptyObj(installed) && _cloudShared && isNonEmptyObj(_cloudShared.installed)) installed = _cloudShared.installed;
+
+  let sessions = data.sessions;
+  if (needsSessions && rangeMasterSnap && Array.isArray(rangeMasterSnap.sessions)) {
+    sessions = _filterCloudSessionsFromMaster(rangeMasterSnap.sessions, targetPf, targetClient, targetMod, targetModPf);
+  }
+
   return {
     ...data,
     ...(actDays !== undefined ? { actDays } : {}),
     ...(actMonthCols !== undefined ? { actMonthCols } : {}),
     ...(quotas !== undefined ? { quotas } : {}),
     ...(sources !== undefined ? { sources } : {}),
-    ...(installed !== undefined ? { installed } : {})
+    ...(installed !== undefined ? { installed } : {}),
+    ...(sessions !== undefined ? { sessions } : {})
   };
 }
 
@@ -6220,7 +6423,7 @@ function _applyCloudMetaEnvelope(metaObj) {
       checked: Boolean(u.checked),
       checkedAt: Number(u.checkedAt || 0),
       status: u.checked ? 'cached' : 'never_checked',
-      currentVersion: String(u.currentVersion || metaObj.version || '0.2.7'),
+      currentVersion: String(u.currentVersion || metaObj.version || '0.2.8'),
       currentCommit: String(u.currentCommit || ''),
       latestVersion: String(u.latestVersion || ''),
       latestCommit: String(u.latestCommit || ''),
@@ -6281,16 +6484,22 @@ async function prefetchCloudBundle(force = false, applyCurrent = false) {
         ST.authExpired = false;
         ST.connectionError = false;
         const bundleMeta = payload.meta || null;
+        if (payload.shared && typeof payload.shared === 'object') {
+          _cloudShared = payload.shared;
+        }
         const bundleRev = _normRev(bundleMeta?.revision);
         const bundleQRev = _normQuotaRev(bundleMeta?.quotaRev);
         const bundleSync = _normSyncedAt(bundleMeta?.syncedAt);
-        // Process base |all|<client>|| slices first so slim filtered slices can hydrate from them immediately
+        // Process `7d|all|all||` first, then other `rng|all|all||` master slices, then filtered sub-slices
         const entries = Object.entries(payload.slices).sort(([ka], [kb]) => {
-          const sa = String(ka).split('|');
-          const sb = String(kb).split('|');
-          const aBase = (sa.length === 5 && sa[1] === 'all' && sa[3] === '' && sa[4] === '') ? 0 : 1;
-          const bBase = (sb.length === 5 && sb[1] === 'all' && sb[3] === '' && sb[4] === '') ? 0 : 1;
-          return aBase - bBase;
+          const rank = k => {
+            if (k === '7d|all|all||') return 0;
+            const s = String(k).split('|');
+            if (s.length === 5 && s[1] === 'all' && s[2] === 'all' && s[3] === '' && s[4] === '') return 1;
+            if (s.length === 5 && s[1] === 'all' && s[3] === '' && s[4] === '') return 2;
+            return 3;
+          };
+          return rank(ka) - rank(kb);
         });
         const validatedSlices = {};
         for (const [k, snap] of entries) {
@@ -6486,43 +6695,65 @@ async function _fetchCloudHydrationBase(reqRng, reqClient, ctrl, seq) {
   });
   const fetchOpts = { cache: 'no-store', redirect: 'manual' };
   if (ctrl) fetchOpts.signal = ctrl.signal;
+  const fetchOneBase = async (rngArg, clientArg) => {
+    const bp = new URLSearchParams({ rng: rngArg, pf: 'all', client: clientArg });
+    const r = await fetch(`/api/snapshot?${bp.toString()}`, fetchOpts);
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+    if (r.type === 'opaqueredirect' || r.status === 401 || r.status === 403) return { ok: false, authExpired: true };
+    if (r.status === 404) {
+      let ep = null;
+      try { ep = await r.json(); } catch (_) {}
+      if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+      return ep && ep.error === 'scope_unavailable' ? { ok: false, scopeUnavailable: true } : { ok: false };
+    }
+    if (!r.ok) return { ok: false };
+    const et = r.headers?.get?.('etag') || null;
+    const rawObj = await r.json();
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+    const chk = _validateReturnedScope(rawObj, { rng: rngArg, pf: 'all', client: clientArg, mod: null, modPf: null });
+    if (!chk.exactMatch) return { ok: false };
+    const hyd = _hydrateCloudSlimSlice(rawObj, rngArg, clientArg);
+    if (!_isCloudSliceUnhydrated(hyd)) {
+      _putSnapMemCache(`${rngArg}|all|${clientArg}||`, hyd, et);
+      return { ok: true, data: hyd };
+    }
+    return { ok: false, raw: rawObj, etag: et };
+  };
   try {
-    const resp = await fetch(`/api/snapshot?${baseParams.toString()}`, fetchOpts);
-    if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
-      return { ok: false, aborted: true };
+    // Ensure `/api/cloud/shared` (~4 KB) + root `7d|all|all||` are available for v2 shared & actDays hydration
+    if (!_cloudShared) {
+      try {
+        const sr = await fetch('/api/cloud/shared', fetchOpts);
+        if (sr.ok) {
+          const sj = await sr.json().catch(() => null);
+          if (sj && typeof sj === 'object') _cloudShared = sj;
+        }
+      } catch (_) {}
     }
-    if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
-      return { ok: false, authExpired: true };
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+    const d7Key = '7d|all|all||';
+    if (!_snapMemCache.has(d7Key) || _isCloudSliceUnhydrated(_snapMemCache.get(d7Key)?.data)) {
+      const r7 = await fetchOneBase('7d', 'all');
+      if (r7.aborted || r7.authExpired) return r7;
     }
-    if (resp.status === 404) {
-      let errPayload = null;
-      try { errPayload = await resp.json(); } catch (_) {}
-      if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
-        return { ok: false, aborted: true };
+    if (baseRng !== '7d') {
+      const rAllKey = `${baseRng}|all|all||`;
+      if (!_snapMemCache.has(rAllKey) || _isCloudSliceUnhydrated(_snapMemCache.get(rAllKey)?.data)) {
+        const rAll = await fetchOneBase(baseRng, 'all');
+        if (rAll.aborted || rAll.authExpired) return rAll;
       }
-      if (errPayload && errPayload.error === 'scope_unavailable') {
-        return { ok: false, scopeUnavailable: true };
-      }
-      return { ok: false };
     }
-    if (!resp.ok) return { ok: false };
-    const respEtag = resp.headers?.get?.('etag') || null;
-    const baseData = await resp.json();
-    if (seq !== _fetchSeq || ctrl?.signal?.aborted) {
-      return { ok: false, aborted: true };
+    if (baseClient !== 'all') {
+      const rCli = await fetchOneBase(baseRng, baseClient);
+      if (rCli.aborted || rCli.authExpired) return rCli;
+      if (rCli.ok) return rCli;
     }
-    const baseCheck = _validateReturnedScope(baseData, {
-      rng: baseRng,
-      pf: 'all',
-      client: baseClient,
-      mod: null,
-      modPf: null
-    });
-    if (!baseCheck.exactMatch || _isCloudSliceUnhydrated(baseData)) {
-      return { ok: false };
+    const targetKey = `${baseRng}|all|all||`;
+    const cached = _snapMemCache.get(targetKey);
+    if (cached && cached.data && !_isCloudSliceUnhydrated(cached.data)) {
+      return { ok: true, data: cached.data };
     }
-    _putSnapMemCache(baseKey, baseData, respEtag);
-    return { ok: true, data: baseData };
+    return { ok: false };
   } catch (err) {
     if (err?.name === 'AbortError' || ctrl?.signal?.aborted || seq !== _fetchSeq) {
       return { ok: false, aborted: true };
@@ -7837,7 +8068,7 @@ function renderUpdateBadge() {
     return;
   }
   const info = ST.updateInfo;
-  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.7';
+  const curVer = (info && info.currentVersion) ? info.currentVersion : '0.2.8';
   const hasUpd = Boolean(info && info.hasUpdate);
   btn.classList.remove('hidden');
   if (hasUpd) {
@@ -7940,7 +8171,7 @@ function openUpdateModal() {
   ST.activeModal = { kind: 'update', gen, openGen: ST.modalOpenGen };
   const info = ST.updateInfo || {
     ok: true, checked: false, checkedAt: 0, status: 'never_checked',
-    currentVersion: '0.2.7', currentCommit: '', latestVersion: '', latestCommit: '',
+    currentVersion: '0.2.8', currentCommit: '', latestVersion: '', latestCommit: '',
     hasUpdate: false, source: '', summary: '', releaseUrl: 'https://github.com/biubiumoli/agent-confluo',
     installMethod: 'pip', upgradeCommand: 'confluo update', rawCommand: 'confluo update'
   };
@@ -7955,7 +8186,7 @@ function openUpdateModal() {
   const checkedTxt = info.checkedAt > 0
     ? new Date(info.checkedAt * 1000).toLocaleString(isEn() ? 'en-US' : 'zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
     : L('尚未检查', 'Never checked');
-  const curLabel = `v${escHtml(info.currentVersion || '0.2.7')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
+  const curLabel = `v${escHtml(info.currentVersion || '0.2.8')}${info.currentCommit ? ` (${escHtml(info.currentCommit)})` : ''}`;
   const safeUrl = _safeGhUrl(info.releaseUrl);
   const upgCmd = String(info.upgradeCommand || 'confluo update');
   const hostSuffix = (ST.isCloud && (info.hostLabel || ST.cloudHostLabel)) ? ` · ${escHtml(info.hostLabel || ST.cloudHostLabel)}` : '';
@@ -8152,6 +8383,273 @@ function openSourcesModal() {
     render();
     openSourcesModal();
   });
+}
+
+const _archCache = { months: null, byMonth: {} };
+
+async function openArchiveModal() {
+  hideAllFixedTips();
+  const mask = document.getElementById('modal-mask');
+  const box = document.getElementById('modal-box');
+  box.classList.remove('modal-chart', 'modal-act');
+  box.classList.add('modal-wide');
+  const isNewModal = !mask.classList.contains('open') || !ST.activeModal || ST.activeModal.kind !== 'archive';
+  if (isNewModal) ST.modalOpenGen++;
+  const gen = ++ST.modalGen;
+  ST.activeModal = { kind: 'archive', gen, openGen: ST.modalOpenGen };
+  const isLive = ST.serverConnected && ST.serverMode === 'live';
+
+  const aState = {
+    months: [],
+    month: '',
+    pf: 'all',
+    q: '',
+    page: 1,
+    pageSize: 15,
+    loading: true,
+    error: '',
+    monthData: null,
+    openKey: '',
+    turnsByKey: {}
+  };
+
+  const isStillActive = () => ST.activeModal && ST.activeModal.kind === 'archive' && ST.activeModal.gen === gen && mask.classList.contains('open');
+  const fmtArchiveDt = ts => {
+    if (!ts || !Number.isFinite(Number(ts))) return '—';
+    const d = new Date(Number(ts) * 1000);
+    return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const fmtArchTok = k => k >= 1000 ? `${(k / 1000).toFixed(2)}M` : `${Number(k || 0).toFixed(1)}k`;
+
+  const renderArchiveBody = () => {
+    if (!isStillActive()) return;
+    const isCloud = !!ST.isCloud;
+    const curM = aState.months.find(m => m.month === aState.month);
+    const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi'].filter(p => p === 'all' || ST.installed[p]);
+
+    let rowsHtml = '';
+    let pagerHtml = '';
+    let summaryTxt = '';
+
+    if (!isLive) {
+      rowsHtml = `<div class="well px-3 py-5 text-center p-lbl">${L('历史归档查询仅在实时本地或私有云端模式下可用（演示模式不含本地历史库）。', 'Monthly archive browsing is available in live local or private cloud mode.')}</div>`;
+    } else if (aState.loading) {
+      rowsHtml = `<div class="well px-3 py-6 text-center p-lbl">${L('正在加载历史归档…', 'Loading historical archive…')}</div>`;
+    } else if (aState.error) {
+      rowsHtml = `<div class="well px-3 py-5 text-center p-lbl" style="color:var(--w-tx)">${escHtml(aState.error)}</div>`;
+    } else if (!aState.months.length) {
+      rowsHtml = `<div class="well px-3 py-5 text-center p-lbl">${isCloud
+        ? L('云端暂无超过当前月的已封存历史月份归档（最近 30 天会话可直接在主看板切换「近 30 天」查看）。', 'No closed historical months archived in cloud yet (recent 30d sessions are shown in the main 30d view).')
+        : L('本地索引库暂无历史会话记录。', 'No archived sessions found in local database.')}</div>`;
+    } else if (aState.monthData) {
+      let list = Array.isArray(aState.monthData.sessions) ? aState.monthData.sessions : [];
+      let totalCnt = Number(aState.monthData.total ?? list.length);
+      if (isCloud) {
+        const qLow = aState.q.trim().toLowerCase();
+        list = list.filter(s => {
+          if (aState.pf !== 'all' && s.pf !== aState.pf) return false;
+          if (qLow && !`${s.title || ''} ${s.model || ''} ${s.rawId || ''} ${s.pf || ''}`.toLowerCase().includes(qLow)) return false;
+          return true;
+        });
+        totalCnt = list.length;
+        const start = (aState.page - 1) * aState.pageSize;
+        list = list.slice(start, start + aState.pageSize);
+      }
+      const totalPages = Math.max(1, Math.ceil(totalCnt / aState.pageSize));
+      if (aState.page > totalPages) aState.page = totalPages;
+      const sum = aState.monthData.summary || curM || {};
+      summaryTxt = L(
+        `${aState.month} · 共 ${totalCnt} 条会话 · ${Number(sum.calls || 0).toLocaleString()} 次调用 · ${Number(sum.totTokM || 0).toFixed(1)}M tok · $${Number(sum.costUsd || 0).toFixed(2)}`,
+        `${aState.month} · ${totalCnt} sessions · ${Number(sum.calls || 0).toLocaleString()} calls · ${Number(sum.totTokM || 0).toFixed(1)}M tok · $${Number(sum.costUsd || 0).toFixed(2)}`
+      );
+      if (!list.length) {
+        rowsHtml = `<div class="well px-3 py-5 text-center p-lbl">${L('当前筛选条件下没有匹配的归档会话。', 'No archived sessions match this filter.')}</div>`;
+      } else {
+        rowsHtml = `<div class="space-y-1 max-h-[420px] overflow-y-auto pr-1">${list.map(s => {
+          const h = H_MAP[s.pf] || { colKey: 'c', txKey: 'cTx' };
+          const rowKey = `${s.pf}|${s.rawId}`;
+          const isOpen = aState.openKey === rowKey;
+          const tState = aState.turnsByKey[rowKey];
+          let detailHtml = '';
+          if (isOpen) {
+            if (!tState || tState.loading) {
+              detailHtml = `<div class="px-3 py-2 p-lbl">${L('正在加载逐轮明细…', 'Loading turns…')}</div>`;
+            } else if (tState.cloudMissing) {
+              detailHtml = `<div class="px-3 py-2 p-lbl" style="color:var(--ink3)">${L('云端仅缓存近期热门会话的逐轮明细，本条较早归档会话可在本地 Confluo 查看完整逐轮记录。', 'Cloud caches turn-by-turn payloads for recent sessions; open local Confluo to inspect full turns for older archived sessions.')}</div>`;
+            } else if (!tState.turns || !tState.turns.length) {
+              detailHtml = `<div class="px-3 py-2 p-lbl" style="color:var(--ink3)">${L('暂无可展示的逐轮明细。', 'No turn details available.')}</div>`;
+            } else {
+              const showTurns = tState.turns.slice(-15);
+              detailHtml = `<div class="px-2.5 pb-2 pt-1 overflow-x-auto">
+                <div class="p-lbl mb-1">${L(`共 ${tState.turns.length} 轮（显示最近 ${showTurns.length} 轮）`, `${tState.turns.length} turns (showing latest ${showTurns.length})`)}</div>
+                <table class="w-full text-left border-collapse" style="font-size:11px;">
+                  <thead><tr style="border-bottom:1px solid var(--edge);color:var(--ink3);"><th class="py-1 pr-2">#</th><th class="py-1 pr-2">${L('时间','Time')}</th><th class="py-1 pr-2">${L('模型','Model')}</th><th class="py-1 pr-2 text-right">${L('输入/输出','In/Out')}</th><th class="py-1 pr-2 text-right">${L('缓存','Cache')}</th><th class="py-1 pr-2 text-right">TTFT</th><th class="py-1 text-right">${L('费用','Cost')}</th></tr></thead>
+                  <tbody>${showTurns.map(tr => `<tr style="border-bottom:1px dashed var(--edge);"><td class="py-1 pr-2 num">${tr.n ?? tr.i ?? ''}</td><td class="py-1 pr-2 num" style="color:var(--ink3)">${escHtml(tr.tsStr || tr.at || '')}</td><td class="py-1 pr-2 truncate max-w-[140px]">${escHtml(tr.model || '')}</td><td class="py-1 pr-2 text-right num">${fmtArchTok(tr.inK || 0)} / ${Number(tr.out || 0).toLocaleString()}</td><td class="py-1 pr-2 text-right num">${Number(tr.cache || 0).toFixed(1)}%</td><td class="py-1 pr-2 text-right num">${tr.ttft != null ? `${Number(tr.ttft).toFixed(2)}s` : '—'}</td><td class="py-1 text-right num">$${Number(tr.cpt || 0).toFixed(3)}</td></tr>`).join('')}</tbody>
+                </table>
+              </div>`;
+            }
+          }
+          return `<div class="rounded-lg" style="background:${isOpen ? 'var(--well)' : 'transparent'};border:1px solid ${isOpen ? 'var(--edge)' : 'transparent'};">
+            <button type="button" data-arch-row="${escHtml(rowKey)}" data-arch-pf="${escHtml(s.pf)}" data-arch-sid="${escHtml(s.rawId)}" class="w-full text-left px-2.5 py-1.5 rounded-lg flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 hover:opacity-95" style="cursor:pointer;">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="l5 w-3 shrink-0">${isOpen ? '▾' : '▸'}</span>
+                  <i class="w-2 h-2 rounded-full shrink-0" style="background:var(--${h.colKey})"></i>
+                  <span class="l5b font-semibold truncate">${escHtml(trDyn(s.title || s.rawId))}</span>
+                  ${s.client === 't3' ? `<span class="t3-badge shrink-0">T3</span>` : ''}
+                  ${s.children > 0 ? `<span class="p-lbl px-1 rounded shrink-0" style="background:var(--pill-bg)">+${s.children}</span>` : ''}
+                </div>
+                <div class="pl-5 p-lbl truncate">${fmtArchiveDt(s.startedTs)} – ${fmtArchiveDt(s.lastTs)} · ${escHtml(s.model || '')} · ${s.calls}${L('轮',' turns')}</div>
+              </div>
+              <div class="flex items-center gap-3 shrink-0 num" style="font-size:11.5px;">
+                <span style="color:var(--ink2)">${fmtArchTok(s.totK)} / ${fmtArchTok(s.outK)}</span>
+                <span style="color:var(--${h.txKey})">${Number(s.cache || 0).toFixed(1)}%</span>
+                <span class="font-semibold" style="color:var(--ink)">$${Number(s.cost || 0).toFixed(2)}</span>
+              </div>
+            </button>
+            ${detailHtml}
+          </div>`;
+        }).join('')}</div>`;
+      }
+      if (totalPages > 1) {
+        pagerHtml = `<div class="flex items-center justify-between pt-2" style="border-top:1px solid var(--edge);">
+          <span class="p-lbl">${L(`第 ${aState.page} / ${totalPages} 页（共 ${totalCnt} 条）`, `Page ${aState.page} / ${totalPages} (${totalCnt} total)`)}</span>
+          <div class="flex items-center gap-1">
+            <button type="button" id="arch-prev" class="pill-b" style="background:var(--pill-bg);${aState.page <= 1 ? 'opacity:0.45;' : ''}" ${aState.page <= 1 ? 'disabled' : ''}>← ${L('上一页', 'Prev')}</button>
+            <button type="button" id="arch-next" class="pill-b" style="background:var(--pill-bg);${aState.page >= totalPages ? 'opacity:0.45;' : ''}" ${aState.page >= totalPages ? 'disabled' : ''}>${L('下一页', 'Next')} →</button>
+          </div>
+        </div>`;
+      }
+    }
+
+    box.innerHTML = `
+      <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
+        <div>
+          <div class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
+          <div class="p-lbl mt-0.5">${isCloud
+            ? L('按自然月只读归档历史会话（超出 30 天热窗依然随时可查）', 'Read-only monthly historical archives (browse older sessions beyond the 30d hot window)')
+            : L('直查本地 SQLite 全部历史月份（不限 30 天），点击任意会话可展开完整逐轮记录', 'Queries full local SQLite history across all calendar months; click any row to inspect turns')}</div>
+        </div>
+        <button id="close-modal" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+      </div>
+      ${aState.months.length ? `
+      <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+        <div class="pill-grp flex-wrap">${aState.months.map(m => `<button type="button" data-arch-m="${escHtml(m.month)}" class="pill-b ${m.month === aState.month ? 'active' : ''}">${escHtml(m.month)} <span class="opacity-70">(${m.sessions})</span></button>`).join('')}</div>
+      </div>
+      <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="pill-grp">${allPfs.map(p => `<button type="button" data-arch-pf="${escHtml(p)}" class="pill-b ${aState.pf === p ? 'active' : ''}">${p === 'all' ? L('全部平台', 'All') : escHtml(p)}</button>`).join('')}</div>
+        <input id="arch-search" type="search" value="${escHtml(aState.q)}" placeholder="${L('搜索标题 / 模型 / ID…', 'Search title / model / ID…')}" class="px-2.5 py-1 rounded-lg l5" style="background:var(--pill-bg);border:1px solid var(--edge);color:var(--ink);min-width:190px;outline:none;" />
+      </div>
+      ${summaryTxt ? `<div class="mt-1.5 p-lbl">${escHtml(summaryTxt)}</div>` : ''}` : ''}
+      <div class="mt-2">${rowsHtml}</div>
+      ${pagerHtml}`;
+
+    document.getElementById('close-modal').onclick = closeActiveModal;
+    box.querySelectorAll('[data-arch-m]').forEach(b => b.onclick = () => {
+      if (b.dataset.archM === aState.month) return;
+      aState.month = b.dataset.archM;
+      aState.page = 1;
+      aState.openKey = '';
+      loadMonth();
+    });
+    box.querySelectorAll('[data-arch-pf]').forEach(b => b.onclick = () => {
+      if (b.dataset.archPf === aState.pf) return;
+      aState.pf = b.dataset.archPf;
+      aState.page = 1;
+      aState.openKey = '';
+      if (ST.isCloud) renderArchiveBody(); else loadMonth();
+    });
+    const srch = document.getElementById('arch-search');
+    if (srch) {
+      let sTimer = null;
+      srch.oninput = () => {
+        aState.q = srch.value;
+        aState.page = 1;
+        if (ST.isCloud) {
+          renderArchiveBody();
+        } else {
+          if (sTimer) clearTimeout(sTimer);
+          sTimer = setTimeout(() => loadMonth(), 220);
+        }
+      };
+    }
+    const prevBtn = document.getElementById('arch-prev');
+    if (prevBtn) prevBtn.onclick = () => { aState.page = Math.max(1, aState.page - 1); aState.openKey = ''; if (ST.isCloud) renderArchiveBody(); else loadMonth(); };
+    const nextBtn = document.getElementById('arch-next');
+    if (nextBtn) nextBtn.onclick = () => { aState.page += 1; aState.openKey = ''; if (ST.isCloud) renderArchiveBody(); else loadMonth(); };
+    box.querySelectorAll('[data-arch-row]').forEach(btn => btn.onclick = async () => {
+      const rk = btn.dataset.archRow, rpf = btn.dataset.archPf, rsid = btn.dataset.archSid;
+      if (aState.openKey === rk) { aState.openKey = ''; renderArchiveBody(); return; }
+      aState.openKey = rk;
+      if (!aState.turnsByKey[rk]) {
+        aState.turnsByKey[rk] = { loading: true };
+        renderArchiveBody();
+        try {
+          const resp = await fetch(`/api/session/turns?pf=${encodeURIComponent(rpf)}&sid=${encodeURIComponent(rsid)}`, { cache: 'no-store' });
+          const j = resp.ok ? await resp.json().catch(() => ({})) : {};
+          aState.turnsByKey[rk] = { loading: false, turns: Array.isArray(j.turns) ? j.turns : [], cloudMissing: Boolean(j.cloudMissing) };
+        } catch (_) {
+          aState.turnsByKey[rk] = { loading: false, turns: [], cloudMissing: ST.isCloud };
+        }
+      }
+      renderArchiveBody();
+    });
+  };
+
+  const loadMonth = async () => {
+    if (!aState.month) return;
+    if (ST.isCloud && _archCache.byMonth[aState.month]) {
+      aState.monthData = _archCache.byMonth[aState.month];
+      aState.loading = false;
+      aState.error = '';
+      renderArchiveBody();
+      return;
+    }
+    aState.loading = true;
+    aState.error = '';
+    renderArchiveBody();
+    try {
+      const qs = ST.isCloud
+        ? new URLSearchParams({ month: aState.month })
+        : new URLSearchParams({ month: aState.month, pf: aState.pf, q: aState.q, page: String(aState.page), page_size: String(aState.pageSize) });
+      const resp = await fetch(`/api/sessions/archive?${qs.toString()}`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!isStillActive()) return;
+      if (ST.isCloud) _archCache.byMonth[aState.month] = data;
+      aState.monthData = data;
+      aState.loading = false;
+      renderArchiveBody();
+    } catch (err) {
+      if (!isStillActive()) return;
+      aState.loading = false;
+      aState.error = L(`归档加载失败 (${err?.message || 'error'})`, `Failed to load archive (${err?.message || 'error'})`);
+      renderArchiveBody();
+    }
+  };
+
+  mask.classList.add('open');
+  renderArchiveBody();
+  if (!isLive) return;
+  try {
+    const resp = await fetch('/api/sessions/archive?list=1', { cache: 'no-store' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!isStillActive()) return;
+    aState.months = Array.isArray(data.months) ? data.months : [];
+    if (aState.months.length) {
+      aState.month = aState.months[0].month;
+      await loadMonth();
+    } else {
+      aState.loading = false;
+      renderArchiveBody();
+    }
+  } catch (err) {
+    if (!isStillActive()) return;
+    aState.loading = false;
+    aState.error = L(`获取归档月份失败 (${err?.message || 'error'})`, `Failed to list archive months (${err?.message || 'error'})`);
+    renderArchiveBody();
+  }
 }
 
 function openMetricsModal(focusSec = null) {
@@ -9287,7 +9785,9 @@ async function syncQuotas(force = true) {
           ST.quotaSynced = true;
           ST.lastActiveQuotaMs = Date.now();
           ST.quotaStatusNote = '';
-        } else if (res.agyMissing) {
+        } else if (res.agyMissing && res.codexMissing) {
+          ST.quotaStatusNote = '需安装官方 agy / codex CLI 才能同步订阅额度';
+        } else if (res.agyMissing && res.codexStatus === 'not_installed') {
           ST.quotaStatusNote = '需安装官方 agy CLI 才能同步 AGY 额度';
         } else if (res.status && res.status !== 'skipped_manual') {
           ST.quotaStatusNote = `同步未更新 (${res.status})`;
@@ -9420,7 +9920,7 @@ function buildOfflineSnapshot() {
   }
 
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : (todayHoursNow + 696);
   const sessions = SESSIONS.filter(s => s.ageHours <= maxAgeH && ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod||(s.model===selMod.id && s.pf===selMod.pf)));
 
   return {
@@ -9500,14 +10000,17 @@ function render(opts = {}) {
     ${pfBarHarnesses.map(h => `<button data-pf="${escHtml(h.id)}" class="pf-b pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.id)}</button>`).join('')}`;
 
   const clBar = document.getElementById('client-bar');
+  const clSep = document.getElementById('client-sep');
   if (ST.installed.T3) {
     clBar.style.display = 'inline-flex';
+    if (clSep) clSep.style.display = '';
     clBar.innerHTML = `
       <button data-cl="all" class="cl-b pill-b ${ST.client==='all'?'active':''}">${L('全入口','All Clients')}</button>
       <button data-cl="native" class="cl-b pill-b ${ST.client==='native'?'active':''}">${L('原生','Native')}</button>
       <button data-cl="t3" class="cl-b pill-b ${ST.client==='t3'?'active':''}">T3</button>`;
   } else {
     clBar.style.display = 'none';
+    if (clSep) clSep.style.display = 'none';
     clBar.innerHTML = '';
   }
   const totalEngineCnt = (snap.sources && snap.sources.length) || HARNESSES.length;
@@ -9549,7 +10052,7 @@ function render(opts = {}) {
   const lowQuotas = quotaCols.filter(q => (q.rem7 !== null && q.rem7 <= 20) || (q.rem5 !== null && q.rem5 <= 20));
 
   const qStrip = document.getElementById('quota-strip');
-  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}:${q.skydive?.usedPct ?? ''}:${q.skydive?.calibrated?1:0}:${q.skydive?.ratePctPerH ?? ''}`).join('|');
+  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.expired?1:0}:${q.stale?1:0}:${q.syncedAge ?? ''}:${q.sourceKind ?? ''}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}:${q.skydive?.usedPct ?? ''}:${q.skydive?.calibrated?1:0}:${q.skydive?.ratePctPerH ?? ''}`).join('|');
   const quotaKey = `${quotaColsSig}#${ST.isCloud?1:0}#${ST.quotaSyncing?1:0}#${ST.quotaStatusNote}#${ST.cloudQuotaRefreshedAt}#${ST.quotaSyncTime}#${ST.quotaPolicy}#${ST.lang}#${ST.serverConnected?1:0}`;
   const quotaUpdated = quotaKey !== _lastQuotaRenderKey;
   if (quotaUpdated) {
@@ -9574,7 +10077,7 @@ function render(opts = {}) {
           : L(`额度同步 ${escHtml(trDyn(ST.quotaSyncTime))} · 仅额度独立冷却（下方日志 3s 实时）`, `Quota sync: ${escHtml(trDyn(ST.quotaSyncTime))} · Cooldown applies to quotas only (logs refresh every 3s)`));
       const syncBtnTip = ST.isCloud
         ? L('<strong>刷新云端最新订阅额度快照</strong><div>• 直接从云端重新拉取主机最近一次推送的快照（跳过本地缓存）。<br/>• <strong>云端只读</strong>：无法在云端直接执行本机 CLI，主机在线时每 15m 自动同步并推送额度。</div>', '<strong>Refresh Latest Cloud Quota Snapshot</strong><div>• Fetches the latest host-pushed snapshot directly from the cloud (bypassing cache).<br/>• <strong>Cloud Read-Only</strong>: Local CLIs cannot run from the cloud; your online host auto-syncs quotas every 15m.</div>')
-        : L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：需先下载安装官方 <code>agy</code> CLI，调用 <code>agy usage --json</code> 获取准确余量<br/>• <strong>Codex / Claude Code</strong>：重扫本地最新日志快照（零网络请求）</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires installing the official <code>agy</code> CLI)<br/>• <strong>Codex / Claude Code</strong>: Rescans local disk snapshots (zero network calls)</div>');
+        : L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：调用官方 <code>agy usage --json</code> 获取准确余量（需安装 <code>agy</code> CLI）<br/>• <strong>Codex</strong>：本机有新对话优先零网络直读本地 JSONL；跨设备或快照滞后/跨周期时按需通过官方 <code>codex app-server</code> 拉取实时余量<br/>• <strong>Claude Code</strong>：重扫本地 statusLine 快照（零网络请求）</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires official <code>agy</code> CLI)<br/>• <strong>Codex</strong>: Prefers fresher local JSONL (zero network); syncs live quota via official <code>codex app-server</code> on demand or when stale/expired<br/>• <strong>Claude Code</strong>: Rescans local statusLine snapshot (zero network)</div>');
       const syncBtnLabel = ST.isCloud
         ? (ST.quotaSyncing ? L('刷新中…', 'Refreshing…') : L('↻ 刷新云端', '↻ Refresh Cloud'))
         : (ST.quotaSyncing ? L('同步中…', 'Syncing…') : L('↻ 同步额度', '↻ Sync Quota'));
@@ -9599,13 +10102,31 @@ function render(opts = {}) {
             const has7 = q.rem7 !== null && q.rem7 !== undefined && Number.isFinite(Number(q.rem7));
             const has5 = q.w5h && q.rem5 !== null && q.rem5 !== undefined && Number.isFinite(Number(q.rem5));
             const low7 = has7 && q.rem7 <= 20, low5 = has5 && q.rem5 <= 20;
-            const modeTag = q.liveLocal ? L('本地实测','Local disk') : !has7 ? L('未同步','Not synced') : q.isEst ? L('缓存快照','Cached') : L('官方实测','Official CLI');
+            const isExpired = !!q.expired;
+            const isStale = !!q.stale;
+            const syncedAgeStr = q.syncedAge ? trDyn(q.syncedAge) : '';
+            const syncedClock = (q.syncedTs && Number(q.syncedTs) > 86400)
+              ? (() => { const d = new Date(Number(q.syncedTs) * 1000); return `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; })()
+              : '';
+            const modeTag = q.sourceKind === 'app_server'
+              ? L('官方 CLI','Official CLI')
+              : q.liveLocal
+              ? (isExpired ? L('旧周期快照','Expired local') : isStale ? L('本地旧快照','Stale local') : L('本地实测','Local disk'))
+              : !has7 ? L('未同步','Not synced')
+              : (q.isEst || isStale) ? L('缓存快照','Cached')
+              : L('官方实测','Official CLI');
+            const staleBadgeHtml = isExpired
+              ? `<span class="q-stale-badge shrink-0">${L('周期已过','Expired')}</span>`
+              : (isStale && syncedAgeStr ? `<span class="q-stale-badge shrink-0">${L(`快照 ${escHtml(syncedAgeStr)}`, `Snap ${escHtml(syncedAgeStr)}`)}</span>` : '');
+            const snapTimeLine = syncedClock
+              ? `<div style="margin-top:2px;color:${(isExpired||isStale)?'var(--w-tx)':'var(--ink2)'}">${L('快照时间','Snapshot')}: <strong>${escHtml(syncedClock)}</strong>${syncedAgeStr ? ` (${escHtml(syncedAgeStr)})` : ''}${isExpired ? L(' · 已跨重置周期，建议点击右上「↻ 同步额度」刷新', ' · Reset cycle passed; click "↻ Sync Quota" to refresh') : isStale ? L(' · 快照已滞后，可点击右上「↻ 同步额度」拉齐', ' · Snapshot may be stale; click "↻ Sync Quota" to sync') : ''}</div>`
+              : '';
             const raw7Reset = String(q.w7d?.reset ?? (has5 ? '无 7d 窗口' : '待同步'));
             const raw5Reset = q.w5h ? String(q.w5h?.reset ?? '') : '';
             const w7Reset = trDyn(raw7Reset);
             const w5Reset = trDyn(raw5Reset);
-            const isStatic7 = raw7Reset.includes('满额') || raw7Reset.includes('待同步') || raw7Reset.includes('即将') || raw7Reset.includes('无') || raw7Reset.includes('未知');
-            const isStatic5 = raw5Reset.includes('满额') || raw5Reset.includes('待同步') || raw5Reset.includes('即将') || raw5Reset.includes('未知');
+            const isStatic7 = raw7Reset.includes('满额') || raw7Reset.includes('待同步') || raw7Reset.includes('即将') || raw7Reset.includes('已过') || raw7Reset.includes('无') || raw7Reset.includes('未知');
+            const isStatic5 = raw5Reset.includes('满额') || raw5Reset.includes('待同步') || raw5Reset.includes('即将') || raw5Reset.includes('已过') || raw5Reset.includes('未知');
             const r7Txt = isStatic7 ? w7Reset : L(`${w7Reset}后重置`, `Resets in ${w7Reset}`);
             const r5Txt = q.w5h ? (isStatic5 ? w5Reset : L(`${w5Reset}后重置`, `Resets in ${w5Reset}`)) : '';
             const qLbl = trDyn(q.label), qPlan = trDyn(q.plan), qSrc = trDyn(q.source);
@@ -9630,10 +10151,12 @@ function render(opts = {}) {
             const skyTipBlock = skyQ
               ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池已用拆分 · 含 Skydive','Shared Pool Used Split · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div>${skyInLine}${skyCalLine}${skySplitLine}${skyRunsHtml}</div>`
               : '';
-            const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
-            const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div><div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
+            const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${snapTimeLine}${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
+            const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div>${snapTimeLine}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
+            const approx7 = (q.isEst || isExpired) ? ep : '';
+            const approx5 = (q.isEst || isExpired) ? ep : '';
             const val7Html = has7
-              ? `7d ${q.isEst?ep:''}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
+              ? `7d ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
               : `<span class="p-lbl font-normal">${escHtml(w7Reset)}</span>`;
             const skySubRow = skyQ ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
@@ -9650,19 +10173,19 @@ function render(opts = {}) {
               <div class="min-w-0 space-y-1.5">
                 <div class="q-tip-host min-w-0" data-tip="${encodeURIComponent(tip7)}">
                   <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}</span>
-                    <span class="p-val shrink-0" style="color:${low7?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
+                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}${staleBadgeHtml}</span>
+                    <span class="p-val shrink-0" style="color:${(low7||isExpired)?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
                   </div>
-                  <div class="q-bar-track mt-1"><div class="q-bar-fill" style="width:${has7?q.rem7:0}%;background:${low7?'var(--w)':col}"></div></div>
+                  <div class="q-bar-track mt-1"><div class="q-bar-fill" style="width:${has7?q.rem7:0}%;background:${(low7||isExpired)?'var(--w)':col};${isExpired?'opacity:0.48;':''}"></div></div>
                 </div>
                 ${skySubRow}
                 ${q.w5h ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip5)}">
                   <div class="flex items-baseline justify-between gap-1.5">
                     <span class="p-lbl">${L('5h 短窗口', '5h window')}</span>
-                    <span class="p-val shrink-0" style="color:${low5?'var(--w-tx)':'var(--ink2)'}">${has5?`${q.isEst?ep:''}${q.rem5}%`:'—'} <span class="p-lbl font-normal">· ${escHtml(w5Reset)}</span></span>
+                    <span class="p-val shrink-0" style="color:${(low5||isExpired)?'var(--w-tx)':'var(--ink2)'}">${has5?`${approx5}${q.rem5}%`:'—'} <span class="p-lbl font-normal">· ${escHtml(w5Reset)}</span></span>
                   </div>
-                  <div class="q-bar-track mt-0.5"><div class="q-bar-fill" style="width:${has5?q.rem5:0}%;background:${low5?'var(--w)':col};opacity:0.72"></div></div>
+                  <div class="q-bar-track mt-0.5"><div class="q-bar-fill" style="width:${has5?q.rem5:0}%;background:${(low5||isExpired)?'var(--w)':col};opacity:${isExpired?'0.45':'0.72'}"></div></div>
                 </div>` : ''}
               </div>`;
           }).join('')}
@@ -10123,14 +10646,19 @@ function render(opts = {}) {
     const hWasteStr = isModOwner ? selModMetrics.wasteStr : h.wasteStr;
     const modSharePct = isModOwner && h.tot > 0 ? Math.round((selModMetrics.tot / h.tot) * 100) : 100;
     const hBreak = { ...h.cacheBreak, read: hCacheNum };
+    const t3PctNum = Math.max(0, Math.min(100, Number(h.t3Pct || 0)));
+    const natPctNum = Math.max(0, 100 - t3PctNum);
+    const t3Tip = encodeURIComponent(L(
+      `<strong>${escHtml(h.id)} · T3 Code 入口占比</strong><div>• <strong>T3 入口（彩色条）</strong>：<strong>${t3PctNum}%</strong>（约 $${h.t3Cost}）<br/>• <strong>原生入口（浅底槽）</strong>：<strong>${natPctNum}%</strong></div>`,
+      `<strong>${escHtml(h.id)} · T3 Code Share</strong><div>• <strong>T3 Client (colored bar)</strong>: <strong>${t3PctNum}%</strong> (~$${h.t3Cost})<br/>• <strong>Native Client (track)</strong>: <strong>${natPctNum}%</strong></div>`
+    ));
     const t3Strip = ST.installed.T3 ? `
-      <div class="pt-1 flex items-center gap-1.5" style="border-top:1px dashed var(--edge);">
+      <div class="pt-1 flex items-center gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${t3Tip}">
         <span class="t3-badge shrink-0">T3</span>
         <div class="flex-1 h-[4px] rounded-full overflow-hidden flex" style="background:var(--track);">
-          <div style="width:${100-h.t3Pct}%;background:${col};opacity:0.9"></div>
-          <div style="width:${h.t3Pct}%;background:var(--ink2);opacity:0.5"></div>
+          <div style="width:${t3PctNum}%;background:${col};opacity:0.92;transition:width 180ms ease;"></div>
         </div>
-        <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${h.t3Pct}%</strong>`:`${L('原生','Native')} ${100-h.t3Pct}% · <strong style="color:var(--ink)">T3 ${h.t3Pct}%</strong> ($${h.t3Cost})`}</span>
+        <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${t3PctNum}%</strong>`:`<strong style="color:var(--ink)">T3 ${t3PctNum}%</strong> ($${h.t3Cost}) · ${L('原生','Native')} ${natPctNum}%`}</span>
       </div>` : '';
     const hSky = (!selMod && h.id === 'Codex' && h.skydive && Number(h.skydive.activeSec || 0) > 0) ? h.skydive : null;
     const hSkyInLine = hSky && hSky.inputStats
@@ -10559,7 +11087,7 @@ function renderSessionsOnly() {
 function renderSessionsSection(sctx, opts = {}) {
   const { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid } = sctx;
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? 168 : 720;
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : (todayHoursNow + 696);
   const hasExactWin = snap.meta?.startTs != null && snap.meta?.endTs != null
     && Number.isFinite(Number(snap.meta.startTs)) && Number.isFinite(Number(snap.meta.endTs));
   const winStartTs = hasExactWin ? Number(snap.meta.startTs) : null;
@@ -10600,13 +11128,107 @@ function renderSessionsSection(sctx, opts = {}) {
     const cost = +turns.reduce((a,tr)=>a+tr.cpt, 0).toFixed(2);
     return { totStr:fmtK(totK), outStr:`${(out/1000).toFixed(1)}k`, cache, avgTtft, e2eTps, visTps, rawTps, durStr:fmtSec(durSec), idleStr:fmtSec(idleSec), wallStr:fmtSec(durSec+idleSec), cost };
   };
-  const visSess = (snap.sessions || []).filter(s => ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod || ((!selMod.pf || s.pf === selMod.pf) && (s.model===selMod.id||(s.children||[]).some(c=>c.model===selMod.id)))));
+  const visSess = (snap.sessions || []).filter(s => ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod || ((!selMod.pf || s.pf === selMod.pf) && (s.model===selMod.id||(Array.isArray(s.models)&&s.models.includes(selMod.id))||(s.children||[]).some(c=>c.model===selMod.id)))));
   const totalMain = visSess.length;
-  const totalPages = Math.max(1, Math.ceil(totalMain / ST.sessPageSize));
+  // Detect repetitive 1-turn automated batch sessions (e.g. evolutionary / CI scripts: >=5 identical-prefix 1-turn sessions)
+  const batchKeyOf = s => {
+    if (s.isSkydive || (s.children && s.children.length)) return null;
+    const nCalls = Number(s.calls || 0);
+    const nMain = Number(s.mainCalls ?? nCalls);
+    if (nCalls !== 1 || nMain !== 1) return null;
+    const normTitle = String(s.title || '').trim().replace(/\s+/g, ' ').slice(0, 28).toLowerCase();
+    if (!normTitle) return null;
+    return `${s.pf}|${s.client || 'native'}|${normTitle}`;
+  };
+  const batchBuckets = new Map();
+  for (const s of visSess) {
+    const bk = batchKeyOf(s);
+    if (!bk) continue;
+    let arr = batchBuckets.get(bk);
+    if (!arr) { arr = []; batchBuckets.set(bk, arr); }
+    arr.push(s);
+  }
+  const qualifiedBatchKeys = new Set();
+  let totalBatchCollapsedSess = 0;
+  for (const [bk, arr] of batchBuckets.entries()) {
+    if (arr.length >= 5) {
+      qualifiedBatchKeys.add(bk);
+      totalBatchCollapsedSess += arr.length;
+    }
+  }
+  const batchToggleBtn = document.getElementById('sess-batch-toggle');
+  if (batchToggleBtn) {
+    if (totalBatchCollapsedSess >= 5) {
+      batchToggleBtn.classList.remove('hidden');
+      batchToggleBtn.classList.toggle('active', !!ST.foldBatchOneTurn);
+      batchToggleBtn.textContent = ST.foldBatchOneTurn
+        ? L(`✓ 已折叠批量 1 轮 (${totalBatchCollapsedSess})`, `✓ Batch 1-turn folded (${totalBatchCollapsedSess})`)
+        : L(`折叠批量 1 轮 (${totalBatchCollapsedSess})`, `Fold batch 1-turn (${totalBatchCollapsedSess})`);
+      batchToggleBtn.dataset.tip = encodeURIComponent(L(
+        `<strong>批量 1 轮自动化会话折叠</strong><div>检测到 ${totalBatchCollapsedSess} 条同模板 1 轮会话（如脚本批量调用）。折叠仅归组展示，绝不丢弃任何数据，点击组行可分页展开明细。</div>`,
+        `<strong>Batch 1-Turn Session Folding</strong><div>Detected ${totalBatchCollapsedSess} repeated 1-turn template sessions (e.g. automated scripts). Folding groups them cleanly without dropping any data; click a group row to expand.</div>`
+      ));
+      batchToggleBtn.onclick = () => {
+        ST.foldBatchOneTurn = !ST.foldBatchOneTurn;
+        ST.sessPage = 1;
+        renderSessionsOnly();
+      };
+    } else {
+      batchToggleBtn.classList.add('hidden');
+    }
+  }
+
+  let displayItems = visSess;
+  if (ST.foldBatchOneTurn && qualifiedBatchKeys.size > 0) {
+    displayItems = [];
+    const emittedGroups = new Set();
+    for (const s of visSess) {
+      const bk = batchKeyOf(s);
+      if (bk && qualifiedBatchKeys.has(bk)) {
+        if (emittedGroups.has(bk)) continue;
+        emittedGroups.add(bk);
+        const members = batchBuckets.get(bk);
+        const first = members[0];
+        const totK = members.reduce((a, m) => a + Number(m.rollup?.totK || 0), 0);
+        const outK = members.reduce((a, m) => a + Number(m.rollup?.outK || 0), 0);
+        const cost = members.reduce((a, m) => a + Number(m.rollup?.cost || 0), 0);
+        const durSec = members.reduce((a, m) => a + Number(m.rollup?.durSec || 0), 0);
+        const cacheWeighted = totK > 0 ? members.reduce((a, m) => a + Number(m.rollup?.cache ?? m.cache ?? 0) * Number(m.rollup?.totK || 0), 0) / totK : 0;
+        const minTs = members.reduce((a, m) => Math.min(a, Number(m.startedTs || m.lastTs || Infinity)), Infinity);
+        const maxTs = members.reduce((a, m) => Math.max(a, Number(m.lastTs || 0)), 0);
+        displayItems.push({
+          isBatchGroup: true,
+          batchKey: bk,
+          id: `batch_${bk.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`,
+          pf: first.pf,
+          client: first.client || 'native',
+          model: first.model || '',
+          title: first.title || '',
+          count: members.length,
+          totK: +totK.toFixed(1),
+          outK: +outK.toFixed(1),
+          cost: +cost.toFixed(2),
+          durSec: +durSec.toFixed(1),
+          cache: +cacheWeighted.toFixed(1),
+          startedAt: members[members.length - 1]?.startedAt || first.startedAt || '',
+          lastActiveAt: first.lastActiveAt || '',
+          when: first.when || '',
+          startedTs: Number.isFinite(minTs) ? minTs : first.startedTs,
+          lastTs: maxTs || first.lastTs,
+          members
+        });
+      } else {
+        displayItems.push(s);
+      }
+    }
+  }
+
+  const totalDisplayRows = displayItems.length;
+  const totalPages = Math.max(1, Math.ceil(totalDisplayRows / ST.sessPageSize));
   if (ST.sessPage > totalPages) ST.sessPage = totalPages;
   if (ST.sessPage < 1) ST.sessPage = 1;
   const pageStart = (ST.sessPage - 1) * ST.sessPageSize;
-  const pageSess = visSess.slice(pageStart, pageStart + ST.sessPageSize);
+  const pageSess = displayItems.slice(pageStart, pageStart + ST.sessPageSize);
   const totalChildInScope = visSess.reduce((acc, s) => acc + ((s.children || []).length), 0);
   const totalSkydiveInScope = visSess.filter(s => s.isSkydive).length;
 
@@ -10643,7 +11265,66 @@ function renderSessionsSection(sctx, opts = {}) {
   document.getElementById('sess-box').innerHTML = pageSess.map(s => {
     const h = hById[s.pf] || H_MAP[s.pf] || { colKey:'c', txKey:'cTx' };
     const sidEsc = escHtml(s.id);
-    const open = ST.openSids.has(s.id), col = t[h.colKey], tx = t[h.txKey], subMode = ST.sessSub[s.id] || 'cache_gap';
+    const col = t[h.colKey], tx = t[h.txKey];
+    if (s.isBatchGroup) {
+      const bKeyEsc = escHtml(s.batchKey);
+      const bOpen = ST.openBatchGroups.has(s.batchKey);
+      const bPageSize = 10;
+      const bTotalPages = Math.max(1, Math.ceil(s.members.length / bPageSize));
+      const bCurPage = Math.max(1, Math.min(bTotalPages, Number(ST.batchGroupPage[s.batchKey] || 1)));
+      const bSlice = bOpen ? s.members.slice((bCurPage - 1) * bPageSize, bCurPage * bPageSize) : [];
+      const bSpan = (s.startedAt && s.lastActiveAt && s.startedAt !== s.lastActiveAt) ? `${s.startedAt} – ${s.lastActiveAt}` : (s.lastActiveAt || '');
+      const bInnerHtml = bOpen ? `
+        <div class="px-3 pb-2.5 pt-1.5 space-y-1" style="border-top:1px dashed var(--edge);">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-1">
+            <span class="p-lbl">${L(`批量分组共 ${s.count} 条 1 轮会话 · 第 ${bCurPage}/${bTotalPages} 页（点击下方任意项加载详情）`, `${s.count} batched 1-turn sessions · Page ${bCurPage}/${bTotalPages}`)}</span>
+            ${bTotalPages > 1 ? `<div class="flex items-center gap-1">
+              <button type="button" data-bpage-key="${bKeyEsc}" data-page="${Math.max(1, bCurPage - 1)}" class="pill-b" style="padding:1px 6px;font-size:11px;background:var(--pill-bg);${bCurPage<=1?'opacity:0.45;':''}" ${bCurPage<=1?'disabled':''}>←</button>
+              <button type="button" data-bpage-key="${bKeyEsc}" data-page="${Math.min(bTotalPages, bCurPage + 1)}" class="pill-b" style="padding:1px 6px;font-size:11px;background:var(--pill-bg);${bCurPage>=bTotalPages?'opacity:0.45;':''}" ${bCurPage>=bTotalPages?'disabled':''}>→</button>
+            </div>` : ''}
+          </div>
+          <div class="space-y-1">${bSlice.map(ms => {
+            const mr = ms.rollup || {};
+            return `<div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded-lg" style="background:var(--sf);border:1px solid var(--edge);font-size:11.5px;">
+              <div class="min-w-0 flex-1 truncate">
+                <span class="font-medium" style="color:var(--ink)">${escHtml(ms.lastActiveAt || '')}</span>
+                <span class="p-lbl ml-1.5">${escHtml(ms.rawId ? ms.rawId.slice(0, 12) : ms.id)}</span>
+                <span class="p-lbl ml-1.5">${escHtml(ms.model || '')}</span>
+              </div>
+              <div class="flex items-center gap-3 shrink-0 num">
+                <span style="color:var(--ink2)">${fmtK(Number(mr.totK || 0))} / ${fmtK(Number(mr.outK || 0))}</span>
+                <span style="color:${Number(mr.cache ?? ms.cache ?? 0) < 85 ? wTx : tx}">${Number(mr.cache ?? ms.cache ?? 0).toFixed(1)}%</span>
+                <span style="color:var(--ink2)">${fmtSec(Number(mr.durSec || 0))} · <strong style="color:var(--ink)">$${Number(mr.cost || 0).toFixed(3)}</strong></span>
+              </div>
+            </div>`;
+          }).join('')}</div>
+        </div>` : '';
+      return `
+        <div class="rounded-xl transition" style="background:${bOpen ? 'var(--well)' : 'color-mix(in srgb, var(--well) 55%, transparent)'};border:1px dashed var(--edge);">
+          <button type="button" data-bgrp="${bKeyEsc}" class="row-h w-full text-left px-3 py-2 rounded-xl grid grid-cols-12 items-center gap-2">
+            <div class="col-span-5 sm:col-span-4 lg:col-span-3 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="l5 w-3 shrink-0">${bOpen ? '▾' : '▸'}</span>
+                <i class="w-2 h-2 rounded-full shrink-0" style="background:${col}"></i>
+                <span class="t3-badge shrink-0">${L('批量','Batch')} ×${s.count}</span>
+                <span class="l4 font-semibold truncate" title="${escHtml(s.title)}">${escHtml(s.title)}</span>
+              </div>
+              <div class="pl-5 mt-0.5 p-lbl truncate">${escHtml(bSpan)}${s.when ? ` (${escHtml(trDyn(s.when))})` : ''}</div>
+            </div>
+            <div class="hidden lg:block lg:col-span-2 min-w-0">
+              <div class="l5 font-medium truncate" style="color:var(--ink2)">${escHtml(s.model)}</div>
+              <div class="p-lbl mt-0.5 truncate">${L(`${s.count} 条 1 轮会话`, `${s.count} × 1-turn`)}</div>
+            </div>
+            <div class="hidden sm:block sm:col-span-2 lg:col-span-2 text-right l5b whitespace-nowrap">${fmtK(s.totK)} / ${fmtK(s.outK)}</div>
+            <div class="col-span-2 sm:col-span-1 lg:col-span-1 text-right l5b whitespace-nowrap" style="color:${s.cache < 85 ? wTx : tx}">${s.cache.toFixed(1)}%</div>
+            <div class="hidden sm:block sm:col-span-1 lg:col-span-1 text-right l5b whitespace-nowrap pr-2">—</div>
+            <div class="col-span-2 sm:col-span-2 lg:col-span-1 text-right l4 whitespace-nowrap">—</div>
+            <div class="col-span-3 sm:col-span-2 lg:col-span-2 text-right l5b whitespace-nowrap">${fmtSec(s.durSec)} · <strong style="color:var(--ink)">$${s.cost.toFixed(2)}</strong></div>
+          </button>
+          ${bInnerHtml}
+        </div>`;
+    }
+    const open = ST.openSids.has(s.id), subMode = ST.sessSub[s.id] || 'cache_gap';
     if (s.isSkydive && s.skydive) {
       const sk = s.skydive;
       const hasRunQ = sk.quotaEstPct !== null && sk.quotaEstPct !== undefined && Number.isFinite(Number(sk.quotaEstPct));
@@ -11357,8 +12038,11 @@ function renderSessionsSection(sctx, opts = {}) {
         if (p === 1 || p === totalPages || Math.abs(p - ST.sessPage) <= 1) pageNums.push(p);
         else if (pageNums[pageNums.length - 1] !== '…') pageNums.push('…');
       }
+      const pagerCountTxt = (totalDisplayRows !== totalMain)
+        ? L(`显示第 ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + ST.sessPageSize)} 项 / 共 ${totalDisplayRows} 项（已折叠 ${totalMain} 条会话）`, `Showing ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + ST.sessPageSize)} of ${totalDisplayRows} items (${totalMain} total sessions)`)
+        : L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} of ${totalMain} sessions (most recent first)`);
       pagerEl.innerHTML = `
-        <span class="p-lbl shrink-0">${L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} of ${totalMain} sessions (most recent first)`)}</span>
+        <span class="p-lbl shrink-0">${pagerCountTxt}</span>
         <div id="sess-foot-slot" class="art-mid-slot mid-lg"></div>
         <div class="flex items-center gap-1 shrink-0">
           <button data-spage="${ST.sessPage - 1}" class="sp-b pill-b" ${ST.sessPage<=1?'disabled style="opacity:0.4;pointer-events:none;background:var(--pill-bg)"':'style="background:var(--pill-bg)"'}>${L('上一页','Prev')}</button>
@@ -11414,6 +12098,19 @@ function wireSessionsSection(sessDispMap, sessGapMap) {
   sessBox.querySelectorAll('.turns-relogin-btn').forEach(btn => btn.onclick = e => {
     e.stopPropagation();
     triggerCloudRelogin();
+  });
+
+  sessBox.querySelectorAll('[data-bgrp]').forEach(el => el.onclick = e => {
+    e.stopPropagation();
+    const bk = el.dataset.bgrp;
+    if (ST.openBatchGroups.has(bk)) ST.openBatchGroups.delete(bk);
+    else ST.openBatchGroups.add(bk);
+    renderSessionsOnly();
+  });
+  sessBox.querySelectorAll('[data-bpage-key]').forEach(el => el.onclick = e => {
+    e.stopPropagation();
+    ST.batchGroupPage[el.dataset.bpageKey] = Math.max(1, Number(el.dataset.page) || 1);
+    renderSessionsOnly();
   });
 
   sessBox.querySelectorAll('[data-sid]').forEach(el => {
@@ -11765,6 +12462,8 @@ function initDelegatedTips() {
   if (openUpdBtn) openUpdBtn.onclick = openUpdateModal;
   const openMetBtn = document.getElementById('open-metrics');
   if (openMetBtn) openMetBtn.onclick = () => openMetricsModal();
+  const openArchBtn = document.getElementById('open-archive-btn');
+  if (openArchBtn) openArchBtn.onclick = () => openArchiveModal();
   document.querySelectorAll('[data-zoom]:not([data-zoom="sess"])').forEach(el => el.onclick = e => {
     e.stopPropagation();
     openChartZoomModal(el.dataset.zoom);
@@ -12142,6 +12841,15 @@ document.querySelectorAll('.tg-b').forEach(b => {
 
 const modalMaskEl = document.getElementById('modal-mask');
 if (modalMaskEl) modalMaskEl.onclick = e => { if (e.target.id === 'modal-mask') closeActiveModal(); };
+
+const themeBarToggleEl = document.getElementById('theme-bar-toggle');
+if (themeBarToggleEl) {
+  themeBarToggleEl.onclick = e => {
+    e.stopPropagation();
+    hideAllFixedTips();
+    setThemeBarOpen(!ST.themeBarOpen);
+  };
+}
 
 const themeBarEl = document.getElementById('theme-bar');
 if (themeBarEl) {

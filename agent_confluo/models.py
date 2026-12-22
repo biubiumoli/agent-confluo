@@ -83,6 +83,7 @@ class CallEvent:
     thinking_sec: float | None = None
     error_kind: str = ""
     error_summary: str = ""
+    service_tier: str = ""
 
     @property
     def total_input(self) -> int:

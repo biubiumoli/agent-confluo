@@ -28,24 +28,33 @@ class ModelRate:
 # Cache-read rates reflect published 2026 tiers: up to 95% off (0.05x) on Gemini 4,
 # OpenAI GPT-5/6, and Claude 5; 90% off (0.10x) on Gemini 3/2.5 and Claude 3/4.
 _PRICING_RULES: list[tuple[str, ModelRate]] = [
-    # Gemini 4 / Antigravity family (API-equivalent tier rates, 95% implicit cache-read discount)
-    ("gemini-4-neon", ModelRate(2.50, 0.125, 2.50, 15.00)),
-    ("gemini-4-carbon", ModelRate(1.50, 0.075, 1.50, 9.00)),
-    ("gemini-4-hydrogen", ModelRate(0.60, 0.03, 0.60, 3.60)),
+    # Gemini 4 / Antigravity family (Official Google Gemini API Standard tier, 95% implicit cache-read discount)
+    ("gemini-4-carbon", ModelRate(4.00, 0.20, 4.00, 20.00)),
+    ("gemini-4-neon", ModelRate(3.00, 0.15, 3.00, 15.00)),
+    ("gemini-4-hydrogen", ModelRate(1.50, 0.075, 1.50, 7.50)),
+    ("gemini-helium", ModelRate(1.50, 0.075, 1.50, 7.50)),
     ("gemini-4-argon", ModelRate(0.35, 0.0175, 0.35, 1.80)),
+    ("gemini-3.8-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
+    ("gemini-3.7-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
+    ("gemini-3.6-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
+    ("gemini-3.5-flash-lite", ModelRate(0.30, 0.03, 0.30, 2.50)),
     ("gemini-3", ModelRate(2.00, 0.20, 2.00, 12.00)),
     ("gemini-2.5-pro", ModelRate(1.25, 0.125, 1.25, 10.00)),
     ("gemini-2.5-flash", ModelRate(0.30, 0.03, 0.30, 2.50)),
     ("gemini", ModelRate(1.25, 0.125, 1.25, 10.00)),
-    # OpenAI / Codex family (most-specific mini/nano tiers first!)
-    ("gpt-6.2-astra", ModelRate(2.50, 0.125, 2.50, 15.00)),
-    ("gpt-6.2-sol", ModelRate(1.25, 0.0625, 1.25, 10.00)),
-    ("gpt-6.1-sol", ModelRate(1.25, 0.0625, 1.25, 10.00)),
-    ("gpt-6-astra", ModelRate(2.50, 0.125, 2.50, 15.00)),
+    # OpenAI / Codex family (Official OpenAI API Standard tier; most-specific mini/nano tiers first!)
+    ("gpt-6.3-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
+    ("gpt-6.2-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
+    ("gpt-6-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
+    ("gpt-6.2-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
+    ("gpt-6.1-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
+    ("gpt-6-luna", ModelRate(0.10, 0.01, 0.10, 0.50)),
+    ("gpt-5.4-nano", ModelRate(0.20, 0.02, 0.20, 1.25)),
+    ("gpt-5.4-mini", ModelRate(0.75, 0.075, 0.75, 4.50)),
+    ("gpt-5.4", ModelRate(2.50, 0.25, 2.50, 15.00)),
     ("gpt-5-nano", ModelRate(0.05, 0.005, 0.05, 0.40)),
     ("gpt-5-mini", ModelRate(0.25, 0.025, 0.25, 2.00)),
-    ("gpt-5.4", ModelRate(2.00, 0.10, 2.00, 12.00)),
-    ("gpt-5.3", ModelRate(1.75, 0.0875, 1.75, 10.00)),
+    ("gpt-5.3", ModelRate(1.75, 0.175, 1.75, 14.00)),
     ("gpt-5", ModelRate(1.50, 0.075, 1.50, 10.00)),
     ("codex-auto-review", ModelRate(0.60, 0.03, 0.60, 3.00)),
     ("codex-mini", ModelRate(0.50, 0.025, 0.50, 2.00)),
@@ -114,6 +123,16 @@ def lookup_rate(model_raw: str) -> ModelRate:
     return _DEFAULT_RATE
 
 
+def service_tier_multiplier(service_tier: str) -> float:
+    """Return official API billing multiplier for a provider service tier (`priority`/`fast` = 2x, `flex` = 0.5x)."""
+    st = (service_tier or "").strip().lower()
+    if st in ("priority", "fast"):
+        return 2.0
+    if st == "flex":
+        return 0.5
+    return 1.0
+
+
 def compute_cost_and_savings(
     model_raw: str,
     uncached_input: int,
@@ -121,9 +140,11 @@ def compute_cost_and_savings(
     cache_write: int,
     output_tokens: int,
     native_cost_usd: float | None = None,
+    service_tier: str = "",
 ) -> tuple[float, float]:
-    """Return `(cost_usd, net_cache_savings_usd)`."""
+    """Return `(cost_usd, net_cache_savings_usd)` respecting official service tier multipliers."""
     rate = lookup_rate(model_raw)
+    mult = service_tier_multiplier(service_tier)
     has_native = (
         native_cost_usd is not None
         and not isinstance(native_cost_usd, bool)
@@ -140,10 +161,10 @@ def compute_cost_and_savings(
             + cache_read * rate.cache_read_per_1m
             + cache_write * rate.cache_write_per_1m
             + output_tokens * rate.output_per_1m
-        ) / 1_000_000.0
-    # Net savings = cache-read discount minus explicit cache-write surcharge
-    read_discount = cache_read * (rate.input_per_1m - rate.cache_read_per_1m)
-    write_surcharge = cache_write * max(0.0, rate.cache_write_per_1m - rate.input_per_1m)
+        ) * mult / 1_000_000.0
+    # Net savings = cache-read discount minus explicit cache-write surcharge (scaled by active service tier)
+    read_discount = cache_read * (rate.input_per_1m - rate.cache_read_per_1m) * mult
+    write_surcharge = cache_write * max(0.0, rate.cache_write_per_1m - rate.input_per_1m) * mult
     saved = max(0.0, (read_discount - write_surcharge) / 1_000_000.0)
     return cost, saved
 
@@ -181,10 +202,14 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return _finish("Gemini 2.5 Flash", "flash")
 
     # Codex / OpenAI
+    if low == "gpt-6.3-astra":
+        return _finish("GPT-6.3-Astra", "high")
     if low == "gpt-6.2-astra":
         return _finish("GPT-6.2-Astra", "high")
     if low == "gpt-6.2-sol":
         return _finish("GPT-6.2-Sol", "std")
+    if low == "gpt-6-luna":
+        return _finish("GPT-6-Luna", "fast")
     if low == "codex-auto-review":
         return _finish("Codex Auto-Review", "guardian")
     if low.startswith("gpt-"):

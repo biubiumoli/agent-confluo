@@ -14,7 +14,8 @@
 
 const MAX_UPLOAD_COMPRESSED_BYTES = 8 * 1024 * 1024;
 const MAX_UPLOAD_DECOMPRESSED_BYTES = 20 * 1024 * 1024;
-const KEY_RE = /^(?:pack:(?:snaps|turns)|meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|turn:[a-zA-Z0-9_|.:/@ -]{1,220})$/;
+const KEY_RE = /^(?:pack:(?:snaps|turns(?::[1-7])?|archive:\d{4}-\d{2})|meta|snap:[a-zA-Z0-9_|.:/@ +-]{1,220}|turn:[a-zA-Z0-9_|.:/@ -]{1,220})$/;
+const ARCHIVE_MONTH_RE = /^\d{4}-\d{2}$/;
 const CN_ASSET_RE = /^[a-z0-9_-]{1,48}\.webp$/;
 const ART_ASSET_RE = /^[a-f0-9]{16}\.(?:webp|png|jpg)$/;
 const THEME_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -31,10 +32,25 @@ const BASE_SECURITY_HEADERS = {
 const JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 const PACK_SNAPS_MEM_TTL_MS = 60_000;
 const PACK_TURNS_MEM_TTL_MS = 180_000;
+const PACK_ARCHIVE_MEM_TTL_MS = 300_000;
+const MAX_CACHED_TURN_PACKS = 2;
+const MAX_CACHED_ARCHIVE_PACKS = 2;
 
 let jwksCache = { fetchedAt: 0, keys: new Map() };
 const packMemCache = new Map();
 const packInFlight = new Map();
+const archiveMemCache = new Map();
+
+function pruneBoundedMap(map, prefix, maxEntries) {
+  const keys = [];
+  for (const [k, v] of map.entries()) {
+    if (!prefix || k.startsWith(prefix)) keys.push([k, v.fetchedAt || 0]);
+  }
+  if (keys.length <= maxEntries) return;
+  keys.sort((a, b) => a[1] - b[1]);
+  const toDrop = keys.length - maxEntries;
+  for (let i = 0; i < toDrop; i++) map.delete(keys[i][0]);
+}
 
 function b64UrlToBytes(input) {
   const norm = input.replace(/-/g, "+").replace(/_/g, "/");
@@ -205,7 +221,7 @@ function sliceParsedPack(parsed, candidateKeys) {
 
 async function getParsedPack(env, packKey) {
   const now = Date.now();
-  const isTurns = packKey === "pack:turns";
+  const isTurns = packKey === "pack:turns" || packKey.startsWith("pack:turns:");
   const ttlMs = isTurns ? PACK_TURNS_MEM_TTL_MS : PACK_SNAPS_MEM_TTL_MS;
   const hit = packMemCache.get(packKey);
   if (hit && now - hit.fetchedAt < ttlMs) {
@@ -222,6 +238,9 @@ async function getParsedPack(env, packKey) {
     const parsed = parsePackHeader(buf);
     if (parsed) {
       packMemCache.set(packKey, { fetchedAt: Date.now(), parsed });
+      if (isTurns) {
+        pruneBoundedMap(packMemCache, "pack:turns", MAX_CACHED_TURN_PACKS);
+      }
     }
     return parsed;
   })();
@@ -233,6 +252,21 @@ async function getParsedPack(env, packKey) {
       packInFlight.delete(packKey);
     }
   }
+}
+
+async function getRawArchivePack(env, month) {
+  const key = `pack:archive:${month}`;
+  const now = Date.now();
+  const hit = archiveMemCache.get(key);
+  if (hit && now - hit.fetchedAt < PACK_ARCHIVE_MEM_TTL_MS) {
+    return hit.bytes;
+  }
+  const buf = await env.CONFLUO_KV.get(key, { type: "arrayBuffer", cacheTtl: 300 });
+  if (!buf) return null;
+  const bytes = new Uint8Array(buf);
+  archiveMemCache.set(key, { fetchedAt: Date.now(), bytes });
+  pruneBoundedMap(archiveMemCache, "pack:archive:", MAX_CACHED_ARCHIVE_PACKS);
+  return bytes;
 }
 
 async function readFromPack(env, packKey, candidateKeys) {
@@ -247,10 +281,16 @@ async function handleCloudBundle(env) {
   }
   const enc = new TextEncoder();
   const metaSlice = sliceParsedPack(parsed, ["meta"]);
+  const sharedSlice = sliceParsedPack(parsed, ["shared"]);
   const parts = [enc.encode('{"ok":true,')];
   if (metaSlice) {
     parts.push(enc.encode('"meta":'));
     parts.push(metaSlice);
+    parts.push(enc.encode(','));
+  }
+  if (sharedSlice) {
+    parts.push(enc.encode('"shared":'));
+    parts.push(sharedSlice);
     parts.push(enc.encode(','));
   }
   parts.push(enc.encode('"slices":{'));
@@ -353,7 +393,7 @@ async function handleCloudPush(request, env, url, jwtPayload) {
     return jsonResp({ ok: false, error: String(err?.message || "bad_payload") }, code);
   }
 
-  if (key.startsWith("pack:")) {
+  if (key === "pack:snaps" || key === "pack:turns" || key.startsWith("pack:turns:")) {
     if (!isValidPack(plainBytes)) {
       return jsonResp({ ok: false, error: "invalid_pack_format" }, 400);
     }
@@ -363,8 +403,10 @@ async function handleCloudPush(request, env, url, jwtPayload) {
 
   try {
     await env.CONFLUO_KV.put(key, plainBytes.buffer);
-    if (key.startsWith("pack:")) {
+    if (key === "pack:snaps" || key === "pack:turns" || key.startsWith("pack:turns:")) {
       packMemCache.delete(key);
+    } else if (key.startsWith("pack:archive:")) {
+      archiveMemCache.delete(key);
     }
   } catch (err) {
     const msg = String(err?.message || err);
@@ -721,6 +763,30 @@ export default {
       return handleCloudBundle(env);
     }
 
+    if (path === "/api/cloud/shared") {
+      const sharedSlice = await readFromPack(env, "pack:snaps", ["shared"]);
+      if (sharedSlice) return streamJsonResp(sharedSlice, "no-store");
+      return jsonResp({ ok: false, error: "shared_unavailable" }, 404);
+    }
+
+    if (path === "/api/sessions/archive") {
+      const month = (url.searchParams.get("month") || "").trim();
+      const listArg = (url.searchParams.get("list") || "").trim().toLowerCase();
+      if (!month || listArg === "1" || listArg === "true") {
+        const meta = await readCloudMeta(env);
+        const months = Array.isArray(meta?.archiveMonths) ? meta.archiveMonths : [];
+        return jsonResp({ ok: true, cloud: true, months });
+      }
+      if (!ARCHIVE_MONTH_RE.test(month)) {
+        return jsonResp({ ok: false, error: "invalid_month" }, 400);
+      }
+      const archBytes = await getRawArchivePack(env, month);
+      if (!archBytes) {
+        return jsonResp({ ok: false, error: "archive_not_found", month }, 404);
+      }
+      return streamJsonResp(archBytes, "no-store");
+    }
+
     if (path === "/api/snapshot") {
       const rng = url.searchParams.get("rng") || "7d";
       const pf = url.searchParams.get("pf") || "all";
@@ -763,7 +829,15 @@ export default {
       const sid = url.searchParams.get("sid") || "";
       if (!pf || !sid) return jsonResp({ ok: false, error: "missing_params" }, 400);
       const tKey = `turn:${pf}|${sid}`;
-      const packedTurns = await readFromPack(env, "pack:turns", [tKey]);
+      const meta = await readCloudMeta(env);
+      const targetBucket =
+        meta && meta.turnsOverflowMap && typeof meta.turnsOverflowMap[tKey] === "string"
+          ? meta.turnsOverflowMap[tKey]
+          : "pack:turns";
+      let packedTurns = await readFromPack(env, targetBucket, [tKey]);
+      if (!packedTurns && targetBucket !== "pack:turns") {
+        packedTurns = await readFromPack(env, "pack:turns", [tKey]);
+      }
       if (packedTurns) return streamJsonResp(packedTurns, "no-store");
       const tStream = await env.CONFLUO_KV.get(tKey, "stream");
       if (!tStream) return jsonResp({ ok: false, turns: [], cloudMissing: true });

@@ -35,6 +35,7 @@ from .common import (
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
+    update_quota_cache_dict,
 )
 
 _MAX_VALID_TS = 4_102_444_800.0
@@ -52,6 +53,16 @@ _MIN_NATIVE_STREAM_SEC = _MIN_NATIVE_TTFT_STREAM_SEC
 _MAX_STEP_PAYLOAD_BYTES = 2 * 1024 * 1024
 _SCHEMA_DRIFT_MIN_SAMPLES = 3
 _SCHEMA_DRIFT_MAX_MEDIAN_SEC = 1.0
+# Verified Antigravity `gen_metadata` protobuf model enum fallbacks (used only when string model field is empty)
+_AGY_MODEL_ENUM_MAP: dict[int, str] = {
+    1438: "gemini-4-carbon-low",
+    1527: "gemini-4-hydrogen-low",
+    1528: "gemini-4-hydrogen-xhigh",
+    1530: "gemini-4-hydrogen-tiered-high",
+    1532: "gemini-4-neon",
+    1533: "gemini-4-neon",
+    1535: "gemini-4-neon-xhigh",
+}
 
 
 def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -265,6 +276,7 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
         "retry_count": 0,
         "error_msg": error_msg,
         "model": "",
+        "model_enum": 0,
         "last_step_index": None,
         "request_id": "",
     }
@@ -284,7 +296,9 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
                 for ufn, uwt, uv in _pb_iter_fields(sv):
                     if uwt != 0 or not isinstance(uv, int):
                         continue
-                    if ufn == 2:
+                    if ufn == 1 and uv > 0:
+                        rec["model_enum"] = uv
+                    elif ufn == 2:
                         rec["uncached_in"] = max(0, uv)
                     elif ufn == 3:
                         rec["output_tokens"] = max(0, uv)
@@ -324,6 +338,8 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
                     rec["request_id"] = v_str
             except ValueError:
                 pass
+    if not rec["model"] and rec["model_enum"] in _AGY_MODEL_ENUM_MAP:
+        rec["model"] = _AGY_MODEL_ENUM_MAP[rec["model_enum"]]
     if (
         rec["ttft_sec"] is not None
         or rec["stream_sec"] is not None
@@ -556,10 +572,13 @@ def discover_agy_files(root: Path | None = None) -> list[Path]:
     except OSError:
         pass
 
-    # Standalone conversation DBs without a brain/transcript.jsonl (e.g. Antigravity CLI or DB-only sessions)
+    # Standalone conversation DBs without a brain/transcript.jsonl (Antigravity CLI, DB-only, and T3 ACP sessions)
     conv_dirs: list[Path] = [agy_root / "conversations"]
     if root is None:
         conv_dirs.append(default_agy_cli_root() / "conversations")
+        from .t3_code import default_t3_antigravity_conv_dirs
+
+        conv_dirs.extend(default_t3_antigravity_conv_dirs())
     for cdir in conv_dirs:
         for dbp, _st in scandir_safe_regular_files(cdir, (".db",), recursive=False):
             if dbp.stem in seen_cids:
@@ -697,7 +716,8 @@ def _parse_agy_standalone_db(
     fallback_ts = eff_mtime_ns / 1_000_000_000.0
     session_id = file_path.stem
     t3_map = t3_sessions or {}
-    client = "t3" if session_id.lower() in t3_map else "native"
+    is_t3_acp = "antigravity-acp" in file_path.parts
+    client = "t3" if (is_t3_acp or session_id.lower() in t3_map) else "native"
     meta_info = (titles_map or {}).get(session_id, {})
 
     _, ordered, step_ts = _load_conv_db_metadata(file_path, root=file_path.parent, include_step_ts=True)
@@ -753,11 +773,11 @@ def _parse_agy_standalone_db(
         prev_end_ts = ev_ts + (ev.duration_sec or 0.0)
 
     is_cli = "antigravity-cli" in file_path.parts
-    originator = "Antigravity CLI" if is_cli else "Antigravity"
+    originator = "Antigravity ACP (T3)" if is_t3_acp else ("Antigravity CLI" if is_cli else "Antigravity")
     raw_title = meta_info.get("title") or t3_map.get(session_id.lower()) or meta_info.get("preview") or ""
     final_title = clean_title(
         raw_title,
-        fallback=f"{'AGY CLI' if is_cli else 'AGY'} 会话 {session_id[:8]}",
+        fallback=f"{'AGY T3' if is_t3_acp else ('AGY CLI' if is_cli else 'AGY')} 会话 {session_id[:8]}",
     )
     updated_ts = calls[-1].ts if calls else fallback_ts
     parent_id = meta_info.get("parent_id", "")
@@ -1090,42 +1110,115 @@ def parse_agy_file(
         )
 
     # Enrich with native millisecond TTFT, stream_duration, and thinking tokens from sibling conversations/<cid>.db
-    if calls:
-        conv_db, conv_dir = _conv_db_for_transcript(file_path)
-        if conv_db is not None:
-            by_step, ordered, _ = _load_conv_db_metadata(conv_db, root=conv_dir, include_step_ts=False)
-            if by_step or ordered:
-                used_gm: set[int] = set()
-                unmatched_idx: list[int] = []
-                for ci, ev in enumerate(calls):
-                    si = call_step_indices[ci]
-                    gm = by_step.get(si) if si is not None else None
-                    if gm is not None and gm["gm_idx"] not in used_gm:
-                        _apply_native_gen_metadata(ev, gm)
-                        used_gm.add(gm["gm_idx"])
-                    else:
-                        unmatched_idx.append(ci)
-                if unmatched_idx and ordered:
-                    # Fallback monotonic match by exact token fingerprint (uncached_in, cache_read, output)
-                    gm_ptr = 0
-                    n_ord = len(ordered)
-                    for ci in unmatched_idx:
-                        ev = calls[ci]
-                        while gm_ptr < n_ord and ordered[gm_ptr]["gm_idx"] in used_gm:
-                            gm_ptr += 1
-                        for probe in range(gm_ptr, min(n_ord, gm_ptr + 12)):
-                            cand = ordered[probe]
-                            if cand["gm_idx"] in used_gm:
-                                continue
-                            if (
-                                cand["output_tokens"] == ev.output_tokens
-                                and cand["uncached_in"] == ev.uncached_input
-                                and cand["cache_read"] == ev.cache_read_tokens
-                            ):
-                                _apply_native_gen_metadata(ev, cand)
-                                used_gm.add(cand["gm_idx"])
-                                gm_ptr = probe + 1
-                                break
+    # (also recovers genuine `.db` calls when `brain/transcript.jsonl` stopped appending early).
+    conv_db, conv_dir = _conv_db_for_transcript(file_path)
+    if conv_db is not None:
+        by_step, ordered, _ = _load_conv_db_metadata(conv_db, root=conv_dir, include_step_ts=False)
+        if by_step or ordered:
+            used_gm: set[int] = set()
+            unmatched_idx: list[int] = []
+            for ci, ev in enumerate(calls):
+                si = call_step_indices[ci]
+                gm = by_step.get(si) if si is not None else None
+                if gm is not None and gm["gm_idx"] not in used_gm:
+                    _apply_native_gen_metadata(ev, gm)
+                    used_gm.add(gm["gm_idx"])
+                else:
+                    unmatched_idx.append(ci)
+            if unmatched_idx and ordered:
+                # Fallback monotonic match by exact token fingerprint (uncached_in, cache_read, output)
+                gm_ptr = 0
+                n_ord = len(ordered)
+                for ci in unmatched_idx:
+                    ev = calls[ci]
+                    while gm_ptr < n_ord and ordered[gm_ptr]["gm_idx"] in used_gm:
+                        gm_ptr += 1
+                    for probe in range(gm_ptr, min(n_ord, gm_ptr + 12)):
+                        cand = ordered[probe]
+                        if cand["gm_idx"] in used_gm:
+                            continue
+                        if (
+                            cand["output_tokens"] == ev.output_tokens
+                            and cand["uncached_in"] == ev.uncached_input
+                            and cand["cache_read"] == ev.cache_read_tokens
+                        ):
+                            _apply_native_gen_metadata(ev, cand)
+                            used_gm.add(cand["gm_idx"])
+                            gm_ptr = probe + 1
+                            break
+
+            # Recover genuine calls present in `.db` when `brain/transcript.jsonl` stopped appending early
+            # (bounded strictly by `len(valid_ordered) - len(calls)` + unseen step index so ZERO double-counting!)
+            valid_ordered = [
+                g for g in ordered
+                if (safe_int(g.get("uncached_in")) + safe_int(g.get("cache_read")) + safe_int(g.get("output_tokens"))) > 0
+            ]
+            extra_budget = len(valid_ordered) - len(calls)
+            if extra_budget > 0:
+                seen_steps = {si for si in call_step_indices if si is not None}
+                unconsumed = []
+                for g in valid_ordered:
+                    if g["gm_idx"] in used_gm:
+                        continue
+                    lsi = g.get("last_step_index")
+                    s_key = (lsi + 1) if isinstance(lsi, int) else None
+                    if s_key is not None and s_key in seen_steps:
+                        continue
+                    unconsumed.append(g)
+                if unconsumed:
+                    _, _, step_ts_map = _load_conv_db_metadata(conv_db, root=conv_dir, include_step_ts=True)
+                    fallback_model = calls[-1].model_raw if calls else "gemini-4-neon"
+                    prev_end_ts = calls[-1].ts + (calls[-1].duration_sec or 0.0) if calls else 0.0
+                    fallback_ts = eff_mtime_ns / 1_000_000_000.0
+                    recovered_cnt = 0
+                    for gm in unconsumed[:extra_budget]:
+                        unc_in = safe_int(gm.get("uncached_in"))
+                        cr_tok = safe_int(gm.get("cache_read"))
+                        out_tok = safe_int(gm.get("output_tokens"))
+                        lsi = gm.get("last_step_index")
+                        s_key = (lsi + 1) if isinstance(lsi, int) else gm.get("gm_idx", 0)
+                        ev_ts = step_ts_map.get(s_key, 0.0)
+                        if ev_ts <= 0.0 and isinstance(lsi, int):
+                            ev_ts = step_ts_map.get(lsi, 0.0)
+                        if ev_ts <= 0.0:
+                            ev_ts = prev_end_ts + 1.0 if prev_end_ts > 0.0 else fallback_ts
+                        gap_s = max(0.0, min(604800.0, ev_ts - prev_end_ts)) if (prev_end_ts > 0.0 and ev_ts > prev_end_ts) else 0.0
+                        m_raw = str(gm.get("model") or fallback_model)
+                        mdisp, msub = format_model_label(m_raw, "Antigravity")
+                        turn_idx_next = len(calls) + 1
+                        req_id = str(gm.get("request_id") or "")
+                        cid_rec = f"{session_id}:db:{req_id}" if req_id else f"{session_id}:db:gm:{gm.get('gm_idx', turn_idx_next)}"
+                        ev_rec = CallEvent(
+                            platform="Antigravity",
+                            session_id=session_id,
+                            call_id=cid_rec,
+                            ts=ev_ts,
+                            model_raw=m_raw,
+                            model_display=mdisp,
+                            model_sub=msub,
+                            client=client,
+                            uncached_input=unc_in,
+                            cache_read_tokens=cr_tok,
+                            cache_write_tokens=0,
+                            output_tokens=out_tok,
+                            reasoning_tokens=safe_int(gm.get("thinking_tokens")),
+                            duration_sec=None,
+                            gap_sec=round(gap_s, 1),
+                            cmd="step",
+                            is_error=False,
+                            is_retry=False,
+                            is_compaction=False,
+                            has_native_timing=False,
+                            turn_index=turn_idx_next,
+                        )
+                        _apply_native_gen_metadata(ev_rec, gm)
+                        calls.append(ev_rec)
+                        prev_end_ts = ev_ts + (ev_rec.duration_sec or 0.0)
+                        recovered_cnt += 1
+                    if recovered_cnt > 0:
+                        calls.sort(key=lambda e: (e.ts, e.turn_index))
+                        for ti, e in enumerate(calls, start=1):
+                            e.turn_index = ti
 
     final_title = clean_title(
         title or meta_info.get("preview") or first_user_text,
@@ -1427,14 +1520,6 @@ def sync_agy_quota(
             return cached_cols, cached_ts, "invalid_payload"
         cols = parse_agy_usage_payload(payload, now, now_ts=now)
         if cols:
-            if cache_path.is_symlink():
-                _LAST_AGY_FAIL_TS = now
-                return cached_cols, cached_ts, "unsafe_cache_path"
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(cache_path.parent, 0o700)
-            except OSError:
-                pass
             sanitized = {
                 "synced_ts": now,
                 "pools": [
@@ -1448,18 +1533,9 @@ def sync_agy_quota(
                     for c in cols
                 ],
             }
-            tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as tf:
-                    json.dump(sanitized, tf, ensure_ascii=False)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-            os.replace(tmp_path, cache_path)
+            if not update_quota_cache_dict(cache_path, sanitized):
+                _LAST_AGY_FAIL_TS = now
+                return cached_cols, cached_ts, "unsafe_cache_path"
             _LAST_AGY_FAIL_TS = 0.0
             return cols, now, "synced"
         _LAST_AGY_FAIL_TS = now

@@ -27,10 +27,14 @@ from .parsers import (
     build_codex_quota_column,
     calibrate_skydive_burn_rate,
     estimate_skydive_quota_share,
+    is_codex_quota_stale,
+    is_codex_rate_limits_expired,
     load_cached_agy_quota,
+    load_cached_codex_quota,
     load_claude_statusline_quota,
     load_codex_historical_daily_tokens,
     resolve_skydive_rate_context,
+    select_freshest_codex_rate_limits,
     summarize_skydive_for_window,
 )
 from .parsers.common import format_relative_age, parse_ts
@@ -328,8 +332,50 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
     return res
 
 
+def _compute_stratified_cache_speedup(
+    hi_by_mod: dict[tuple[str, str], list[float]],
+    lo_by_mod: dict[tuple[str, str], list[float]],
+    metric: str,
+) -> dict[str, Any] | None:
+    """Compute same-model stratified P50 cache speedup weighted by per-model sample volume (avoids Simpson's paradox)."""
+    w_hi = 0.0
+    w_lo = 0.0
+    w_sum = 0.0
+    hi_n_sum = 0
+    lo_n_sum = 0
+    matched_models = 0
+    for mk, hi_vals in hi_by_mod.items():
+        lo_vals = lo_by_mod.get(mk)
+        if not lo_vals or len(hi_vals) < 3 or len(lo_vals) < 3:
+            continue
+        hi_vals.sort()
+        lo_vals.sort()
+        hp = _percentile_sorted(hi_vals, 0.5)
+        lp = _percentile_sorted(lo_vals, 0.5)
+        nh = len(hi_vals)
+        nl = len(lo_vals)
+        w = float(nh + nl)
+        w_hi += hp * w
+        w_lo += lp * w
+        w_sum += w
+        hi_n_sum += nh
+        lo_n_sum += nl
+        matched_models += 1
+    if w_sum <= 0.0 or matched_models == 0:
+        return None
+    return {
+        "metric": metric,
+        "hiP50": round(w_hi / w_sum, 2),
+        "loP50": round(w_lo / w_sum, 2),
+        "hiN": hi_n_sum,
+        "loN": lo_n_sum,
+        "stratified": matched_models > 1,
+        "modelCount": matched_models,
+    }
+
+
 def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute purely measured TPM/RPM, latency percentiles (P50/P95), and observed cache-hit speedup."""
+    """Compute purely measured TPM/RPM, latency percentiles (P50/P95), and same-model stratified cache speedup."""
     if not rows:
         return {
             "activeMins": 0,
@@ -349,10 +395,10 @@ def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any
     min_toks: dict[int, int] = defaultdict(int)
     durs: list[float] = []
     ttfts: list[float] = []
-    hi_cache_durs: list[float] = []
-    lo_cache_durs: list[float] = []
-    hi_cache_ttfts: list[float] = []
-    lo_cache_ttfts: list[float] = []
+    hi_durs_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lo_durs_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    hi_ttfts_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lo_ttfts_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
 
     for r in rows:
         mb = int(float(r["ts"]) // 60.0)
@@ -372,15 +418,16 @@ def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any
             durs.append(d)
             in_t = int(r["total_input"])
             if in_t >= 10_000:
+                mk = (str(r.get("platform") or ""), str(r.get("model_display") or r.get("model_raw") or ""))
                 cr_ratio = int(r["cache_read"]) / in_t
                 if cr_ratio >= 0.80:
-                    hi_cache_durs.append(d)
+                    hi_durs_by_mod[mk].append(d)
                     if t_val is not None:
-                        hi_cache_ttfts.append(t_val)
+                        hi_ttfts_by_mod[mk].append(t_val)
                 elif cr_ratio < 0.50:
-                    lo_cache_durs.append(d)
+                    lo_durs_by_mod[mk].append(d)
                     if t_val is not None:
-                        lo_cache_ttfts.append(t_val)
+                        lo_ttfts_by_mod[mk].append(t_val)
 
     active_mins = len(min_calls)
     tot_tok = sum(min_toks.values())
@@ -389,27 +436,9 @@ def _compute_rate_and_latency_stats(rows: list[dict[str, Any]]) -> dict[str, Any
     tpm_avg_k = round((tot_tok / active_mins) / 1000.0, 1) if active_mins > 0 else 0.0
     tpm_peak_k = round(max(min_toks.values()) / 1000.0, 1) if min_toks else 0.0
 
-    cache_speedup: dict[str, Any] | None = None
-    if len(hi_cache_ttfts) >= 3 and len(lo_cache_ttfts) >= 3:
-        hi_cache_ttfts.sort()
-        lo_cache_ttfts.sort()
-        cache_speedup = {
-            "metric": "ttft",
-            "hiP50": round(_percentile_sorted(hi_cache_ttfts, 0.5), 2),
-            "loP50": round(_percentile_sorted(lo_cache_ttfts, 0.5), 2),
-            "hiN": len(hi_cache_ttfts),
-            "loN": len(lo_cache_ttfts),
-        }
-    elif len(hi_cache_durs) >= 3 and len(lo_cache_durs) >= 3:
-        hi_cache_durs.sort()
-        lo_cache_durs.sort()
-        cache_speedup = {
-            "metric": "dur",
-            "hiP50": round(_percentile_sorted(hi_cache_durs, 0.5), 2),
-            "loP50": round(_percentile_sorted(lo_cache_durs, 0.5), 2),
-            "hiN": len(hi_cache_durs),
-            "loN": len(lo_cache_durs),
-        }
+    cache_speedup = _compute_stratified_cache_speedup(hi_ttfts_by_mod, lo_ttfts_by_mod, "ttft")
+    if cache_speedup is None:
+        cache_speedup = _compute_stratified_cache_speedup(hi_durs_by_mod, lo_durs_by_mod, "dur")
 
     if durs:
         durs.sort()
@@ -1005,12 +1034,19 @@ def _build_quotas(
             latest_sync_ts = max(latest_sync_ts, cl_col.synced_ts or 0.0)
 
     cdx_skydive_q: dict[str, Any] | None = None
+    cdx_expired = False
+    cdx_stale = False
+    cdx_src = ""
     if installed.get("Codex"):
-        rl, rl_ts = store.get_latest_codex_rate_limits(con=con)
-        cdx_col = build_codex_quota_column(rl, rl_ts, now_ts=now_ts)
+        jsonl_rl, jsonl_ts = store.get_latest_codex_rate_limits(con=con)
+        rpc_rl, rpc_ts = load_cached_codex_quota(store.quota_cache_path)
+        rl, rl_ts, cdx_src = select_freshest_codex_rate_limits(jsonl_rl, jsonl_ts, rpc_rl, rpc_ts)
+        cdx_col = build_codex_quota_column(rl, rl_ts, now_ts=now_ts, source_kind=cdx_src or "local_jsonl")
         if cdx_col:
             cols.append(cdx_col)
             latest_sync_ts = max(latest_sync_ts, rl_ts)
+            cdx_w7_exp, _ = is_codex_rate_limits_expired(rl, now_ts=now_ts)
+            cdx_expired, cdx_stale = is_codex_quota_stale(rl, rl_ts, now_ts=now_ts)
             if isinstance(rl, dict):
                 w7_slot = _pick_codex_w7_slot(rl)
                 try:
@@ -1019,7 +1055,7 @@ def _build_quotas(
                     win_min = 10080.0
                 resets_raw = w7_slot.get("resets_at")
                 target_resets_at: float | None = None
-                if resets_raw is not None:
+                if not cdx_w7_exp and resets_raw is not None:
                     r_ts = parse_ts(resets_raw)
                     if r_ts > 0.0:
                         target_resets_at = r_ts
@@ -1035,7 +1071,7 @@ def _build_quotas(
                     now_ts=now_ts,
                 )
                 if sky_7d:
-                    used_raw = w7_slot.get("used_percent")
+                    used_raw = None if cdx_w7_exp else w7_slot.get("used_percent")
                     used_pct = float(used_raw) if (used_raw is not None and not isinstance(used_raw, bool)) else None
                     sky_cal = _calibrate_skydive_from_store(
                         store,
@@ -1061,8 +1097,18 @@ def _build_quotas(
         d["colKey"] = hmeta["colKey"]
         d["txKey"] = hmeta["txKey"]
         d["isEst"] = not c.live_local and (not c.synced_ts or (now_ts - c.synced_ts) > 1800)
-        if c.platform == "Codex" and cdx_skydive_q is not None:
-            d["skydive"] = cdx_skydive_q
+        d["syncedAge"] = format_relative_age(c.synced_ts, now_ts=now_ts) if c.synced_ts else ""
+        if c.platform == "Codex":
+            d["expired"] = cdx_expired
+            d["stale"] = cdx_stale
+            d["sourceKind"] = cdx_src
+            if cdx_skydive_q is not None:
+                d["skydive"] = cdx_skydive_q
+        else:
+            w7_exp = bool(c.w7d and c.w7d.reset_ts and c.w7d.reset_ts > 86400.0 and c.w7d.reset_ts <= now_ts - 120.0)
+            w5_exp = bool(c.w5h and c.w5h.reset_ts and c.w5h.reset_ts > 86400.0 and c.w5h.reset_ts <= now_ts - 120.0)
+            d["expired"] = bool(w7_exp or w5_exp)
+            d["stale"] = bool(d["expired"] or (c.synced_ts and (now_ts - c.synced_ts) >= 86400.0))
         out.append(d)
     return out, latest_sync_ts
 
@@ -2150,10 +2196,10 @@ def _compute_group_metrics_t(
     min_acc_get = min_acc.get
     durs: list[float] = []
     ttfts: list[float] = []
-    hi_cache_durs: list[float] = []
-    lo_cache_durs: list[float] = []
-    hi_cache_ttfts: list[float] = []
-    lo_cache_ttfts: list[float] = []
+    hi_durs_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lo_durs_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    hi_ttfts_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
+    lo_ttfts_by_mod: dict[tuple[str, str], list[float]] = defaultdict(list)
     bm_rollup: dict[tuple[str, str], list[Any]] = {}
     bm_get = bm_rollup.get
     mod_call_cnts: dict[tuple[str, str], int] = {} if single_model_key is not None else defaultdict(int)
@@ -2277,15 +2323,16 @@ def _compute_group_metrics_t(
                 elif not is_nat:
                     slot[2] += to
             if ti >= 10_000:
+                sp_mk = single_model_key if single_model_key is not None else mk
                 cr_ratio = cr / ti
                 if cr_ratio >= 0.80:
-                    hi_cache_durs.append(d)
+                    hi_durs_by_mod[sp_mk].append(d)
                     if t_val is not None:
-                        hi_cache_ttfts.append(t_val)
+                        hi_ttfts_by_mod[sp_mk].append(t_val)
                 elif cr_ratio < 0.50:
-                    lo_cache_durs.append(d)
+                    lo_durs_by_mod[sp_mk].append(d)
                     if t_val is not None:
-                        lo_cache_ttfts.append(t_val)
+                        lo_ttfts_by_mod[sp_mk].append(t_val)
 
     if single_model_key is not None:
         mod_call_cnts[single_model_key] = n
@@ -2304,27 +2351,9 @@ def _compute_group_metrics_t(
     tpm_avg_k = round((tot_tok / active_mins) / 1000.0, 1) if active_mins > 0 else 0.0
     tpm_peak_k = round(max_min_tok / 1000.0, 1) if active_mins > 0 else 0.0
 
-    cache_speedup: dict[str, Any] | None = None
-    if len(hi_cache_ttfts) >= 3 and len(lo_cache_ttfts) >= 3:
-        hi_cache_ttfts.sort()
-        lo_cache_ttfts.sort()
-        cache_speedup = {
-            "metric": "ttft",
-            "hiP50": round(_percentile_sorted(hi_cache_ttfts, 0.5), 2),
-            "loP50": round(_percentile_sorted(lo_cache_ttfts, 0.5), 2),
-            "hiN": len(hi_cache_ttfts),
-            "loN": len(lo_cache_ttfts),
-        }
-    elif len(hi_cache_durs) >= 3 and len(lo_cache_durs) >= 3:
-        hi_cache_durs.sort()
-        lo_cache_durs.sort()
-        cache_speedup = {
-            "metric": "dur",
-            "hiP50": round(_percentile_sorted(hi_cache_durs, 0.5), 2),
-            "loP50": round(_percentile_sorted(lo_cache_durs, 0.5), 2),
-            "hiN": len(hi_cache_durs),
-            "loN": len(lo_cache_durs),
-        }
+    cache_speedup = _compute_stratified_cache_speedup(hi_ttfts_by_mod, lo_ttfts_by_mod, "ttft")
+    if cache_speedup is None:
+        cache_speedup = _compute_stratified_cache_speedup(hi_durs_by_mod, lo_durs_by_mod, "dur")
 
     if durs:
         durs.sort()
@@ -4233,67 +4262,69 @@ def _build_live_snapshot_attempt(
                     s_st_at, s_st_full = _fmt_short_and_full_dt(first_ts, now_year)
                     s_la_at, s_la_full = _fmt_short_and_full_dt(last_ts, now_year)
                     s_turns_ver = canonical_turns_ver[(spf, root_sid)]
-                    sessions_out.append(
-                        {
-                            "id": _dom_id(spf[:3].lower(), root_sid),
-                            "rawId": root_sid,
-                            "turnsVer": s_turns_ver,
-                            "ageHours": age_h,
-                            "when": format_relative_age(last_ts, now),
-                            "startedTs": first_ts,
-                            "lastTs": last_ts,
-                            "startedAt": s_st_at,
-                            "lastActiveAt": s_la_at,
-                            "startedFull": s_st_full,
-                            "lastActiveFull": s_la_full,
-                            "pf": spf,
-                            "client": s_client,
-                            "model": dom_model,
-                            "title": title,
-                            "calls": len(all_member_win_rows),
-                            "mainCalls": main_calls_cnt,
-                            "winCalls": len(main_win_rows),
-                            "truncated": s_truncated,
+                    s_uniq_models = sorted({str(r[_I_MODEL]) for r in all_member_win_rows if r[_I_MODEL]})
+                    s_entry: dict[str, Any] = {
+                        "id": _dom_id(spf[:3].lower(), root_sid),
+                        "rawId": root_sid,
+                        "turnsVer": s_turns_ver,
+                        "ageHours": age_h,
+                        "when": format_relative_age(last_ts, now),
+                        "startedTs": first_ts,
+                        "lastTs": last_ts,
+                        "startedAt": s_st_at,
+                        "lastActiveAt": s_la_at,
+                        "startedFull": s_st_full,
+                        "lastActiveFull": s_la_full,
+                        "pf": spf,
+                        "client": s_client,
+                        "model": dom_model,
+                        "title": title,
+                        "calls": len(all_member_win_rows),
+                        "mainCalls": main_calls_cnt,
+                        "winCalls": len(main_win_rows),
+                        "truncated": s_truncated,
+                        "cache": s_cache,
+                        "cacheBreak": {
+                            "read": s_cache,
+                            "write": s_cwrite,
+                            "warm": s_warm,
+                            "note": (
+                                f"主会话 {main_calls_cnt} 轮"
+                                + (f" + {len(children_out)} 个子会话" if children_out else "")
+                                + f" · 续轮缓存命中 {s_warm:.1f}%"
+                            ),
+                        },
+                        "tag": tag,
+                        "ttft": roll_ttft,
+                        "ttftEst": roll_ttft_est,
+                        "e2eTps": roll_e2e,
+                        "rawTps": roll_raw,
+                        "rawEst": roll_raw_est,
+                        "fitR": s_fit["r"] if s_fit else None,
+                        "fitN": s_fit["n"] if s_fit else 0,
+                        "fitSrc": ("本会话拟合" if s_own_fit else "同模型回归基准") if s_fit else "",
+                        "rollup": {
+                            "totK": roll_tot_k,
+                            "outK": roll_out_k,
                             "cache": s_cache,
-                            "cacheBreak": {
-                                "read": s_cache,
-                                "write": s_cwrite,
-                                "warm": s_warm,
-                                "note": (
-                                    f"主会话 {main_calls_cnt} 轮"
-                                    + (f" + {len(children_out)} 个子会话" if children_out else "")
-                                    + f" · 续轮缓存命中 {s_warm:.1f}%"
-                                ),
-                            },
-                            "tag": tag,
                             "ttft": roll_ttft,
                             "ttftEst": roll_ttft_est,
                             "e2eTps": roll_e2e,
+                            "visTps": roll_vis,
                             "rawTps": roll_raw,
                             "rawEst": roll_raw_est,
-                            "fitR": s_fit["r"] if s_fit else None,
-                            "fitN": s_fit["n"] if s_fit else 0,
-                            "fitSrc": ("本会话拟合" if s_own_fit else "同模型回归基准") if s_fit else "",
-                            "rollup": {
-                                "totK": roll_tot_k,
-                                "outK": roll_out_k,
-                                "cache": s_cache,
-                                "ttft": roll_ttft,
-                                "ttftEst": roll_ttft_est,
-                                "e2eTps": roll_e2e,
-                                "visTps": roll_vis,
-                                "rawTps": roll_raw,
-                                "rawEst": roll_raw_est,
-                                "durSec": round(roll_dur, 1),
-                                "idleSec": round(roll_idle_sec, 0),
-                                "cost": roll_cost,
-                            },
-                            "gapBins": sess_gap_bins,
-                            "children": children_out,
-                            "childSummary": child_summary,
-                            "turns": turns_out,
-                        }
-                    )
+                            "durSec": round(roll_dur, 1),
+                            "idleSec": round(roll_idle_sec, 0),
+                            "cost": roll_cost,
+                        },
+                        "gapBins": sess_gap_bins,
+                        "children": children_out,
+                        "childSummary": child_summary,
+                        "turns": turns_out,
+                    }
+                    if len(s_uniq_models) > 1:
+                        s_entry["models"] = s_uniq_models
+                    sessions_out.append(s_entry)
         finally:
             con.row_factory = prev_factory
 
@@ -4482,3 +4513,310 @@ def _build_live_snapshot_attempt(
         "sessions": sessions_out,
     }
     return snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig
+
+
+def _parse_archive_month_bounds(month: str) -> tuple[float, float] | None:
+    """Parse `YYYY-MM` into local-time `[start_ts, end_ts)` Unix epoch bounds."""
+    s = str(month or "").strip()
+    if len(s) != 7 or s[4] != "-":
+        return None
+    try:
+        y = int(s[:4])
+        m = int(s[5:7])
+        if y < 2000 or y > 2100 or m < 1 or m > 12:
+            return None
+        start_dt = datetime(y, m, 1)
+        end_dt = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
+        return start_dt.timestamp(), end_dt.timestamp()
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def list_archive_months(
+    store: TelemetryStore,
+    *,
+    con: sqlite3.Connection | None = None,
+) -> list[dict[str, Any]]:
+    """List all calendar months (`YYYY-MM`) present in local SQLite history with compact stats."""
+    own_con: sqlite3.Connection | None = None
+    c = con
+    try:
+        if c is None:
+            own_con = store._connect(readonly=True)
+            c = own_con
+        rows = c.execute(
+            """
+            SELECT strftime('%Y-%m', c.ts, 'unixepoch', 'localtime') AS ym,
+                   c.platform,
+                   COUNT(*) AS calls,
+                   COUNT(DISTINCT COALESCE(NULLIF(s.parent_session_id, ''), c.session_id)) AS sess,
+                   SUM(c.total_tokens) AS tot_tok,
+                   SUM(c.cost_usd) AS cost_usd
+            FROM calls c
+            LEFT JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
+            WHERE c.ts > 86400
+            GROUP BY ym, c.platform
+            ORDER BY ym DESC, c.platform ASC
+            """
+        ).fetchall()
+        by_month: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            ym = str(r[0] or "").strip()
+            if len(ym) != 7:
+                continue
+            entry = by_month.setdefault(
+                ym,
+                {"month": ym, "sessions": 0, "calls": 0, "totTok": 0, "costUsd": 0.0, "byPf": {}},
+            )
+            pf_name = str(r[1] or "")
+            calls_v = int(r[2] or 0)
+            sess_v = int(r[3] or 0)
+            tot_v = int(r[4] or 0)
+            cost_v = float(r[5] or 0.0)
+            entry["calls"] += calls_v
+            entry["sessions"] += sess_v
+            entry["totTok"] += tot_v
+            entry["costUsd"] += cost_v
+            if pf_name:
+                entry["byPf"][pf_name] = entry["byPf"].get(pf_name, 0) + sess_v
+        out: list[dict[str, Any]] = []
+        for ym in sorted(by_month.keys(), reverse=True):
+            e = by_month[ym]
+            out.append(
+                {
+                    "month": ym,
+                    "sessions": e["sessions"],
+                    "calls": e["calls"],
+                    "totTokM": round(e["totTok"] / 1_000_000.0, 2),
+                    "costUsd": round(e["costUsd"], 2),
+                    "byPf": e["byPf"],
+                }
+            )
+        return out
+    finally:
+        if own_con is not None:
+            try:
+                own_con.close()
+            except Exception:
+                pass
+
+
+def get_archive_month_sessions(
+    store: TelemetryStore,
+    month: str,
+    *,
+    pf: str = "all",
+    client: str = "all",
+    q: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    include_titles: bool = True,
+    paginate: bool = True,
+    con: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Query archived sessions for a specific calendar month (`YYYY-MM`) beyond the 30-day hot window."""
+    bounds = _parse_archive_month_bounds(month)
+    if bounds is None:
+        return {"ok": False, "error": "invalid_month"}
+    m_start, m_end = bounds
+    pf_f = str(pf or "all").strip()
+    cl_f = str(client or "all").strip()
+    q_low = str(q or "").strip().lower()
+    pg = max(1, int(page or 1))
+    ps = max(1, min(100, int(page_size or 20)))
+
+    own_con: sqlite3.Connection | None = None
+    c = con
+    try:
+        if c is None:
+            own_con = store._connect(readonly=True)
+            c = own_con
+        # Aggregate per (platform, session_id) in SQL first so we only scan month rows once.
+        where_parts = ["c.ts >= ? AND c.ts < ?"]
+        params: list[Any] = [m_start, m_end]
+        if pf_f and pf_f != "all":
+            where_parts.append("c.platform = ?")
+            params.append(pf_f)
+        if cl_f in ("native", "t3"):
+            where_parts.append("c.client = ?")
+            params.append(cl_f)
+        sql = (
+            "SELECT c.platform, c.session_id, "
+            "COUNT(*) AS calls, SUM(c.total_tokens) AS tot_tok, SUM(c.output_tokens) AS out_tok, "
+            "SUM(c.total_input) AS in_tok, SUM(c.cache_read) AS cr_tok, SUM(c.cost_usd) AS cost_usd, "
+            "SUM(COALESCE(c.duration_sec, 0.0) + COALESCE(c.tool_sec, 0.0)) AS dur_sec, "
+            "MIN(c.ts) AS min_ts, MAX(c.ts) AS max_ts, MAX(c.model_display) AS dom_model, "
+            "MAX(c.client) AS cli "
+            f"FROM calls c WHERE {' AND '.join(where_parts)} "
+            "GROUP BY c.platform, c.session_id"
+        )
+        agg_rows = c.execute(sql, params).fetchall()
+        if not agg_rows:
+            return {
+                "ok": True,
+                "month": month,
+                "total": 0,
+                "page": pg,
+                "pageSize": ps,
+                "summary": {"sessions": 0, "calls": 0, "totTokM": 0.0, "costUsd": 0.0},
+                "sessions": [],
+            }
+
+        # Load session metadata (title, client, parent_session_id) for matched sessions + parents
+        sess_meta: dict[tuple[str, str], tuple[str, str, str]] = {}
+        keys = [(str(r[0]), str(r[1])) for r in agg_rows]
+        pending = list(keys)
+        seen_meta_keys: set[tuple[str, str]] = set()
+        for _hop in range(3):
+            batch = [k for k in pending if k not in seen_meta_keys]
+            if not batch:
+                break
+            pending = []
+            for off in range(0, len(batch), 250):
+                chunk = batch[off : off + 250]
+                seen_meta_keys.update(chunk)
+                vals_sql = ",".join("(?,?)" for _ in chunk)
+                mp: list[Any] = []
+                for p_v, s_v in chunk:
+                    mp.append(p_v)
+                    mp.append(s_v)
+                for row_m in c.execute(
+                    f"WITH _k(pf, sid) AS (VALUES {vals_sql}) "
+                    "SELECT s.platform, s.session_id, s.title, s.client, s.parent_session_id "
+                    "FROM _k JOIN sessions s ON s.platform = _k.pf AND s.session_id = _k.sid",
+                    mp,
+                ).fetchall():
+                    rk = (str(row_m[0]), str(row_m[1]))
+                    par_id = str(row_m[4] or "").strip()
+                    sess_meta[rk] = (str(row_m[2] or ""), str(row_m[3] or ""), par_id)
+                    if par_id and (rk[0], par_id) not in seen_meta_keys:
+                        pending.append((rk[0], par_id))
+
+        def _resolve_root(spf: str, sid: str) -> str:
+            cur = sid
+            visited = {cur}
+            for _ in range(4):
+                info = sess_meta.get((spf, cur))
+                par = info[2] if info else ""
+                if not par or par in visited:
+                    break
+                visited.add(par)
+                cur = par
+            return cur
+
+        # Roll up child sessions into their root session within the month
+        roots: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in agg_rows:
+            spf = str(r[0])
+            sid = str(r[1])
+            root_sid = _resolve_root(spf, sid)
+            rk = (spf, root_sid)
+            calls_v = int(r[2] or 0)
+            tot_v = int(r[3] or 0)
+            out_v = int(r[4] or 0)
+            in_v = int(r[5] or 0)
+            cr_v = int(r[6] or 0)
+            cost_v = float(r[7] or 0.0)
+            dur_v = float(r[8] or 0.0)
+            min_t = float(r[9] or 0.0)
+            max_t = float(r[10] or 0.0)
+            mod_v = str(r[11] or "")
+            cli_v = str(r[12] or "native")
+
+            acc = roots.get(rk)
+            if acc is None:
+                rmeta = sess_meta.get(rk)
+                raw_title = (rmeta[0] if rmeta and rmeta[0] else f"{spf} 会话 {root_sid[:8]}")
+                r_client = (rmeta[1] if rmeta and rmeta[1] else cli_v) or "native"
+                acc = {
+                    "pf": spf,
+                    "rawId": root_sid,
+                    "title": raw_title,
+                    "client": r_client,
+                    "model": mod_v,
+                    "calls": 0,
+                    "children": 0,
+                    "totTok": 0,
+                    "outTok": 0,
+                    "inTok": 0,
+                    "crTok": 0,
+                    "cost": 0.0,
+                    "durSec": 0.0,
+                    "startedTs": min_t,
+                    "lastTs": max_t,
+                    "_bestCalls": -1,
+                }
+                roots[rk] = acc
+            acc["calls"] += calls_v
+            if sid != root_sid:
+                acc["children"] += 1
+            acc["totTok"] += tot_v
+            acc["outTok"] += out_v
+            acc["inTok"] += in_v
+            acc["crTok"] += cr_v
+            acc["cost"] += cost_v
+            acc["durSec"] += dur_v
+            if min_t > 0.0 and (acc["startedTs"] <= 0.0 or min_t < acc["startedTs"]):
+                acc["startedTs"] = min_t
+            if max_t > acc["lastTs"]:
+                acc["lastTs"] = max_t
+            if mod_v and calls_v > acc["_bestCalls"]:
+                acc["model"] = mod_v
+                acc["_bestCalls"] = calls_v
+
+        items: list[dict[str, Any]] = []
+        tot_calls_m = 0
+        tot_tok_m = 0
+        tot_cost_m = 0.0
+        for acc in roots.values():
+            title_use = acc["title"] if include_titles else f"{acc['pf']} Session {acc['rawId'][:8]}"
+            if q_low:
+                hay = f"{title_use} {acc['model']} {acc['rawId']} {acc['pf']}".lower()
+                if q_low not in hay:
+                    continue
+            tot_calls_m += acc["calls"]
+            tot_tok_m += acc["totTok"]
+            tot_cost_m += acc["cost"]
+            in_tok = acc["inTok"]
+            cache_pct = round((acc["crTok"] / in_tok) * 100.0, 1) if in_tok > 0 else 0.0
+            items.append(
+                {
+                    "pf": acc["pf"],
+                    "rawId": acc["rawId"],
+                    "title": title_use,
+                    "client": acc["client"],
+                    "model": acc["model"],
+                    "calls": acc["calls"],
+                    "children": acc["children"],
+                    "totK": round(acc["totTok"] / 1000.0, 1),
+                    "outK": round(acc["outTok"] / 1000.0, 1),
+                    "cache": cache_pct,
+                    "cost": round(acc["cost"], 2),
+                    "durSec": round(acc["durSec"], 1),
+                    "startedTs": round(acc["startedTs"], 1),
+                    "lastTs": round(acc["lastTs"], 1),
+                }
+            )
+        items.sort(key=lambda x: float(x["lastTs"]), reverse=True)
+        total_cnt = len(items)
+        sliced = items[(pg - 1) * ps : pg * ps] if paginate else items
+        return {
+            "ok": True,
+            "month": month,
+            "total": total_cnt,
+            "page": pg if paginate else 1,
+            "pageSize": ps if paginate else total_cnt,
+            "summary": {
+                "sessions": total_cnt,
+                "calls": tot_calls_m,
+                "totTokM": round(tot_tok_m / 1_000_000.0, 2),
+                "costUsd": round(tot_cost_m, 2),
+            },
+            "sessions": sliced,
+        }
+    finally:
+        if own_con is not None:
+            try:
+                own_con.close()
+            except Exception:
+                pass

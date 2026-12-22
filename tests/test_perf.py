@@ -799,6 +799,7 @@ class TestBackendPerformance(unittest.TestCase):
 
             with (
                 mock.patch("agent_confluo.server.sync_agy_quota", return_value=([], now, "cooldown_15s")),
+                mock.patch("agent_confluo.server.sync_codex_quota", return_value=(None, now, "cooldown_15s")),
                 mock.patch.object(store, "sync", side_effect=AssertionError("should not sync on cooldown")),
             ):
                 res = ctx.sync_quotas(force=True, policy="open15m")

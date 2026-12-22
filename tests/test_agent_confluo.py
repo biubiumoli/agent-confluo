@@ -1964,11 +1964,17 @@ class TestParsersAndReconciliation(unittest.TestCase):
 
             # 4. sync_quotas only increments _quota_rev when note == 'synced'
             ctx = ConfluoContext(store=store, demo=False, bound_port=7890)
-            with patch("agent_confluo.server.sync_agy_quota", return_value=([], 100.0, "cached")):
+            with (
+                patch("agent_confluo.server.sync_agy_quota", return_value=([], 100.0, "cached")),
+                patch("agent_confluo.server.sync_codex_quota", return_value=(None, 100.0, "cached")),
+            ):
                 r1 = ctx.sync_quotas(force=False, min_cooldown_sec=900)
                 self.assertFalse(r1["refreshed"])
                 self.assertEqual(ctx._quota_rev, 0)
-            with patch("agent_confluo.server.sync_agy_quota", return_value=([], 200.0, "synced")):
+            with (
+                patch("agent_confluo.server.sync_agy_quota", return_value=([], 200.0, "synced")),
+                patch("agent_confluo.server.sync_codex_quota", return_value=(None, 100.0, "cached")),
+            ):
                 r2 = ctx.sync_quotas(force=False, min_cooldown_sec=900)
                 self.assertTrue(r2["refreshed"])
                 self.assertEqual(ctx._quota_rev, 1)
@@ -3706,6 +3712,520 @@ class TestParsersAndReconciliation(unittest.TestCase):
             tot_t_pct = sum(tk["quotaEstPct"] for tk in r1["tasks"]) + r1["unlinkedQuotaEstPct"]
             self.assertAlmostEqual(tot_t_sec, r1["activeSec"], delta=0.5)
             self.assertAlmostEqual(tot_t_pct, r1["quotaEstPct"], delta=0.2)
+
+    def test_codex_app_server_quota_sync_staleness_and_merge(self) -> None:
+        """Issue #5: on-demand codex app-server quota sync, freshness merge, staleness & cache coexistence."""
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from agent_confluo.server import ConfluoContext
+        from agent_confluo.parsers import (
+            load_cached_agy_quota,
+            load_cached_codex_quota,
+            normalize_codex_app_server_rate_limits,
+            sync_codex_quota,
+        )
+        from agent_confluo.parsers import codex as codex_mod
+        from agent_confluo.parsers.common import update_quota_cache_dict
+
+        now = time.time()
+
+        # 1. Normalization handles real `codex app-server` camelCase schema and strips sensitive fields
+        raw_rpc_result = {
+            "ordinaryUsageAllowed": True,
+            "accountId": "secret-account-uuid-must-not-persist",
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {"usedPercent": 72, "windowDurationMins": 10080, "resetsAt": int(now + 4 * 86400)},
+                "secondary": {"usedPercent": 15, "windowDurationMins": 300, "resetsAt": int(now + 7200)},
+                "credits": {"hasCredits": True, "balance": "99.99"},
+                "planType": "prolite",
+            },
+        }
+        norm = normalize_codex_app_server_rate_limits(raw_rpc_result)
+        self.assertIsNotNone(norm)
+        assert norm is not None
+        self.assertEqual(norm["plan_type"], "prolite")
+        self.assertEqual(norm["primary"]["used_percent"], 72.0)
+        self.assertEqual(norm["primary"]["window_minutes"], 10080)
+        self.assertEqual(norm["secondary"]["used_percent"], 15.0)
+        self.assertEqual(norm["secondary"]["window_minutes"], 300)
+        self.assertNotIn("accountId", norm)
+        self.assertNotIn("credits", norm)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026" / "12"
+            sess_dir.mkdir(parents=True)
+
+            # Old local JSONL snapshot from 4 days ago whose 7d cycle has already expired 1 day ago
+            old_ts = now - 4 * 86400.0
+            old_reset = int(now - 86400.0)
+            old_file = sess_dir / "rollout-old.jsonl"
+            old_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": datetime.fromtimestamp(old_ts, tz=timezone.utc).isoformat(), "type": "session_meta", "payload": {"id": "cdx-old-1"}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(old_ts + 1, tz=timezone.utc).isoformat(), "type": "turn_context", "payload": {"model": "gpt-5.4", "effort": "high"}}),
+                        json.dumps(
+                            {
+                                "timestamp": datetime.fromtimestamp(old_ts + 2, tz=timezone.utc).isoformat(),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 100, "reasoning_output_tokens": 20, "total_tokens": 1100},
+                                        "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 100, "reasoning_output_tokens": 20, "total_tokens": 1100},
+                                    },
+                                    "rate_limits": {
+                                        "plan_type": "prolite",
+                                        "primary": {"used_percent": 1.0, "window_minutes": 10080, "resets_at": old_reset},
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                codex_root=cdx_root,
+                agy_root=root / "no_agy",
+                claude_root=root / "no_claude",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+
+            # Pre-seed an AGY pool entry in quota_cache.json to verify atomic coexistence
+            update_quota_cache_dict(
+                store.quota_cache_path,
+                {
+                    "synced_ts": now - 120.0,
+                    "pools": [{"id": "agy-gemini", "label": "AGY · Gemini 池", "plan": "Pro", "w7d": {"rem": 80, "reset_ts": now + 86400}}],
+                },
+            )
+
+            # 2. Before sync: expired local snapshot MUST be clearly marked expired/stale (not misleading live)
+            snap_stale = build_live_snapshot(store, rng="7d", now_ts=now)
+            cdx_q_before = [q for q in snap_stale["quotas"] if q["platform"] == "Codex"][0]
+            self.assertEqual(cdx_q_before["w7d"]["rem"], 99)
+            self.assertTrue(cdx_q_before["expired"])
+            self.assertTrue(cdx_q_before["stale"])
+            self.assertEqual(cdx_q_before["w7d"]["reset"], "周期已过 · 待同步")
+            self.assertEqual(cdx_q_before["sourceKind"], "local_jsonl")
+            self.assertTrue(cdx_q_before["canSync"])
+
+            # 3. Manual policy with force=False performs ZERO external calls
+            ctx = ConfluoContext(store=store, demo=False, bound_port=7890)
+            with patch.object(codex_mod, "_query_codex_app_server_rate_limits", side_effect=AssertionError("must not invoke in manual mode")):
+                res_manual = ctx.sync_quotas(force=False, policy="manual")
+            self.assertEqual(res_manual["status"], "skipped_manual")
+            self.assertFalse(res_manual["refreshed"])
+
+            # 4. Missing codex CLI degrades cleanly without breaking local fallback
+            codex_mod._LAST_CODEX_FAIL_TS = 0.0
+            with (
+                patch("agent_confluo.server.sync_agy_quota", return_value=([], 0.0, "agy_not_found")),
+                patch.object(codex_mod, "_find_codex_binary", return_value=None),
+            ):
+                res_missing = ctx.sync_quotas(force=True, policy="open15m")
+            self.assertTrue(res_missing["codexMissing"])
+            self.assertFalse(res_missing["refreshed"])
+
+            # 5. Clicking sync invokes official codex app-server, writes cache without clobbering AGY, updates UI snapshot
+            codex_mod._LAST_CODEX_FAIL_TS = 0.0
+            with (
+                patch("agent_confluo.server.sync_agy_quota", return_value=([], 0.0, "agy_not_found")),
+                patch.object(codex_mod, "_find_codex_binary", return_value="/usr/local/bin/codex"),
+                patch.object(codex_mod, "_query_codex_app_server_rate_limits", return_value=(norm, "synced")),
+            ):
+                res_sync = ctx.sync_quotas(force=True, policy="open15m")
+            self.assertTrue(res_sync["synced"])
+            self.assertTrue(res_sync["refreshed"])
+            self.assertTrue(res_sync["codexSynced"])
+            self.assertEqual(res_sync["codexStatus"], "synced")
+
+            # Verify AGY cache entry survived intact alongside Codex entry
+            agy_cols, _ = load_cached_agy_quota(store.quota_cache_path, now_ts=now)
+            self.assertEqual(len(agy_cols), 1)
+            self.assertEqual(agy_cols[0].id, "agy-gemini")
+            cached_cdx_rl, cached_cdx_ts = load_cached_codex_quota(store.quota_cache_path)
+            self.assertIsNotNone(cached_cdx_rl)
+            self.assertGreater(cached_cdx_ts, old_ts)
+
+            snap_synced = build_live_snapshot(store, rng="7d", now_ts=time.time() + 1.0)
+            cdx_q_after = [q for q in snap_synced["quotas"] if q["platform"] == "Codex"][0]
+            self.assertEqual(cdx_q_after["w7d"]["rem"], 28)
+            self.assertEqual(cdx_q_after["w5h"]["rem"], 85)
+            self.assertFalse(cdx_q_after["expired"])
+            self.assertFalse(cdx_q_after["stale"])
+            self.assertEqual(cdx_q_after["sourceKind"], "app_server")
+            self.assertFalse(cdx_q_after["liveLocal"])
+
+            # 6. 15s burst guard prevents repeated clicks from spamming app-server
+            with (
+                patch.object(codex_mod, "_find_codex_binary", return_value="/usr/local/bin/codex"),
+                patch.object(codex_mod, "_query_codex_app_server_rate_limits", side_effect=AssertionError("should hit 15s cooldown")),
+            ):
+                _, _, cd_note = sync_codex_quota(store.quota_cache_path, force=True)
+            self.assertEqual(cd_note, "cooldown_15s")
+
+            # 7. Newer local JSONL write automatically supersedes older app-server cache & short-circuits non-forced RPC
+            fresh_ts = time.time() + 5.0
+            new_file = sess_dir / "rollout-fresh.jsonl"
+            new_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": datetime.fromtimestamp(fresh_ts - 2, tz=timezone.utc).isoformat(), "type": "session_meta", "payload": {"id": "cdx-new-1"}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(fresh_ts - 1, tz=timezone.utc).isoformat(), "type": "turn_context", "payload": {"model": "gpt-5.4", "effort": "high"}}),
+                        json.dumps(
+                            {
+                                "timestamp": datetime.fromtimestamp(fresh_ts, tz=timezone.utc).isoformat(),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "last_token_usage": {"input_tokens": 1200, "cached_input_tokens": 800, "output_tokens": 150, "reasoning_output_tokens": 30, "total_tokens": 1350},
+                                        "total_token_usage": {"input_tokens": 1200, "cached_input_tokens": 800, "output_tokens": 150, "reasoning_output_tokens": 30, "total_tokens": 1350},
+                                    },
+                                    "rate_limits": {
+                                        "plan_type": "prolite",
+                                        "primary": {"used_percent": 76.0, "window_minutes": 10080, "resets_at": int(fresh_ts + 4 * 86400)},
+                                    },
+                                },
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store.sync()
+            snap_local_wins = build_live_snapshot(store, rng="7d", now_ts=fresh_ts + 2.0)
+            cdx_q_local = [q for q in snap_local_wins["quotas"] if q["platform"] == "Codex"][0]
+            self.assertEqual(cdx_q_local["w7d"]["rem"], 24)
+            self.assertEqual(cdx_q_local["sourceKind"], "local_jsonl")
+            self.assertTrue(cdx_q_local["liveLocal"])
+            self.assertFalse(cdx_q_local["expired"])
+            self.assertFalse(cdx_q_local["stale"])
+
+            # Non-forced sync short-circuits with local_fresh (zero subprocess)
+            rl_now, rl_now_ts = store.get_latest_codex_rate_limits()
+            with patch.object(codex_mod, "_query_codex_app_server_rate_limits", side_effect=AssertionError("fresh local JSONL must short-circuit")):
+                _, _, lf_note = sync_codex_quota(
+                    store.quota_cache_path,
+                    force=False,
+                    min_cooldown_sec=900,
+                    local_jsonl_ts=time.time() - 30.0,
+                    local_jsonl_rl=rl_now,
+                )
+            self.assertEqual(lf_note, "local_fresh")
+
+    def test_cloud_v2_dedup_bucketed_turns_archives_t3_import_filter_and_pricing(self) -> None:
+        """Verify P0/P1/P2 cloud v2 dedup, bucketed turns, monthly archives, T3 import exclusion & 2026 pricing."""
+        from datetime import datetime, timezone
+        from agent_confluo.aggregator import get_archive_month_sessions, list_archive_months
+        from agent_confluo.cloud_sync import (
+            _pack_turns_into_buckets,
+            build_cloud_packs,
+            make_snapshot_key,
+            unpack_binary_entries,
+        )
+        from agent_confluo.parsers.t3_code import load_t3_session_map
+        from agent_confluo.pricing import lookup_rate
+        from agent_confluo.server import ConfluoContext
+
+        # 1. Calibrated 2026 official API standard rates
+        self.assertEqual(lookup_rate("gpt-6.3-astra").input_per_1m, 8.00)
+        self.assertEqual(lookup_rate("gpt-6.3-astra").output_per_1m, 40.00)
+        self.assertEqual(lookup_rate("gpt-6.2-sol").input_per_1m, 2.00)
+        self.assertEqual(lookup_rate("gpt-6-luna").input_per_1m, 0.10)
+        self.assertEqual(lookup_rate("gemini-4-carbon").input_per_1m, 4.00)
+        self.assertEqual(lookup_rate("gemini-4-neon").input_per_1m, 3.00)
+        self.assertEqual(lookup_rate("gemini-4-hydrogen-tiered-high").input_per_1m, 1.50)
+        self.assertEqual(lookup_rate("gemini-3.8-flash").input_per_1m, 0.75)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 2. T3 statev2.sqlite with BOTH a real T3 thread AND an `import:codex:*` native history import
+            t3_db = root / "statev2.sqlite"
+            con = sqlite3.connect(str(t3_db))
+            con.execute(
+                "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, payload_json TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE provider_session_runtime (thread_id TEXT, resume_cursor_json TEXT, runtime_payload_json TEXT)"
+            )
+            real_sid = "11111111-2222-3333-4444-555555555555"
+            imp_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                ("thread-real-1", "Real T3 Thread", json.dumps({"createdBy": "user", "creationSource": "web"})),
+            )
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?)",
+                (f"import:codex:{imp_sid}", "Imported Native Codex", json.dumps({"createdBy": "system", "creationSource": "server"})),
+            )
+            con.execute(
+                "INSERT INTO provider_session_runtime VALUES (?, ?, ?)",
+                ("thread-real-1", json.dumps({"sessionId": real_sid}), "{}"),
+            )
+            con.execute(
+                "INSERT INTO provider_session_runtime VALUES (?, ?, ?)",
+                (
+                    f"import:codex:{imp_sid}",
+                    json.dumps({"threadId": imp_sid}),
+                    json.dumps({"importedTranscripts": [{"providerSessionId": imp_sid}]}),
+                ),
+            )
+            con.commit()
+            con.close()
+
+            detected, t3_map = load_t3_session_map([t3_db])
+            self.assertTrue(detected)
+            self.assertIn(real_sid, t3_map)
+            self.assertNotIn(imp_sid, t3_map, "Imported native Codex thread MUST NOT be attributed to T3")
+
+            # 3. Store with BOTH a closed historical month (2 months ago) AND current-month Codex + Pi sessions
+            now = time.time()
+            cur_dt = datetime.fromtimestamp(now)
+            prev_y, prev_m = (cur_dt.year - 1, 11) if cur_dt.month <= 2 else (cur_dt.year, cur_dt.month - 2)
+            old_ym = f"{prev_y:04d}-{prev_m:02d}"
+            old_ts = datetime(prev_y, prev_m, 15, 12, 0, 0).timestamp()
+
+            cdx_root = root / "codex"
+            sess_dir = cdx_root / "sessions" / "2026"
+            sess_dir.mkdir(parents=True)
+            (sess_dir / f"rollout-old-{imp_sid}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": datetime.fromtimestamp(old_ts, tz=timezone.utc).isoformat(), "type": "session_meta", "payload": {"id": imp_sid}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(old_ts + 1, tz=timezone.utc).isoformat(), "type": "turn_context", "payload": {"model": "gpt-6.3-astra", "effort": "high"}}),
+                        json.dumps({
+                            "timestamp": datetime.fromtimestamp(old_ts + 2, tz=timezone.utc).isoformat(),
+                            "type": "token_usage_record",
+                            "payload": {"response_id": "r_old", "usage": {"input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 200, "reasoning_output_tokens": 40}},
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (sess_dir / f"rollout-cur-{real_sid}.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": datetime.fromtimestamp(now - 300, tz=timezone.utc).isoformat(), "type": "session_meta", "payload": {"id": real_sid}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(now - 299, tz=timezone.utc).isoformat(), "type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "medium"}}),
+                        json.dumps({
+                            "timestamp": datetime.fromtimestamp(now - 290, tz=timezone.utc).isoformat(),
+                            "type": "token_usage_record",
+                            "payload": {"response_id": "r_cur", "usage": {"input_tokens": 8000, "cached_input_tokens": 6000, "output_tokens": 300, "reasoning_output_tokens": 20}},
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                codex_root=cdx_root,
+                agy_root=root / "no_agy",
+                claude_root=root / "no_claude",
+                pi_root=root / "no_pi",
+                t3_db_paths=[t3_db],
+            )
+            store.sync()
+
+            # Verify archive month discovery & querying beyond 30d
+            months = list_archive_months(store)
+            month_keys = [m["month"] for m in months]
+            self.assertIn(old_ym, month_keys)
+            old_arch = get_archive_month_sessions(store, old_ym)
+            self.assertTrue(old_arch["ok"])
+            self.assertEqual(old_arch["total"], 1)
+            self.assertEqual(old_arch["sessions"][0]["rawId"], imp_sid)
+            self.assertEqual(old_arch["sessions"][0]["client"], "native")
+
+            # Verify cloud v2 pack:snaps lossless dedup + shared block + closed month archive pack
+            ctx = ConfluoContext(store=store, demo=False, bound_port=7890)
+            meta, packs = build_cloud_packs(ctx, host_label="V2Host")
+            self.assertEqual(meta["schema"], "confluo-cloud-v2")
+            self.assertIn("pack:snaps", packs)
+            self.assertIn("pack:turns", packs)
+            self.assertIn(f"pack:archive:{old_ym}", packs)
+            self.assertTrue(any(m["month"] == old_ym for m in meta["archiveMonths"]))
+
+            unpacked = unpack_binary_entries(packs["pack:snaps"][0])
+            self.assertIn("shared", unpacked)
+            shared_obj = json.loads(unpacked["shared"].decode("utf-8"))
+            self.assertIn("actT3", shared_obj)
+            self.assertIn("quotas", shared_obj)
+            # 7d|all|all stays self-contained; 30d|all|all strips actDays (usesShared); sub-slices strip sessions (sessionsFromAll)
+            s7_all = json.loads(unpacked[make_snapshot_key("7d", "all", "all")].decode("utf-8"))
+            self.assertIn("actDays", s7_all)
+            self.assertIn("sessions", s7_all)
+            s30_all = json.loads(unpacked[make_snapshot_key("30d", "all", "all")].decode("utf-8"))
+            self.assertNotIn("actDays", s30_all)
+            self.assertTrue(s30_all["meta"]["cloud"]["usesShared"])
+            self.assertIn("sessions", s30_all)
+            s7_cdx = json.loads(unpacked[make_snapshot_key("7d", "Codex", "all")].decode("utf-8"))
+            self.assertNotIn("sessions", s7_cdx)
+            self.assertTrue(s7_cdx["meta"]["cloud"]["sessionsFromAll"])
+            self.assertEqual(s7_cdx["meta"]["cloud"]["sessionsTotal"], 1)
+
+            # 4. Verify bucketed pack:turns overflow splitting (`pack:turns` + `pack:turns:1`)
+            fake_turns = [
+                (f"turn:Codex|s{i}", (f'{{"ok":true,"sid":"s{i}","pad":"' + "x" * 2000 + '"}').encode("utf-8"), f"h{i}")
+                for i in range(6)
+            ]
+            kept_t, t_packs, overflow_map = _pack_turns_into_buckets(
+                fake_turns,
+                bucket_max_raw=5000,
+                bucket_max_gz=5000,
+                max_buckets=4,
+            )
+            self.assertEqual(len(kept_t), 6)
+            self.assertIn("pack:turns", t_packs)
+            self.assertIn("pack:turns:1", t_packs)
+            self.assertGreater(len(overflow_map), 0)
+            for tk, bname in overflow_map.items():
+                self.assertTrue(bname.startswith("pack:turns:"))
+                self.assertIn(tk, unpack_binary_entries(t_packs[bname][0]))
+
+    def test_codex_priority_service_tier_2x_and_agy_db_tail_recovery(self) -> None:
+        """Verify Codex `service_tier=priority` (Fast 2x) billing & Antigravity `.db` tail call recovery."""
+        from datetime import datetime, timezone
+        from agent_confluo.parsers.antigravity import parse_agy_file
+        from agent_confluo.parsers.codex import parse_codex_file
+        from agent_confluo.pricing import compute_cost_and_savings, service_tier_multiplier
+
+        self.assertEqual(service_tier_multiplier("priority"), 2.0)
+        self.assertEqual(service_tier_multiplier("fast"), 2.0)
+        self.assertEqual(service_tier_multiplier("flex"), 0.5)
+        self.assertEqual(service_tier_multiplier(""), 1.0)
+
+        c_std, s_std = compute_cost_and_savings("gpt-6.3-astra", 1_000_000, 1_000_000, 0, 100_000)
+        c_pri, s_pri = compute_cost_and_savings("gpt-6.3-astra", 1_000_000, 1_000_000, 0, 100_000, service_tier="priority")
+        self.assertAlmostEqual(c_pri, c_std * 2.0, places=6)
+        self.assertAlmostEqual(s_pri, s_std * 2.0, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = time.time()
+
+            # 1. Codex session with `thread_settings_applied` -> `service_tier: priority`
+            cdx_file = root / "rollout-fast.jsonl"
+            cdx_file.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"timestamp": datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat(), "type": "session_meta", "payload": {"id": "fast-sess-1"}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(now - 59, tz=timezone.utc).isoformat(), "type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high", "service_tier": "priority"}}}),
+                        json.dumps({"timestamp": datetime.fromtimestamp(now - 50, tz=timezone.utc).isoformat(), "type": "token_usage_record", "payload": {"response_id": "r_fast_1", "usage": {"input_tokens": 100_000, "cached_input_tokens": 80_000, "output_tokens": 2_000, "reasoning_output_tokens": 200}}}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_cdx = parse_codex_file(cdx_file)
+            self.assertEqual(len(res_cdx.calls), 1)
+            self.assertEqual(res_cdx.calls[0].service_tier, "priority")
+            self.assertIn("fast", res_cdx.calls[0].model_sub.lower())
+
+            # 2. Antigravity truncated transcript.jsonl (1 call) + sibling .db with 2 calls (1 matched + 1 tail enum 1535)
+            def _varint(v: int) -> bytes:
+                out = bytearray()
+                while True:
+                    b = v & 0x7F
+                    v >>= 7
+                    if v:
+                        out.append(b | 0x80)
+                    else:
+                        out.append(b)
+                        break
+                return bytes(out)
+
+            def _field_varint(fn: int, v: int) -> bytes:
+                return _varint((fn << 3) | 0) + _varint(v)
+
+            def _field_bytes(fn: int, b: bytes) -> bytes:
+                return _varint((fn << 3) | 2) + _varint(len(b)) + b
+
+            def _mk_gm(enum_id: int, unc: int, cr: int, out_t: int, lsi: int, req_id: str) -> bytes:
+                usage = _field_varint(1, enum_id) + _field_varint(2, unc) + _field_varint(3, out_t) + _field_varint(5, cr)
+                tag_lsi = _field_bytes(1, b"last_step_index") + _field_bytes(2, str(lsi).encode())
+                tag_req = _field_bytes(1, b"request_id") + _field_bytes(2, req_id.encode())
+                chat = _field_bytes(4, usage) + _field_bytes(20, tag_lsi) + _field_bytes(20, tag_req)
+                return _field_bytes(1, chat)
+
+            cid = "deadbeef-1111-2222-3333-444455556666"
+            tr_path = root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            tr_path.parent.mkdir(parents=True)
+            tr_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "step_index": 0, "created_at": datetime.fromtimestamp(now - 110, tz=timezone.utc).isoformat(), "content": "Tail recovery test"}),
+                        json.dumps({
+                            "type": "PLANNER_RESPONSE",
+                            "step_index": 2,
+                            "created_at": datetime.fromtimestamp(now - 100, tz=timezone.utc).isoformat(),
+                            "model": "gemini-4-neon-xhigh",
+                            "input_tokens": 5000,
+                            "cache_read_tokens": 10000,
+                            "output_tokens": 200,
+                        }),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            conv_db = root / "conversations" / f"{cid}.db"
+            conv_db.parent.mkdir(parents=True)
+            dcon = sqlite3.connect(str(conv_db))
+            dcon.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+            dcon.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)")
+            dcon.execute("INSERT INTO gen_metadata VALUES (0, ?)", (_mk_gm(1535, 5000, 10000, 200, 1, "req-matched"),))
+            dcon.execute("INSERT INTO gen_metadata VALUES (1, ?)", (_mk_gm(1535, 3000, 20000, 450, 5, "req-tail-only"),))
+            ts_msg = _field_bytes(1, _field_varint(1, int(now - 40)))
+            dcon.execute("INSERT INTO steps VALUES (6, 15, ?, NULL)", (ts_msg,))
+            dcon.commit()
+            dcon.close()
+
+            res_agy = parse_agy_file(tr_path)
+            self.assertEqual(len(res_agy.calls), 2, "Must recover the tail call present only in .db without double counting")
+            self.assertEqual(res_agy.calls[1].model_raw, "gemini-4-neon-xhigh")
+            self.assertEqual(res_agy.calls[1].cache_read_tokens, 20000)
+            self.assertEqual(res_agy.calls[1].output_tokens, 450)
+
+            # 3. Stratified same-model cacheSpeedup eliminates cross-model Simpson's paradox
+            from agent_confluo.aggregator import _compute_rate_and_latency_stats
+
+            simpson_rows = []
+            # Slow flagship model: 20 high-cache turns (8s TTFT) vs 4 low-cache turns (12s TTFT) -> cache saves 4s!
+            for i in range(20):
+                simpson_rows.append({"ts": now - 100 + i, "platform": "Antigravity", "model_display": "SlowModel", "total_tokens": 50000, "total_input": 49000, "cache_read": 45000, "output_tokens": 1000, "reasoning_tokens": 0, "duration_sec": 12.0, "ttft_sec": 8.0, "has_native_timing": 1, "is_retry": 0, "is_error": 0})
+            for i in range(4):
+                simpson_rows.append({"ts": now - 70 + i, "platform": "Antigravity", "model_display": "SlowModel", "total_tokens": 50000, "total_input": 49000, "cache_read": 5000, "output_tokens": 1000, "reasoning_tokens": 0, "duration_sec": 16.0, "ttft_sec": 12.0, "has_native_timing": 1, "is_retry": 0, "is_error": 0})
+            # Fast model: 4 high-cache turns (1.5s TTFT) vs 20 low-cache turns (2.5s TTFT) -> cache saves 1s!
+            # (Raw pooled would invert: hiP50=8.0s > loP50=2.5s; stratified MUST preserve hiP50 < loP50!)
+            for i in range(4):
+                simpson_rows.append({"ts": now - 50 + i, "platform": "Codex", "model_display": "FastModel", "total_tokens": 20000, "total_input": 19000, "cache_read": 17000, "output_tokens": 1000, "reasoning_tokens": 0, "duration_sec": 4.0, "ttft_sec": 1.5, "has_native_timing": 1, "is_retry": 0, "is_error": 0})
+            for i in range(20):
+                simpson_rows.append({"ts": now - 30 + i, "platform": "Codex", "model_display": "FastModel", "total_tokens": 20000, "total_input": 19000, "cache_read": 2000, "output_tokens": 1000, "reasoning_tokens": 0, "duration_sec": 5.0, "ttft_sec": 2.5, "has_native_timing": 1, "is_retry": 0, "is_error": 0})
+
+            sp_stats = _compute_rate_and_latency_stats(simpson_rows)["cacheSpeedup"]
+            self.assertIsNotNone(sp_stats)
+            assert sp_stats is not None
+            self.assertTrue(sp_stats["stratified"])
+            self.assertEqual(sp_stats["modelCount"], 2)
+            # Equal weights (24 each): hiP50 = (8.0 + 1.5)/2 = 4.75s, loP50 = (12.0 + 2.5)/2 = 7.25s
+            self.assertAlmostEqual(sp_stats["hiP50"], 4.75, places=2)
+            self.assertAlmostEqual(sp_stats["loP50"], 7.25, places=2)
+            self.assertLess(sp_stats["hiP50"], sp_stats["loP50"])
 
 
 if __name__ == "__main__":

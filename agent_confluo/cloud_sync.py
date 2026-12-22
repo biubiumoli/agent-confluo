@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime
 import gzip
 import hashlib
 import json
@@ -40,19 +41,24 @@ import urllib.request
 from typing import Any
 
 from . import __version__
-from .aggregator import get_session_all_turns
+from .aggregator import get_archive_month_sessions, get_session_all_turns, list_archive_months
 from .cache import default_cache_dir
 from .server import ConfluoContext, create_server
 from .updater import load_cached_update_status
 
 
-_MAX_TURNS_SESSIONS = 160
+_MAX_TURNS_SESSIONS = 320
+_TURN_BUCKET_MAX_RAW_BYTES = 5 * 1024 * 1024
+_TURN_BUCKET_MAX_GZ_BYTES = 2 * 1024 * 1024
+_MAX_TURN_BUCKETS = 4
+_MAX_ARCHIVE_MONTHS = 24
+_MAX_ARCHIVE_MONTH_RAW_BYTES = 4 * 1024 * 1024
 MAX_PACK_RAW_BYTES = 18 * 1024 * 1024
 MAX_PACK_GZ_BYTES = 7 * 1024 * 1024
 _RANGES = ("1h", "today", "1d", "7d", "30d")
 _RANGE_PRIORITY = {"7d": 0, "1d": 1, "today": 2, "1h": 3, "30d": 4}
 _CLIENT_PRIORITY = {"all": 0, "native": 1, "t3": 2}
-_SLIM_MODEL_STRIP_KEYS = ("actDays", "quotas", "sources")
+_SLIM_MODEL_STRIP_KEYS = ("actDays", "actMonthCols", "quotas", "sources")
 
 
 def default_cloud_config_path() -> Path:
@@ -333,21 +339,95 @@ def _fit_turns_within_budgets(
     return turn_entries[:best_k], best_blob
 
 
+def _pack_turns_into_buckets(
+    turn_entries: list[tuple[str, bytes, str]],
+    *,
+    bucket_max_raw: int,
+    bucket_max_gz: int,
+    max_buckets: int = _MAX_TURN_BUCKETS,
+) -> tuple[list[tuple[str, bytes, str]], dict[str, tuple[bytes, str]], dict[str, str]]:
+    """Split recency-ordered session turns into size-bounded `pack:turns`, `pack:turns:1`, ... buckets.
+
+    Bucket 0 keeps the legacy key `pack:turns` for 100% backwards compatibility; overflow buckets
+    use `pack:turns:1..N` and are indexed via `overflow_map` (`{turn_key: bucket_key}`).
+    """
+    if not turn_entries:
+        return [], {}, {}
+
+    kept_all: list[tuple[str, bytes, str]] = []
+    packs_out: dict[str, tuple[bytes, str]] = {}
+    overflow_map: dict[str, str] = {}
+    remaining = list(turn_entries)
+
+    for b_idx in range(max(1, int(max_buckets))):
+        if not remaining:
+            break
+        kept, blob = _fit_turns_within_budgets(
+            remaining,
+            max_raw=bucket_max_raw,
+            max_gz=bucket_max_gz,
+        )
+        if not kept or blob is None:
+            # Skip an oversized single-session outlier so subsequent sessions can still pack
+            if len(remaining) > 1:
+                remaining = remaining[1:]
+                continue
+            break
+        bkey = "pack:turns" if b_idx == 0 else f"pack:turns:{b_idx}"
+        sig_parts = sorted((k, h) for k, _, h in kept)
+        bhash = _sha256_hex(_canonical_json_bytes({"t": sig_parts}))
+        packs_out[bkey] = (blob, bhash)
+        kept_all.extend(kept)
+        if b_idx > 0:
+            for k, _, _ in kept:
+                overflow_map[k] = bkey
+        remaining = remaining[len(kept) :]
+    return kept_all, packs_out, overflow_map
+
+
+def _extract_sparse_t3_activity(act_days: Any) -> dict[str, dict[str, float]]:
+    """Extract only non-zero daily T3 token entries `{YYYY-MM-DD: {pf: tokM}}` (~1–3 KB total)."""
+    out: dict[str, dict[str, float]] = {}
+    if not isinstance(act_days, list):
+        return out
+    for day in act_days:
+        if not isinstance(day, dict):
+            continue
+        d_str = str(day.get("d") or "")
+        by_pf = day.get("byPf")
+        if not d_str or not isinstance(by_pf, dict):
+            continue
+        nz: dict[str, float] = {}
+        for k, v in by_pf.items():
+            try:
+                fv = float(v or 0.0)
+            except (TypeError, ValueError):
+                fv = 0.0
+            if fv > 0.0:
+                nz[str(k)] = round(fv, 4)
+        if nz:
+            out[d_str] = nz
+    return out
+
+
 def _fit_snaps_within_budgets(
     base_snaps: list[tuple[str, bytes, str]],
     model_snaps: list[tuple[str, bytes, str]],
     *,
     total_model_candidates: int,
     build_meta_bytes: Any,
+    shared_bytes: bytes | None = None,
     max_raw: int,
     max_gz: int,
 ) -> tuple[list[tuple[str, bytes, str]], bytes, int]:
-    """Always keep `meta` + all base slices; greedily pack the highest-priority prefix of slim model slices."""
+    """Always keep `meta`, `shared`, and all base slices; greedily pack priority slim model slices."""
 
     def _pack_prefix(k: int) -> tuple[bytes, int, int]:
         dropped = max(0, total_model_candidates - k)
         slice_cnt = len(base_snaps) + k
         items: dict[str, bytes] = {"meta": build_meta_bytes(slice_cnt, dropped)}
+        if shared_bytes:
+            items["shared"] = shared_bytes
         for key, payload, _ in base_snaps:
             items[key] = payload
         for key, payload, _ in model_snaps[:k]:
@@ -434,6 +514,7 @@ def _build_cloud_snapshot_bundle(
     seen_snap_keys: set[str] = set()
     session_recency: dict[tuple[str, str], tuple[float, int]] = {}
     first_seen_counter = 0
+    shared_act_t3: dict[str, dict[str, float]] = {}
 
     def _record_sessions(raw: dict[str, Any]) -> None:
         nonlocal first_seen_counter
@@ -467,8 +548,11 @@ def _build_cloud_snapshot_bundle(
         mod: str | None = None,
         mod_pf: str | None = None,
     ) -> tuple[str, dict[str, Any], bytes, str]:
+        nonlocal shared_act_t3
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
-        if rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None:
+        is_root_boot = rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None
+        is_range_master = pf == "all" and client == "all" and mod is None and mod_pf is None
+        if is_root_boot:
             raw = json.loads(base_7d_bytes.decode("utf-8"))
         else:
             if callable(yield_fn):
@@ -495,19 +579,33 @@ def _build_cloud_snapshot_bundle(
                     raise
             assert raw_bytes is not None
             raw = json.loads(raw_bytes.decode("utf-8"))
+        if rng == "7d" and pf == "all" and client == "t3" and mod is None:
+            shared_act_t3 = _extract_sparse_t3_activity(raw.get("actDays"))
         if not include_titles:
             _redact_snapshot_titles(raw)
         if not ctx.demo:
             _strip_embedded_turns_for_cloud(raw)
+        _record_sessions(raw)
+
         is_slim = mod is not None
-        if is_slim:
+        uses_shared = not is_root_boot
+        sessions_from_all = not is_range_master
+        sess_total = len(raw.get("sessions") or [])
+        if uses_shared:
             for strip_key in _SLIM_MODEL_STRIP_KEYS:
                 raw.pop(strip_key, None)
+        if sessions_from_all:
+            raw.pop("sessions", None)
         if isinstance(raw.get("meta"), dict):
-            raw["meta"]["cloud"] = (
-                {**cloud_meta_block, "slimSlice": True} if is_slim else dict(cloud_meta_block)
-            )
-        _record_sessions(raw)
+            cblock = dict(cloud_meta_block)
+            if is_slim:
+                cblock["slimSlice"] = True
+            if uses_shared:
+                cblock["usesShared"] = True
+            if sessions_from_all:
+                cblock["sessionsFromAll"] = True
+                cblock["sessionsTotal"] = sess_total
+            raw["meta"]["cloud"] = cblock
         return key, raw, _json_bytes(raw), _semantic_hash(key, raw)
 
     # 1. Always build ALL base (rng, all/pf, client) slices first (100% full and self-contained).
@@ -563,12 +661,69 @@ def _build_cloud_snapshot_bundle(
         (ctx.store.cache_dir / "update_cache.json") if (not ctx.demo and ctx.store is not None) else None
     )
 
-    def _make_meta_dict(slice_count: int, turns_count: int, dropped_models: int) -> dict[str, Any]:
-        return {
+    shared_obj: dict[str, Any] = {
+        "quotas": base_7d.get("quotas") or [],
+        "sources": base_7d.get("sources") or [],
+        "installed": installed,
+        "actT3": shared_act_t3,
+    }
+    shared_bytes = _json_bytes(shared_obj)
+    shared_sem_hash = _semantic_hash("shared", shared_obj)
+
+    # 3. Build monthly read-only historical archives (`pack:archive:YYYY-MM`) strictly for closed past months.
+    archive_months_meta: list[dict[str, Any]] = []
+    archive_packs: dict[str, tuple[bytes, str]] = {}
+    if not ctx.demo and ctx.store is not None:
+        cur_ym = datetime.fromtimestamp(synced_at).strftime("%Y-%m")
+        all_months = list_archive_months(ctx.store)
+        past_months = [m for m in all_months if str(m.get("month") or "") < cur_ym][:_MAX_ARCHIVE_MONTHS]
+        for m_info in past_months:
+            ym = str(m_info["month"])
+            if callable(yield_fn):
+                yield_fn()
+            m_data = get_archive_month_sessions(
+                ctx.store,
+                ym,
+                include_titles=include_titles,
+                paginate=False,
+            )
+            if not m_data.get("ok") or not m_data.get("sessions"):
+                continue
+            m_sessions = list(m_data["sessions"])
+            m_payload = _json_bytes(m_data)
+            if len(m_payload) > _MAX_ARCHIVE_MONTH_RAW_BYTES:
+                # Trim oldest tail only if an extreme single month exceeds 4 MB raw
+                lo_a, hi_a = 1, len(m_sessions)
+                best_a = m_payload
+                best_n = 0
+                while lo_a <= hi_a:
+                    mid_a = (lo_a + hi_a) // 2
+                    cand = {**m_data, "sessions": m_sessions[:mid_a], "truncated": True}
+                    cb = _json_bytes(cand)
+                    if len(cb) <= _MAX_ARCHIVE_MONTH_RAW_BYTES:
+                        best_a = cb
+                        best_n = mid_a
+                        lo_a = mid_a + 1
+                    else:
+                        hi_a = mid_a - 1
+                m_payload = best_a
+                m_info = {**m_info, "truncated": True, "archivedSessions": best_n}
+            m_hash = _sha256_hex(m_payload)
+            archive_packs[f"pack:archive:{ym}"] = (m_payload, m_hash)
+            archive_months_meta.append(m_info)
+
+    def _make_meta_dict(
+        slice_count: int,
+        turns_count: int,
+        dropped_models: int,
+        turns_overflow_map: dict[str, str] | None = None,
+        turns_bucket_count: int = 0,
+    ) -> dict[str, Any]:
+        meta_out: dict[str, Any] = {
             "ok": True,
             "mode": "cloud",
             "cloud": True,
-            "schema": "confluo-cloud-v1",
+            "schema": "confluo-cloud-v2",
             "version": __version__,
             "revision": rev_int,
             "quotaRev": quota_rev_int,
@@ -577,7 +732,9 @@ def _build_cloud_snapshot_bundle(
             "hostLabel": host_label,
             "sliceCount": slice_count,
             "turnsCount": turns_count,
+            "turnsBuckets": turns_bucket_count,
             "droppedModelSlices": dropped_models,
+            "archiveMonths": archive_months_meta,
             "update": {
                 "currentVersion": str(upd.get("currentVersion") or __version__),
                 "currentCommit": str(upd.get("currentCommit") or ""),
@@ -594,10 +751,60 @@ def _build_cloud_snapshot_bundle(
                 "upgradeCommand": str(upd.get("upgradeCommand") or "confluo update"),
             },
         }
+        if turns_overflow_map:
+            meta_out["turnsOverflowMap"] = turns_overflow_map
+        return meta_out
 
-    # 3. Build slim model slices greedily in priority order while respecting raw byte budget.
-    probe_meta_bytes = _json_bytes(_make_meta_dict(len(base_snaps) + total_model_candidates, _MAX_TURNS_SESSIONS, total_model_candidates))
-    snap_raw_items: dict[str, bytes] = {"meta": probe_meta_bytes}
+    # 4. Build `pack:turns` buckets (`pack:turns`, `pack:turns:1`, ...) in session recency order.
+    ordered_refs = sorted(
+        session_recency.keys(),
+        key=lambda ref: (-session_recency[ref][0], session_recency[ref][1]),
+    )
+    bucket_raw_cap = min(_TURN_BUCKET_MAX_RAW_BYTES, raw_limit)
+    bucket_gz_cap = min(_TURN_BUCKET_MAX_GZ_BYTES, gz_limit)
+    total_turn_raw_cap = bucket_raw_cap * _MAX_TURN_BUCKETS
+    turn_entries_raw: list[tuple[str, bytes, str]] = []
+    if not ctx.demo and ctx.store is not None:
+        turn_fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
+        running_turn_raw = 10
+        for idx_t, (pf_id, sid) in enumerate(ordered_refs[:_MAX_TURNS_SESSIONS]):
+            if running_turn_raw >= total_turn_raw_cap:
+                break
+            if idx_t % 8 == 0 and callable(yield_fn):
+                yield_fn()
+            try:
+                t_data = get_session_all_turns(ctx.store, pf_id, sid, fit_cache=turn_fit_cache)
+                if isinstance(t_data, dict) and t_data.get("ok"):
+                    tkey = make_turn_key(pf_id, sid)
+                    t_payload = _json_bytes(t_data)
+                    est_add = len(t_payload) + len(tkey.encode("utf-8")) + 32
+                    if running_turn_raw + est_add > total_turn_raw_cap:
+                        break
+                    running_turn_raw += est_add
+                    turn_entries_raw.append((tkey, t_payload, _semantic_hash(tkey, t_data)))
+            except Exception:
+                continue
+
+    kept_turns, turn_packs, turns_overflow_map = _pack_turns_into_buckets(
+        turn_entries_raw,
+        bucket_max_raw=bucket_raw_cap,
+        bucket_max_gz=bucket_gz_cap,
+        max_buckets=_MAX_TURN_BUCKETS,
+    )
+    turns_count = len(kept_turns)
+    turns_bucket_count = len(turn_packs)
+
+    # 5. Build slim model slices greedily in priority order while respecting raw byte budget.
+    probe_meta_bytes = _json_bytes(
+        _make_meta_dict(
+            len(base_snaps) + total_model_candidates,
+            turns_count,
+            total_model_candidates,
+            turns_overflow_map=turns_overflow_map,
+            turns_bucket_count=turns_bucket_count,
+        )
+    )
+    snap_raw_items: dict[str, bytes] = {"meta": probe_meta_bytes, "shared": shared_bytes}
     for key, payload, _ in base_snaps:
         snap_raw_items[key] = payload
     running_snap_raw = _estimate_pack_raw_bytes(snap_raw_items)
@@ -610,10 +817,8 @@ def _build_cloud_snapshot_bundle(
         if running_snap_raw >= raw_limit:
             break
         _, _, m_payload, m_hash = _render_slice(rng, "all", client, mod_id, mod_pf)
-        # Upper bound for one CFP1 index entry: ,"key":[offset,len] (~len(key)+28 bytes)
         est_add = len(m_payload) + len(mkey.encode("utf-8")) + 32
         if running_snap_raw + est_add > raw_limit:
-            # Verify exact raw size before deciding to stop
             snap_raw_items[mkey] = m_payload
             exact_raw = _estimate_pack_raw_bytes(snap_raw_items)
             if exact_raw > raw_limit:
@@ -626,65 +831,41 @@ def _build_cloud_snapshot_bundle(
         seen_snap_keys.add(mkey)
         model_snaps_raw.append((mkey, m_payload, m_hash))
 
-    # 4. Build `pack:turns` greedily in true session recency order under both raw & gzip budgets.
-    ordered_refs = sorted(
-        session_recency.keys(),
-        key=lambda ref: (-session_recency[ref][0], session_recency[ref][1]),
-    )
-    turn_entries_raw: list[tuple[str, bytes, str]] = []
-    if not ctx.demo and ctx.store is not None:
-        turn_raw_items: dict[str, bytes] = {}
-        turn_fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
-        running_turn_raw = 10
-        for idx_t, (pf_id, sid) in enumerate(ordered_refs[:_MAX_TURNS_SESSIONS]):
-            if running_turn_raw >= raw_limit:
-                break
-            if idx_t % 8 == 0 and callable(yield_fn):
-                yield_fn()
-            try:
-                t_data = get_session_all_turns(ctx.store, pf_id, sid, fit_cache=turn_fit_cache)
-                if isinstance(t_data, dict) and t_data.get("ok"):
-                    tkey = make_turn_key(pf_id, sid)
-                    t_payload = _json_bytes(t_data)
-                    est_add = len(t_payload) + len(tkey.encode("utf-8")) + 32
-                    if running_turn_raw + est_add > raw_limit:
-                        turn_raw_items[tkey] = t_payload
-                        exact_raw = _estimate_pack_raw_bytes(turn_raw_items)
-                        if exact_raw > raw_limit:
-                            del turn_raw_items[tkey]
-                            break
-                        running_turn_raw = exact_raw
-                    else:
-                        turn_raw_items[tkey] = t_payload
-                        running_turn_raw += est_add
-                    turn_entries_raw.append((tkey, t_payload, _semantic_hash(tkey, t_data)))
-            except Exception:
-                continue
-
-    kept_turns, turns_pack_blob = _fit_turns_within_budgets(
-        turn_entries_raw,
-        max_raw=raw_limit,
-        max_gz=gz_limit,
-    )
-    turns_count = len(kept_turns)
-
-    # 5. Finalize `pack:snaps` enforcing BOTH raw & gzip budgets strictly with exact final `meta`.
+    # 6. Finalize `pack:snaps` enforcing BOTH raw & gzip budgets strictly with exact final `meta`.
     kept_models, snaps_pack_blob, dropped_model_slices = _fit_snaps_within_budgets(
         base_snaps,
         model_snaps_raw,
         total_model_candidates=total_model_candidates,
-        build_meta_bytes=lambda sc, dr: _json_bytes(_make_meta_dict(sc, turns_count, dr)),
+        build_meta_bytes=lambda sc, dr: _json_bytes(
+            _make_meta_dict(
+                sc,
+                turns_count,
+                dr,
+                turns_overflow_map=turns_overflow_map,
+                turns_bucket_count=turns_bucket_count,
+            )
+        ),
+        shared_bytes=shared_bytes,
         max_raw=raw_limit,
         max_gz=gz_limit,
     )
 
     final_slice_count = len(base_snaps) + len(kept_models)
-    meta = _make_meta_dict(final_slice_count, turns_count, dropped_model_slices)
+    meta = _make_meta_dict(
+        final_slice_count,
+        turns_count,
+        dropped_model_slices,
+        turns_overflow_map=turns_overflow_map,
+        turns_bucket_count=turns_bucket_count,
+    )
 
     entries: dict[str, tuple[bytes, str]] = {}
     snap_sig_parts: list[tuple[str, str]] = [
         ("quotaTsBucket", str(quota_ts_bucket)),
         ("droppedModelSlices", str(dropped_model_slices)),
+        ("shared", shared_sem_hash),
+        ("archiveMonths", _sha256_hex(_canonical_json_bytes(archive_months_meta))),
+        ("turnsOverflowMap", _sha256_hex(_canonical_json_bytes(turns_overflow_map))),
     ]
     for key, payload, sem_hash in base_snaps:
         entries[key] = (payload, sem_hash)
@@ -693,20 +874,18 @@ def _build_cloud_snapshot_bundle(
         entries[key] = (payload, sem_hash)
         snap_sig_parts.append((key, sem_hash))
 
-    turn_sig_parts: list[tuple[str, str]] = []
     for key, payload, sem_hash in kept_turns:
         entries[key] = (payload, sem_hash)
-        turn_sig_parts.append((key, sem_hash))
 
     packs: dict[str, tuple[bytes, str]] = {}
     snap_sig_parts.sort()
     snap_hash = _sha256_hex(_canonical_json_bytes({"s": snap_sig_parts}))
     packs["pack:snaps"] = (snaps_pack_blob, snap_hash)
 
-    if kept_turns and turns_pack_blob is not None:
-        turn_sig_parts.sort()
-        turn_hash = _sha256_hex(_canonical_json_bytes({"t": turn_sig_parts}))
-        packs["pack:turns"] = (turns_pack_blob, turn_hash)
+    for bkey, bval in turn_packs.items():
+        packs[bkey] = bval
+    for akey, aval in archive_packs.items():
+        packs[akey] = aval
 
     return meta, entries, packs
 
@@ -928,32 +1107,44 @@ def push_cloud_snapshot(
             uploaded += 1
             total_gz += gz_len
 
-    # 2. Upload `pack:turns` SECOND — isolated so transient errors/limits never block `pack:snaps`.
-    if "pack:turns" in packs:
-        payload, h = packs["pack:turns"]
-        if not force_all and prev_hashes.get("pack:turns") == h:
+    # 2. Upload `pack:turns` buckets and monthly `pack:archive:YYYY-MM` — isolated so transient errors never block `pack:snaps`.
+    secondary_keys = [
+        k for k in packs.keys() if k == "pack:turns"
+    ] + sorted(
+        k for k in packs.keys() if k.startswith("pack:turns:")
+    ) + sorted(
+        (k for k in packs.keys() if k.startswith("pack:archive:")),
+        reverse=True,
+    )
+    secondary_errs: list[str] = []
+    for skey in secondary_keys:
+        payload, h = packs[skey]
+        if not force_all and prev_hashes.get(skey) == h:
             skipped += 1
+            continue
+        ok, gz_len, err = _upload_single_key(opener, cfg, skey, payload, timeout=timeout)
+        if ok:
+            next_hashes[skey] = h
+            _save_pushed_hashes(sp, host, next_hashes)
+            uploaded += 1
+            total_gz += gz_len
         else:
-            ok, gz_len, err = _upload_single_key(opener, cfg, "pack:turns", payload, timeout=timeout)
-            if ok:
-                next_hashes["pack:turns"] = h
-                uploaded += 1
-                total_gz += gz_len
-            else:
-                turns_err = err
+            secondary_errs.append(f"key={skey} failed ({err})")
 
     _save_pushed_hashes(sp, host, next_hashes)
     dropped = int(meta.get("droppedModelSlices") or 0)
     dropped_sfx = f", droppedModels={dropped}" if dropped > 0 else ""
-    if turns_err:
+    arch_cnt = len(meta.get("archiveMonths") or [])
+    arch_sfx = f", archives={arch_cnt}" if arch_cnt > 0 else ""
+    if secondary_errs:
         return False, (
             f"partial: uploaded {uploaded} pack(s) ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged; "
-            f"key=pack:turns failed ({turns_err}) "
-            f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}]"
+            f"{'; '.join(secondary_errs[:3])} "
+            f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}{arch_sfx}]"
         )
     return snaps_ok, (
         f"uploaded {uploaded} pack(s) ({total_gz / 1024:.1f}KB gz), skipped {skipped} unchanged "
-        f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}]"
+        f"[slices={meta['sliceCount']}, turns={meta['turnsCount']}{dropped_sfx}{arch_sfx}]"
     )
 
 
@@ -970,6 +1161,8 @@ class CloudSyncWorker(threading.Thread):
         self._pending_since: float = 0.0
         self._last_push_ts: float = 0.0
         self._backoff_until: float = 0.0
+        self._fail_streak: int = 0
+        self._budget_failed_sig: tuple[int, int] | None = None
         self._next_quota_check_ts: float = 0.0
 
     def stop(self) -> None:
@@ -981,7 +1174,7 @@ class CloudSyncWorker(threading.Thread):
             return
         try:
             res = self._ctx.sync_quotas(force=False, policy="open15m", min_cooldown_sec=q_int)
-            if res.get("agyMissing"):
+            if res.get("agyMissing") and not res.get("codexSynced"):
                 self._next_quota_check_ts = now + 3600.0
             else:
                 self._next_quota_check_ts = now + 60.0
@@ -1001,6 +1194,10 @@ class CloudSyncWorker(threading.Thread):
                 self._maybe_refresh_quotas(now)
                 ver = self._ctx.get_version_info()
                 sig = (_as_int_revision(ver.get("revision")), int(ver.get("quotaRev") or 0))
+                if self._budget_failed_sig is not None and sig == self._budget_failed_sig:
+                    if self._stop.wait(30.0):
+                        break
+                    continue
                 need_push = self._last_sig is None or sig != self._last_sig
                 if need_push and (self._last_push_ts == 0.0 or (now - self._last_push_ts) >= self._cfg.min_interval_sec):
                     # Brief trailing settle (15s quiet or 45s max) so a multi-call Agent turn lands in ONE complete push.
@@ -1019,21 +1216,41 @@ class CloudSyncWorker(threading.Thread):
                     self._pending_since = 0.0
                     if ok:
                         self._last_sig = sig
+                        self._fail_streak = 0
+                        self._budget_failed_sig = None
+                        self._backoff_until = 0.0
                         print(f"[Agent Confluo] Cloud sync -> {self._cfg.endpoint_host()}: {msg}", flush=True)
                     else:
+                        self._fail_streak += 1
                         if "HTTP 429" in msg or "limit exceeded" in msg.lower():
                             self._backoff_until = time.time() + 1800.0
                             print(
                                 f"[Agent Confluo] Cloud sync paused 30m (KV daily quota reached): {msg}",
                                 flush=True,
                             )
+                        elif "exceeds budget" in msg.lower() or "exceeds worker budget" in msg.lower():
+                            wait_s = min(3600.0, 900.0 * (2 ** min(self._fail_streak - 1, 2)))
+                            self._budget_failed_sig = sig
+                            self._backoff_until = time.time() + wait_s
+                            print(
+                                f"[Agent Confluo] Cloud sync paused {int(wait_s // 60)}m ({self._cfg.endpoint_host()}): {msg}",
+                                flush=True,
+                            )
                         else:
-                            print(f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}): {msg}", flush=True)
+                            wait_s = min(1800.0, 120.0 * (2 ** min(self._fail_streak - 1, 4)))
+                            self._backoff_until = time.time() + wait_s
+                            print(
+                                f"[Agent Confluo] Cloud sync warning ({self._cfg.endpoint_host()}, retry in {int(wait_s // 60)}m): {msg}",
+                                flush=True,
+                            )
                 else:
                     self._pending_sig = None
                     self._pending_since = 0.0
             except Exception as exc:
-                print(f"[Agent Confluo] Cloud sync error: {str(exc)[:160]}", flush=True)
+                self._fail_streak += 1
+                wait_s = min(1800.0, 120.0 * (2 ** min(self._fail_streak - 1, 4)))
+                self._backoff_until = time.time() + wait_s
+                print(f"[Agent Confluo] Cloud sync error (retry in {int(wait_s // 60)}m): {str(exc)[:160]}", flush=True)
             if self._stop.wait(15.0):
                 break
 

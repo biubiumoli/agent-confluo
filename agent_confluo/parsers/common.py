@@ -16,7 +16,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -774,3 +774,40 @@ def format_relative_age(ts: float, now_ts: float | None = None) -> str:
     if diff < 86400:
         return f"{int(diff // 3600)}h前"
     return f"{int(diff // 86400)}天前"
+
+
+def read_quota_cache_dict(cache_path: Path) -> dict[str, Any]:
+    """Read `quota_cache.json` safely as a dict (rejecting symlinks and corrupt JSON)."""
+    if not is_safe_regular_file(cache_path):
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def update_quota_cache_dict(cache_path: Path, updates: dict[str, Any]) -> bool:
+    """Atomically merge top-level keys into `quota_cache.json` with 0600 permissions."""
+    if cache_path.is_symlink():
+        return False
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cache_path.parent, 0o700)
+    except OSError:
+        pass
+    merged = read_quota_cache_dict(cache_path)
+    merged.update(updates)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            json.dump(merged, tf, ensure_ascii=False)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_path, cache_path)
+    return True

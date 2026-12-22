@@ -120,6 +120,43 @@ def default_t3_db_paths() -> list[Path]:
     return found
 
 
+def default_t3_antigravity_conv_dirs() -> list[Path]:
+    """Discover T3-managed Antigravity ACP conversation DB dirs (`providers/antigravity/*/antigravity-acp/conversations`)."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    for d in _candidate_t3_dirs():
+        prov_root = d / "providers" / "antigravity"
+        if not prov_root.is_dir() or prov_root.is_symlink():
+            continue
+        try:
+            for child in sorted(prov_root.iterdir()):
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                cdir = child / "antigravity-acp" / "conversations"
+                if cdir.is_dir() and not cdir.is_symlink():
+                    key = str(cdir)
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(cdir)
+        except OSError:
+            continue
+    return out
+
+
+def _is_imported_t3_thread_id(val: Any) -> bool:
+    return isinstance(val, str) and val.strip().lower().startswith("import:")
+
+
+def _payload_marks_imported_transcript(raw: Any) -> bool:
+    if not isinstance(raw, str) or not raw:
+        return False
+    if '"importedTranscripts"' in raw:
+        return True
+    if '"createdBy":"system"' in raw and '"creationSource":"server"' in raw and '"import:' in raw:
+        return True
+    return False
+
+
 def _is_clean_non_uuid_sid(val: str) -> bool:
     s = val.strip()
     if len(s) < 6 or len(s) > 128 or any(ch.isspace() for ch in s):
@@ -243,26 +280,40 @@ def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[
                     if cols:
                         table_cols[tbl] = cols
 
-                # Pass 1: Collect thread_id -> title lookup across thread projection tables
+                # Pass 1: Collect thread_id -> title lookup AND detect imported native history threads (`import:*`)
+                # so T3's auto-imported native Codex/Claude/AGY transcripts are NEVER misattributed as T3 sessions!
                 thread_titles: dict[str, str] = {}
+                imported_thread_ids: set[str] = set()
                 for tbl, cols in table_cols.items():
                     title_col = next((c for c in cols if c.lower() in ("title", "name", "thread_name")), None)
                     id_col = next((c for c in cols if c.lower() == "thread_id"), None) or next(
                         (c for c in cols if c.lower() == "id"), None
                     )
-                    if not title_col or not id_col:
+                    p_col = next((c for c in cols if c.lower() in ("payload_json", "runtime_payload_json")), None)
+                    if not id_col:
                         continue
-                    q = f"SELECT {_qident(id_col)}, {_qident(title_col)} FROM {_qident(tbl)} ORDER BY rowid DESC LIMIT 20000"
-                    for tid_val, title_val in con.execute(q):
-                        if not isinstance(title_val, str) or not title_val.strip():
-                            continue
+                    sel_p1 = [id_col]
+                    if title_col:
+                        sel_p1.append(title_col)
+                    if p_col and p_col not in sel_p1:
+                        sel_p1.append(p_col)
+                    q = f"SELECT {', '.join(_qident(c) for c in sel_p1)} FROM {_qident(tbl)} ORDER BY rowid DESC LIMIT 20000"
+                    t_i = sel_p1.index(title_col) if title_col else -1
+                    p_i = sel_p1.index(p_col) if p_col else -1
+                    for r_p1 in con.execute(q):
+                        tid_val = r_p1[0]
                         if not isinstance(tid_val, str) or not tid_val.strip():
                             continue
-                        t_clean = title_val.strip()
                         k_raw = tid_val.strip().lower()
-                        thread_titles.setdefault(k_raw, t_clean)
-                        for m in _UUID_RE.findall(tid_val):
-                            thread_titles.setdefault(m.lower(), t_clean)
+                        p_raw = r_p1[p_i] if p_i >= 0 else None
+                        if _is_imported_t3_thread_id(tid_val) or _payload_marks_imported_transcript(p_raw):
+                            imported_thread_ids.add(k_raw)
+                            continue
+                        if t_i >= 0 and isinstance(r_p1[t_i], str) and r_p1[t_i].strip():
+                            t_clean = r_p1[t_i].strip()
+                            thread_titles.setdefault(k_raw, t_clean)
+                            for m in _UUID_RE.findall(tid_val):
+                                thread_titles.setdefault(m.lower(), t_clean)
 
                 # Pass 2: Extract provider session IDs & join titles across tables + JSON cursor columns
                 for tbl, cols in table_cols.items():
@@ -304,6 +355,16 @@ def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[
                     json_set = set(json_cols)
 
                     for row in con.execute(f"SELECT {qcols} FROM {_qident(tbl)} ORDER BY rowid DESC LIMIT 20000"):
+                        if fk_idx >= 0 and isinstance(row[fk_idx], str):
+                            fk_norm = row[fk_idx].strip().lower()
+                            if _is_imported_t3_thread_id(row[fk_idx]) or fk_norm in imported_thread_ids:
+                                continue
+                        # Also skip any row whose JSON column explicitly records imported native transcripts
+                        if any(
+                            sel_cols[ci] in json_set and _payload_marks_imported_transcript(val)
+                            for ci, val in enumerate(row)
+                        ):
+                            continue
                         row_title = ""
                         if title_idx >= 0 and isinstance(row[title_idx], str):
                             row_title = row[title_idx].strip()

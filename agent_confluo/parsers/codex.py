@@ -13,9 +13,12 @@ from __future__ import annotations
 import json
 import math
 import os
+import queue
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import threading
 import time
 from collections import OrderedDict, defaultdict
@@ -23,6 +26,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
 from .common import (
@@ -35,9 +39,11 @@ from .common import (
     iter_jsonl_bounded,
     open_third_party_sqlite_ro,
     parse_ts,
+    read_quota_cache_dict,
     safe_int,
     scandir_safe_regular_files,
     sqlite_header_change_counter,
+    update_quota_cache_dict,
 )
 
 
@@ -56,6 +62,8 @@ _NEEDLES = (
     b'"session_meta"',
     b'"turn_context"',
     b'"task_started"',
+    b'"thread_settings_applied"',
+    b'"service_tier"',
     b'"turn_aborted"',
     b'"type":"error"',
     b'"type": "error"',
@@ -527,6 +535,7 @@ def parse_codex_file(
     originator = "Codex"
     cur_model = "gpt-6.2-astra"
     cur_effort = ""
+    cur_service_tier = ""
 
     tur_calls: list[CallEvent] = []
     tc_calls: list[CallEvent] = []
@@ -680,6 +689,9 @@ def parse_codex_file(
                 eff = payload.get("effort")
                 if isinstance(eff, str) and eff.strip():
                     cur_effort = eff.strip()
+                st_val = payload.get("service_tier")
+                if isinstance(st_val, str) and st_val.strip():
+                    cur_service_tier = st_val.strip().lower()
                 if ts > 0:
                     last_event_ts = ts
                 continue
@@ -725,6 +737,19 @@ def parse_codex_file(
 
             if etype == "event_msg":
                 pt = payload.get("type")
+                if pt == "thread_settings_applied":
+                    tset = payload.get("thread_settings")
+                    if isinstance(tset, dict):
+                        tm = tset.get("model")
+                        if isinstance(tm, str) and tm.strip():
+                            cur_model = tm.strip()
+                        teff = tset.get("reasoning_effort") or tset.get("effort")
+                        if isinstance(teff, str) and teff.strip():
+                            cur_effort = teff.strip()
+                        tst = tset.get("service_tier")
+                        if isinstance(tst, str) and tst.strip():
+                            cur_service_tier = tst.strip().lower()
+                    continue
                 if pt == "task_started":
                     if ts > 0:
                         last_event_ts = ts
@@ -810,6 +835,8 @@ def parse_codex_file(
                                 if tc_last_call_ts > 0 and tc_ts > tc_last_call_ts:
                                     tc_gap = max(0.0, min(604800.0, tc_ts - tc_last_call_ts))
                                 mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
+                                if cur_service_tier in ("priority", "fast") and "fast" not in msub.lower():
+                                    msub = f"{msub} · fast" if msub and msub != "std" else "fast"
                                 tc_err_kind, tc_err_sum = classify_and_sanitize_error(
                                     tc_pending_error_msg,
                                     is_error=False,
@@ -836,6 +863,7 @@ def parse_codex_file(
                                         cmd=tc_pending_cmd,
                                         is_retry=tc_pending_retry,
                                         is_compaction=tc_pending_compaction,
+                                        service_tier=cur_service_tier,
                                         turn_index=len(tc_calls) + 1,
                                         error_kind=tc_err_kind,
                                         error_summary=tc_err_sum,
@@ -893,6 +921,8 @@ def parse_codex_file(
                 pending_compaction = False
 
                 mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
+                if cur_service_tier in ("priority", "fast") and "fast" not in msub.lower():
+                    msub = f"{msub} · fast" if msub and msub != "std" else "fast"
                 tur_payload_err = payload.get("error")
                 tur_is_err = bool(tur_payload_err)
                 if isinstance(tur_payload_err, dict):
@@ -936,6 +966,7 @@ def parse_codex_file(
                         turn_index=turn_idx,
                         error_kind=tur_err_kind,
                         error_summary=tur_err_sum,
+                        service_tier=cur_service_tier,
                     )
                 )
                 pending_tool_sec = 0.0
@@ -1020,18 +1051,118 @@ def parse_codex_file(
     )
 
 
-def build_codex_quota_column(
-    rate_limits: dict[str, Any] | None,
-    synced_ts: float,
-    now_ts: float | None = None,
-) -> QuotaColumn | None:
-    """Convert Codex local JSONL `rate_limits` into a Plan B QuotaColumn (ZERO network!)."""
-    if not isinstance(rate_limits, dict):
+_CODEX_RESET_EXPIRED_GRACE_SEC = 120.0
+_CODEX_STALE_AFTER_SEC = 86400.0
+_LAST_CODEX_FAIL_TS: float = 0.0
+
+
+def _find_codex_binary() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    names = ("codex.exe", "codex.cmd", "codex") if os.name == "nt" else ("codex",)
+    dirs = [
+        Path.home() / ".local" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    for d in dirs:
+        for name in names:
+            cand = d / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+def _normalize_codex_rate_slot(raw_slot: Any) -> dict[str, Any] | None:
+    """Normalize one Codex quota window from either JSONL snake_case or app-server camelCase."""
+    if not isinstance(raw_slot, dict):
         return None
+    used_raw = raw_slot.get("used_percent")
+    if used_raw is None:
+        used_raw = raw_slot.get("usedPercent")
+    if used_raw is None or isinstance(used_raw, bool):
+        return None
+    try:
+        used = float(used_raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(used):
+        return None
+
+    wm_raw = raw_slot.get("window_minutes")
+    if wm_raw is None:
+        wm_raw = raw_slot.get("windowDurationMins")
+    if wm_raw is None:
+        wm_raw = raw_slot.get("windowMinutes")
+    wm = safe_int(wm_raw)
+
+    resets_raw = raw_slot.get("resets_at")
+    if resets_raw is None:
+        resets_raw = raw_slot.get("resetsAt")
+    rts = parse_ts(resets_raw) if resets_raw is not None else 0.0
+
+    out: dict[str, Any] = {
+        "used_percent": max(0.0, min(100.0, used)),
+        "window_minutes": wm if wm > 0 else 0,
+    }
+    if rts > 0.0:
+        out["resets_at"] = int(round(rts))
+    return out
+
+
+def normalize_codex_app_server_rate_limits(payload: Any) -> dict[str, Any] | None:
+    """Normalize `codex app-server` `account/rateLimits/read` result into local JSONL shape.
+
+    Intentionally strips account IDs, billing balances, and all non-quota metadata.
+    """
+    if not isinstance(payload, dict):
+        return None
+    src: dict[str, Any] | None = None
+    if isinstance(payload.get("rateLimits"), dict):
+        src = payload["rateLimits"]
+    elif isinstance(payload.get("rateLimitsByLimitId"), dict):
+        by_id = payload["rateLimitsByLimitId"]
+        if isinstance(by_id.get("codex"), dict):
+            src = by_id["codex"]
+        else:
+            for val in by_id.values():
+                if isinstance(val, dict) and ("primary" in val or "secondary" in val):
+                    src = val
+                    break
+    elif "primary" in payload or "secondary" in payload:
+        src = payload
+
+    if not isinstance(src, dict):
+        return None
+
+    pri = _normalize_codex_rate_slot(src.get("primary"))
+    sec = _normalize_codex_rate_slot(src.get("secondary"))
+    if pri is None and sec is None:
+        return None
+
+    plan_raw = src.get("plan_type")
+    if not plan_raw:
+        plan_raw = src.get("planType")
+    plan_clean = str(plan_raw or "").strip()[:32]
+    out: dict[str, Any] = {}
+    if plan_clean:
+        out["plan_type"] = plan_clean
+    if pri is not None:
+        out["primary"] = pri
+    if sec is not None:
+        out["secondary"] = sec
+    return out
+
+
+def _split_codex_rate_slots(rate_limits: dict[str, Any] | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return `(w7_slot, w5_slot)` from a Codex `rate_limits` dict."""
+    if not isinstance(rate_limits, dict):
+        return None, None
     primary = rate_limits.get("primary")
     secondary = rate_limits.get("secondary")
     if not isinstance(primary, dict) and not isinstance(secondary, dict):
-        return None
+        return None, None
 
     w7_data: dict[str, Any] | None = None
     w5_data: dict[str, Any] | None = None
@@ -1039,17 +1170,287 @@ def build_codex_quota_column(
         if not isinstance(slot, dict):
             continue
         win_min = safe_int(slot.get("window_minutes"))
+        if win_min <= 0:
+            win_min = safe_int(slot.get("windowDurationMins") or slot.get("windowMinutes"))
         if win_min >= 1440:
             w7_data = slot
         elif win_min > 0:
             w5_data = slot
         elif w7_data is None:
             w7_data = slot
+    return w7_data, w5_data
+
+
+def is_codex_rate_limits_expired(
+    rate_limits: dict[str, Any] | None,
+    now_ts: float | None = None,
+    *,
+    grace_sec: float = _CODEX_RESET_EXPIRED_GRACE_SEC,
+) -> tuple[bool, bool]:
+    """Return `(w7_expired, w5_expired)` when a snapshot's `resets_at` has already passed."""
+    now = time.time() if now_ts is None else now_ts
+    w7_data, w5_data = _split_codex_rate_slots(rate_limits)
+
+    def _slot_expired(slot: dict[str, Any] | None) -> bool:
+        if not isinstance(slot, dict):
+            return False
+        rts_raw = slot.get("resets_at")
+        if rts_raw is None:
+            rts_raw = slot.get("resetsAt")
+        rts = parse_ts(rts_raw) if rts_raw is not None else 0.0
+        return rts > 86400.0 and rts <= (now - grace_sec)
+
+    return _slot_expired(w7_data), _slot_expired(w5_data)
+
+
+def is_codex_quota_stale(
+    rate_limits: dict[str, Any] | None,
+    synced_ts: float,
+    now_ts: float | None = None,
+    *,
+    stale_after_sec: float = _CODEX_STALE_AFTER_SEC,
+    grace_sec: float = _CODEX_RESET_EXPIRED_GRACE_SEC,
+) -> tuple[bool, bool]:
+    """Return `(is_expired, is_stale)` for a Codex quota snapshot."""
+    now = time.time() if now_ts is None else now_ts
+    w7_exp, w5_exp = is_codex_rate_limits_expired(rate_limits, now_ts=now, grace_sec=grace_sec)
+    expired = bool(w7_exp or w5_exp)
+    aged = bool(synced_ts > 0.0 and (now - synced_ts) >= stale_after_sec)
+    return expired, bool(expired or aged)
+
+
+def load_cached_codex_quota(cache_path: Path) -> tuple[dict[str, Any] | None, float]:
+    """Load cached Codex quota synced via official `codex app-server` (zero network)."""
+    raw = read_quota_cache_dict(cache_path)
+    cdx = raw.get("codex")
+    if not isinstance(cdx, dict):
+        return None, 0.0
+    try:
+        synced_ts = float(cdx.get("synced_ts") or 0.0)
+    except (TypeError, ValueError):
+        return None, 0.0
+    if not math.isfinite(synced_ts) or synced_ts <= 0.0:
+        return None, 0.0
+    rl = normalize_codex_app_server_rate_limits(cdx.get("rate_limits"))
+    if rl is None:
+        return None, 0.0
+    return rl, synced_ts
+
+
+def select_freshest_codex_rate_limits(
+    jsonl_rl: dict[str, Any] | None,
+    jsonl_ts: float,
+    rpc_rl: dict[str, Any] | None,
+    rpc_ts: float,
+) -> tuple[dict[str, Any] | None, float, str]:
+    """Pick the fresher valid Codex rate-limit snapshot between local JSONL and app-server cache."""
+    has_jsonl = isinstance(jsonl_rl, dict) and (
+        isinstance(jsonl_rl.get("primary"), dict) or isinstance(jsonl_rl.get("secondary"), dict)
+    )
+    has_rpc = isinstance(rpc_rl, dict) and (
+        isinstance(rpc_rl.get("primary"), dict) or isinstance(rpc_rl.get("secondary"), dict)
+    )
+    if has_jsonl and has_rpc:
+        if float(rpc_ts or 0.0) > float(jsonl_ts or 0.0):
+            return rpc_rl, float(rpc_ts), "app_server"
+        return jsonl_rl, float(jsonl_ts), "local_jsonl"
+    if has_jsonl:
+        return jsonl_rl, float(jsonl_ts or 0.0), "local_jsonl"
+    if has_rpc:
+        return rpc_rl, float(rpc_ts or 0.0), "app_server"
+    return None, 0.0, ""
+
+
+def _query_codex_app_server_rate_limits(
+    codex_bin: str,
+    *,
+    timeout_sec: float = 8.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Run a one-shot official `codex app-server` stdio JSON-RPC `account/rateLimits/read`."""
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    proc: subprocess.Popen[str] | None = None
+    try:
+        proc = subprocess.Popen([codex_bin, "app-server"], **popen_kwargs)
+        assert proc.stdin is not None and proc.stdout is not None
+        line_q: queue.Queue[str | None] = queue.Queue(maxsize=128)
+
+        def _reader(stream: Any) -> None:
+            try:
+                for _ in range(128):
+                    line = stream.readline(524_288)
+                    if not line:
+                        break
+                    try:
+                        line_q.put_nowait(line)
+                    except queue.Full:
+                        break
+            except Exception:
+                pass
+            finally:
+                try:
+                    line_q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+        t = threading.Thread(target=_reader, args=(proc.stdout,), daemon=True)
+        t.start()
+
+        deadline = time.monotonic() + max(1.0, float(timeout_sec))
+
+        def _await_id(req_id: int) -> tuple[dict[str, Any] | None, str]:
+            for _ in range(64):
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    return None, "timeout"
+                try:
+                    raw_line = line_q.get(timeout=rem)
+                except queue.Empty:
+                    return None, "timeout"
+                if raw_line is None:
+                    return None, "eof"
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    msg = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    return msg, "ok"
+            return None, "too_many_events"
+
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "agent-confluo", "version": __version__}},
+        }
+        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.flush()
+        init_resp, init_err = _await_id(1)
+        if init_resp is None:
+            return None, f"init_{init_err}"
+        if "error" in init_resp:
+            return None, "rpc_init_error"
+
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n")
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}) + "\n"
+        )
+        proc.stdin.flush()
+        rl_resp, rl_err = _await_id(2)
+        if rl_resp is None:
+            return None, f"read_{rl_err}"
+        if "error" in rl_resp:
+            return None, "rpc_rate_limits_error"
+
+        norm = normalize_codex_app_server_rate_limits(rl_resp.get("result"))
+        if norm is None:
+            return None, "empty_payload"
+        return norm, "synced"
+    except Exception as exc:
+        return None, f"error:{type(exc).__name__}"
+    finally:
+        if proc is not None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+            except Exception:
+                pass
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+
+def sync_codex_quota(
+    cache_path: Path,
+    *,
+    force: bool = False,
+    min_cooldown_sec: int = 900,
+    local_jsonl_ts: float = 0.0,
+    local_jsonl_rl: dict[str, Any] | None = None,
+    timeout_sec: float = 8.0,
+) -> tuple[dict[str, Any] | None, float, str]:
+    """On-demand sync of Codex quota via official `codex app-server` (zero credentials, zero polling)."""
+    global _LAST_CODEX_FAIL_TS
+    cached_rl, cached_ts = load_cached_codex_quota(cache_path)
+    now = time.time()
+
+    if not force:
+        # Short-circuit with ZERO subprocess/network when local JSONL snapshot is already fresh & in-cycle.
+        if isinstance(local_jsonl_rl, dict) and local_jsonl_ts > 0.0:
+            w7_exp, w5_exp = is_codex_rate_limits_expired(local_jsonl_rl, now_ts=now)
+            if not w7_exp and not w5_exp and 0.0 <= (now - local_jsonl_ts) < min_cooldown_sec:
+                return None, local_jsonl_ts, "local_fresh"
+        if cached_rl is not None:
+            c_w7_exp, c_w5_exp = is_codex_rate_limits_expired(cached_rl, now_ts=now)
+            if not c_w7_exp and not c_w5_exp and 0.0 <= (now - cached_ts) < min_cooldown_sec:
+                return cached_rl, cached_ts, "cached"
+        if _LAST_CODEX_FAIL_TS > 0.0 and 0.0 <= (now - _LAST_CODEX_FAIL_TS) < 60.0:
+            return cached_rl, cached_ts, "fail_backoff"
+
+    if force and cached_rl is not None and 0.0 <= (now - cached_ts) < 15.0:
+        return cached_rl, cached_ts, "cooldown_15s"
+
+    codex_bin = _find_codex_binary()
+    if not codex_bin:
+        _LAST_CODEX_FAIL_TS = now
+        return cached_rl, cached_ts, "codex_not_found"
+
+    norm_rl, note = _query_codex_app_server_rate_limits(codex_bin, timeout_sec=timeout_sec)
+    if norm_rl is not None and note == "synced":
+        if not update_quota_cache_dict(cache_path, {"codex": {"synced_ts": now, "rate_limits": norm_rl}}):
+            _LAST_CODEX_FAIL_TS = now
+            return cached_rl, cached_ts, "unsafe_cache_path"
+        _LAST_CODEX_FAIL_TS = 0.0
+        return norm_rl, now, "synced"
+
+    _LAST_CODEX_FAIL_TS = now
+    return cached_rl, cached_ts, note
+
+
+def build_codex_quota_column(
+    rate_limits: dict[str, Any] | None,
+    synced_ts: float,
+    now_ts: float | None = None,
+    *,
+    source_kind: str = "local_jsonl",
+) -> QuotaColumn | None:
+    """Convert Codex `rate_limits` (local JSONL or `codex app-server` cache) into a Plan B QuotaColumn."""
+    w7_data, w5_data = _split_codex_rate_slots(rate_limits)
+    if w7_data is None and w5_data is None:
+        return None
+    now = time.time() if now_ts is None else now_ts
 
     def _to_win(d: dict[str, Any] | None) -> QuotaWindow | None:
         if not isinstance(d, dict):
             return None
         used_raw = d.get("used_percent")
+        if used_raw is None:
+            used_raw = d.get("usedPercent")
         if used_raw is None or isinstance(used_raw, bool):
             return None
         try:
@@ -1059,11 +1460,18 @@ def build_codex_quota_column(
         if not math.isfinite(used):
             return None
         rem = max(0, min(100, int(round(100.0 - used))))
-        rts = parse_ts(d.get("resets_at"))
+        rts_raw = d.get("resets_at")
+        if rts_raw is None:
+            rts_raw = d.get("resetsAt")
+        rts = parse_ts(rts_raw) if rts_raw is not None else 0.0
+        if rts > 86400.0 and rts <= (now - _CODEX_RESET_EXPIRED_GRACE_SEC):
+            reset_str = "周期已过 · 待同步"
+        else:
+            reset_str = format_reset_countdown(rts, rem, now_ts=now)
         return QuotaWindow(
             rem=rem,
             est=rem,
-            reset=format_reset_countdown(rts, rem, now_ts=now_ts),
+            reset=reset_str,
             reset_ts=rts or None,
         )
 
@@ -1072,20 +1480,27 @@ def build_codex_quota_column(
     if w7_win is None and w5_win is None:
         return None
 
-    plan_raw = str(rate_limits.get("plan_type") or "Codex").strip()
+    plan_raw = str((rate_limits or {}).get("plan_type") or (rate_limits or {}).get("planType") or "Codex").strip()
     plan_map = {"prolite": "ProLite", "pro": "Pro", "plus": "Plus", "team": "Team"}
     plan = plan_map.get(plan_raw.lower(), plan_raw.capitalize() if plan_raw else "Codex")
+
+    is_rpc = source_kind == "app_server"
+    source_desc = (
+        "官方 CLI `codex app-server` 按需同步（零凭证读取、零后台轮询；本机新对话优先直读本地 JSONL）"
+        if is_rpc
+        else "本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求；跨设备滞后可点「↻ 同步额度」）"
+    )
 
     return QuotaColumn(
         id="codex-main",
         platform="Codex",
         label="Codex",
         plan=plan,
-        source="实时直读：本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求）",
+        source=source_desc,
         w7d=w7_win,
         w5h=w5_win,
-        can_sync=False,
-        live_local=True,
+        can_sync=True,
+        live_local=not is_rpc,
         synced_ts=synced_ts,
     )
 

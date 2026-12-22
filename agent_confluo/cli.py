@@ -11,7 +11,6 @@ import webbrowser
 
 from . import __version__
 from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
-from .parsers import sync_agy_quota
 from .server import create_server
 from .service import (
     MANAGED_SERVICE_ENV_KEY,
@@ -104,11 +103,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.sync_quota and not args.demo and ctx.store is not None:
-        _, _, note = sync_agy_quota(ctx.store.quota_cache_path, force=False, min_cooldown_sec=900)
-        if note == "agy_not_found":
+        qres = ctx.sync_quotas(force=False, policy="open15m", min_cooldown_sec=900)
+        if qres.get("agyMissing") and not qres.get("codexSynced"):
             print("[Agent Confluo] Quota check: `agy` CLI not found in PATH (install official Antigravity CLI to sync AGY quotas).", flush=True)
         else:
-            print(f"[Agent Confluo] Quota check: {note}", flush=True)
+            print(
+                f"[Agent Confluo] Quota check: {qres.get('status')} (agy={qres.get('agyStatus')}, codex={qres.get('codexStatus')})",
+                flush=True,
+            )
 
     actual_port = int(server.server_address[1])
     host_disp = f"[{args.host}]" if ":" in args.host else args.host

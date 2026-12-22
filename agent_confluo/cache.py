@@ -59,7 +59,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 16
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -1544,9 +1544,9 @@ class TelemetryStore:
                             changed_platforms.add("Codex")
                     # Reconcile T3 attribution bidirectionally (including subagent child sessions!)
                     cur_t3_rows = [
-                        (str(r[0]), str(r[1]), str(r[2] or ""))
+                        (str(r[0]), str(r[1]), str(r[2] or ""), str(r[3] or ""))
                         for r in con.execute(
-                            "SELECT platform, session_id, parent_session_id FROM sessions WHERE client = 't3'"
+                            "SELECT platform, session_id, parent_session_id, file_path FROM sessions WHERE client = 't3'"
                         ).fetchall()
                     ]
                     t3_lower = {k.lower() for k in t3_map}
@@ -1592,7 +1592,9 @@ class TelemetryStore:
                             if cur_t.rowcount:
                                 meta_updated += cur_t.rowcount
                                 meta_global_changed = True
-                    for stale_pf, stale_sid, stale_pid in cur_t3_rows:
+                    for stale_pf, stale_sid, stale_pid, stale_src in cur_t3_rows:
+                        if "antigravity-acp" in stale_src:
+                            continue
                         if stale_sid.lower() not in t3_lower and (not stale_pid or stale_pid.lower() not in t3_lower):
                             cur = con.execute(
                                 "UPDATE sessions SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
@@ -1846,6 +1848,7 @@ class TelemetryStore:
                 c.cache_write_tokens,
                 c.output_tokens,
                 native_cost_usd=c.native_cost_usd,
+                service_tier=c.service_tier,
             )
             dur_v = float(c.duration_sec) if c.duration_sec is not None else None
             ttft_v = float(c.ttft_sec) if c.ttft_sec is not None else None
@@ -2139,7 +2142,7 @@ class TelemetryStore:
             if self._turns_ver_sig != sig:
                 self._turns_ver_cache.clear()
                 self._turns_ver_sig = sig
-            if len(self._turns_ver_cache) + len(entries) > 4096:
+            if len(self._turns_ver_cache) + len(entries) > 8192:
                 self._turns_ver_cache.clear()
             self._turns_ver_cache.update(entries)
             return True
