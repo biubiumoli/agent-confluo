@@ -8721,7 +8721,7 @@ function openMetricsModal(focusSec = null) {
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
           <div>• <strong>Native Timing Sources (Unmarked · Measured)</strong>: Reads native millisecond <code>TTFT</code> and <code>stream_duration</code> (plus native thinking tokens) directly from Antigravity <code>conversations/*.db</code> (unencrypted SQLite snapshot), Codex <code>item_completed</code> first-output timestamps, Oh My Pi (<code>~/.omp/agent/sessions/</code>) <code>ttft</code> / <code>duration</code>, and optional Pi <code>pi-tps</code> / <code>confluo-timing.ts</code> sidecars; also uses official Pi <code>durationMs</code>, Claude Code <code>turn_duration</code>, and optional loopback OTLP <code>duration_ms</code> (<code>POST 127.0.0.1:7890/v1/logs</code>, zero proxy).</div>
           <div>• <strong>P50 / P95 Percentiles</strong>: Because LLM latency is right-skewed, the dashboard computes both median (<strong>P50</strong>) and tail (<strong>P95</strong>) turn duration and native TTFT (hover cards or model rows to inspect).</div>
-          <div>• <strong>Dynamic Rolling Theil-Sen Regression (marked <code>~</code>)</strong>: When local logs lack native first-token timestamps (e.g. Claude Code or standard Pi without extension), output lengths are binned and dynamically refitted using sliding time windows and a recency cascade (<code>window → 24h → 7d → 30d</code>, <code>T ≈ TTFT + Output / OTPS</code>). Estimates adapt automatically over time and appear only when <code>n ≥ 20</code>, output span <code>≥ 150 tok</code>, and <code>r ≥ 0.80</code> (dashed lines); otherwise <code>N/A</code> is shown honestly.</div>
+          <div>• <strong>Dynamic Rolling Theil-Sen Regression (marked <code>~</code>)</strong>: When local logs lack native first-token timestamps (e.g. Claude Code or standard Pi without extension), output lengths are binned and dynamically refitted using sliding time windows and a recency cascade (<code>window → 24h → 7d → 30d</code>, <code>T ≈ TTFT + Output / OTPS</code>). Refitting runs immediately whenever new calls arrive, and rolls automatically every <strong>1m</strong> on <code>1h</code> or every <strong>10m</strong> (and at local midnight) on wider ranges. Estimates appear only when <code>n ≥ 20</code>, output span <code>≥ 150 tok</code>, and <code>r ≥ 0.80</code> (dashed lines); otherwise <code>N/A</code> is shown honestly.</div>
           ${fitTableHtml}
         </div>`
     },
@@ -8734,6 +8734,7 @@ function openMetricsModal(focusSec = null) {
           <div><strong style="color:var(--ink)">Zero Hardcoded TTLs</strong>: Providers use different cache windows (Anthropic 5m/1h, OpenAI ~30m+/12h, Gemini dynamic/1h). Instead of guessing an expiry line, the dashboard plots pure empirical hit rates across 9 bins from <code>&lt;30s</code> to <code>&gt;1h</code>.</div>
           <div><strong style="color:var(--ink)">Turn Gap (Request Interval / Inactivity)</strong>: Computed as <code>current turn start − previous turn end</code>, capturing both human thinking and tool/subagent time.</div>
           <div><strong style="color:var(--ink)">Compaction Attribution</strong>: Rewriting history triggers a cold cache build. Overall totals, cost, and headline cache rate include post-compaction turns (matching billing), while <strong>Warm Cache Hit &amp; Gap Decay</strong> exclude first and compaction turns to isolate true interval decay.</div>
+          <div><strong style="color:var(--ink)">Same-Model Weighted Cache Speedup</strong>: For single-model views, compares measured TTFT P50 directly between high-hit (<code>≥80%</code>) and low-hit (<code>&lt;50%</code>) turns (<code>input ≥ 10k</code>, non-retry). For multi-model / cross-platform roll-ups, computes paired P50s <em>within each</em> <code>(platform, model)</code> first (requiring <code>≥3</code> samples in both groups) and weights by per-model sample volume (<code>hiN + loN</code>), avoiding cross-model Simpson's paradox.</div>
           <div><strong style="color:var(--ink)">0% Cache-Hit Attribution</strong>: Separates log-evidenced causes (<code>1st Turn</code> / <code>Compact</code> / <code>Model Switch</code> / <code>Error/Retry</code>) from gap classification (<code>≥5m</code> labeled <code>Expired</code> with actual gap; <code>&lt;5m</code> labeled <code>Short-gap Miss</code>), noting provider differences (Anthropic standard 5m window, Gemini implicit probabilistic eviction, Codex longer-lived caches).</div>
         </div>`
     },
@@ -8743,22 +8744,23 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagCalc],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
-          <div>• <strong>Exact 4-Part Token Reconciliation</strong>: Reconciles additive schemas (Claude <code>input + cache_read + cache_write</code>, Antigravity, Pi) and inclusive schemas (Codex <code>input</code> including <code>cached</code>, deduplicated by <code>response_id</code>); T3 Code attributes sessions by UUID without double-counting.</div>
+          <div>• <strong>Exact 4-Part Token Reconciliation</strong>: Reconciles additive schemas (Claude <code>input + cache_read + cache_write</code>, Antigravity, Pi) and inclusive schemas (Codex <code>input</code> including <code>cached</code>, deduplicated by <code>response_id</code>); T3 Code attributes native sessions by UUID (excluding auto-imported <code>import:*</code> history threads and including T3-managed <code>antigravity-acp</code> DBs) without double-counting.</div>
           <div class="m-formula">Cache Hit Rate = ΣCache_Read / ΣTotal_Input × 100%</div>
           <div>• <strong>Observed TPM / RPM</strong>: Measured per local minute bucket (active average and single-minute peak) for comparison against provider rate limits.</div>
-          <div>• <strong>Reference Equivalent API Cost</strong>: Subscription harnesses are estimated from public reference API pricing (with cache-read discounts and cache-write multipliers); BYOK tools like Pi read native <code>cost.total</code> directly.</div>
+          <div>• <strong>Reference Equivalent API Cost &amp; Service Tiers</strong>: Subscription harnesses are estimated from 2026 published standard API tiers (with cache-read discounts and cache-write multipliers) and respect native Codex <code>service_tier</code> multipliers (<code>priority</code> / Fast = <code>2×</code>, <code>flex</code> = <code>0.5×</code>); BYOK tools like Pi read native <code>cost.total</code> directly.</div>
         </div>`
     },
     {
       id: 'sess',
-      title: '5. Subagent Roll-Ups, Stage Latency & Strict Read-Only Isolation',
+      title: '5. Time Ranges, Subagents, Archives & Strict Read-Only Isolation',
       tags: [tagRo],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>Calendar vs Rolling Ranges &amp; Monthly Archives</strong>: <code>Today</code>, <code>7 Days</code>, and <code>30 Days</code> align strictly to local calendar midnight (<code>00:00</code>); <code>1 Hour</code> and <code>24 Hours</code> use rolling windows. Sessions older than 30 days remain browseable by calendar month via <strong>Archive</strong>.</div>
           <div>• <strong>Nested Subagents &amp; Full Turn Loading</strong>: Subagents and Codex <code>guardian_review / Auto-Review</code> sessions roll up under their parent session; expanding loads 100% of turns on demand with pagination.</div>
           <div>• <strong>Honest Stage Latency</strong>: Stage bars (TTFT · Think · Output · Tool) render only when real turn durations exist; turns missing end timestamps show <code>— Unmeasured</code> instead of synthetic estimates.</div>
           <div>• <strong>Error Classification &amp; Redaction</strong>: Extracts actual error causes from each platform's native logs and automatically redacts local file paths, IPs/ports, and URL query parameters.</div>
-          <div>• <strong>Privacy &amp; Safety</strong>: Copies third-party SQLite DBs read-only into isolated temp dirs, binds strictly to <code>127.0.0.1</code>, never reads credentials/cookies, and performs zero background polling.</div>
+          <div>• <strong>Privacy &amp; On-Demand Quota Sync</strong>: Copies third-party SQLite DBs read-only into isolated temp dirs, binds strictly to <code>127.0.0.1</code>, never reads credentials/cookies, and performs zero background polling (Codex reads local JSONL live and calls official <code>codex app-server</code> strictly on demand when stale/expired or manually triggered).</div>
         </div>`
     }
   ] : [
@@ -8783,7 +8785,7 @@ function openMetricsModal(focusSec = null) {
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
           <div>• <strong>原生耗时与首字埋点（无「估」前缀 · 原盘实测）</strong>：直接从 Antigravity <code>conversations/*.db</code>（未加密本地 SQLite 只读快照）读取毫秒级原生 <code>TTFT</code>、<code>stream_duration</code> 与思维链 Token 数；支持 Codex 新版 <code>item_completed</code> 首包时间、Oh My Pi（<code>~/.omp/agent/sessions/</code>）原生 <code>ttft</code> / <code>duration</code>，以及 Pi 可选 <code>pi-tps</code> / <code>confluo-timing.ts</code> 旁路计时；同时支持官方 Pi <code>durationMs</code>、Claude Code <code>turn_duration</code> 与可选本地回环 OTLP（<code>127.0.0.1:7890/v1/logs</code>，零代理）精确 <code>duration_ms</code>。</div>
           <div>• <strong>P50 / P95 分位数（OTel / Vertex AI / 7 大可观测平台共识）</strong>：LLM 延迟天然右偏（偶尔长思考或排队会拉歪均值），看板对实测单轮耗时与原生 TTFT 同步计算 <strong>P50（中位数）</strong> 与 <strong>P95（长尾）</strong>，悬停卡片/模型行可见。</div>
-          <div>• <strong>动态滚动 Theil-Sen 回归估算（标 <code>估</code>）</strong>：当本地日志未记录首包时间（如 Claude Code 或未装扩展的标准版 Pi）时，按滑动时间窗与近因级联（<code>当前窗 → 近 24h → 近 7d → 近 30d</code>，及 24h 热力图邻近时段滚动拟合）实时重算 <strong>Theil-Sen 稳健回归</strong>（<code>T ≈ TTFT + Output / OTPS</code>），随接口快慢动态刷新，而非固定常数。仅当 <code>n ≥ 20</code>、输出跨度 <code>≥ 150 tok</code>、相关系数 <code>r ≥ 0.80</code> 时输出 <strong>估</strong> 值（虚线），否则如实标 <code>N/A</code>。</div>
+          <div>• <strong>动态滚动 Theil-Sen 回归估算（标 <code>估</code>）</strong>：当本地日志未记录首包时间（如 Claude Code 或未装扩展的标准版 Pi）时，按滑动时间窗与近因级联（<code>当前窗 → 近 24h → 近 7d → 近 30d</code>，及 24h 热力图邻近时段滚动拟合）实时重算 <strong>Theil-Sen 稳健回归</strong>（<code>T ≈ TTFT + Output / OTPS</code>）。有新调用写入时随刷新即时重拟合，无新调用时按时间槽滚动刷新（<code>近 1 小时</code> 每 <strong>1 分钟</strong>、其余窗口每 <strong>10 分钟</strong> 及跨本地午夜）。仅当 <code>n ≥ 20</code>、输出跨度 <code>≥ 150 tok</code>、相关系数 <code>r ≥ 0.80</code> 时输出 <strong>估</strong> 值（虚线），否则如实标 <code>N/A</code>。</div>
           ${fitTableHtml}
         </div>`
     },
@@ -8796,6 +8798,7 @@ function openMetricsModal(focusSec = null) {
           <div><strong style="color:var(--ink)">零写死 TTL 规则</strong>：各厂商缓存存活窗口不同（Anthropic 5m / 1h、OpenAI 约 30m 起 / 12h 扩展、Gemini 显式默认 1h / 隐式动态 TTL），本看板<strong>绝不预设固定过期阈值</strong>，按 <code>&lt;30s</code> → <code>30-45m</code> → <code>45-60m</code> → <code>&gt;1h</code> 9 档完整展示实测命中率。</div>
           <div><strong style="color:var(--ink)">轮间间隔（Request Interval / Inactivity）</strong>：官方缓存文档通常称为<strong>无活动时长 / 请求间隔</strong>（inactivity window / time between requests）。计算为 <code>本轮开始时间 − 上一轮结束时间</code>，完整计入人机思考与工具/子代理耗时。</div>
           <div><strong style="color:var(--ink)">上下文压缩（[压缩] / Compaction）归属规则</strong>：压缩重写历史前缀会触发冷建缓存。<strong>总消耗 / 费用 / 整体缓存命中率</strong>完整计入压缩后首轮（与官方账单一致）；<strong>续轮缓存命中率 &amp; 轮间间隔衰减图</strong>将其视同新首轮剔除，以隔离真实间隔衰减。</div>
+          <div><strong style="color:var(--ink)">同模型分层加权缓存提速</strong>：对比 <code>输入 ≥ 10k</code> 且非重试轮次中「高命中（<code>≥80%</code>）」与「低命中（<code>&lt;50%</code>）」的实测 TTFT P50。单模型视角直接展示该模型实测 P50；跨模型/跨平台汇总时，先在每个 <code>(平台, 模型)</code> 内部配对计算（两类样本各需 <code>≥3</code>），再按各模型有效样本量（<code>hiN + loN</code>）加权汇总，排除跨模型混算带来的辛普森悖论倒挂。</div>
           <div><strong style="color:var(--ink)">0% 缓存命中归因</strong>：区分原盘实证（<code>首轮</code> / <code>Compact</code> / <code>切模型</code> / <code>报错重试</code>）与间隔归类（<code>≥5m</code> 标实际间隔为 <code>缓存过期</code>，<code>&lt;5m</code> 标 <code>短间隔未命中</code>），并注明 Anthropic 标准 5m、Gemini 隐式概率淘汰、Codex 缓存存活更长的差异。</div>
         </div>`
     },
@@ -8805,22 +8808,23 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagCalc],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
-          <div>• <strong>原盘 4 项 Token 拆分</strong>：按官方协议精确对齐（Claude <code>input + cache_read + cache_write</code>；Codex <code>input</code> 内含 <code>cached</code> 并按 <code>response_id</code> 去重；Gemini/AGY 增量累加；T3 Code 按 UUID 归属绝不双计），悬停「总消耗 / 平台 / 模型」可核对 <strong>新输入 · 缓存读 · 缓存写 · 输出（含推理 Token）</strong> 绝对值。</div>
+          <div>• <strong>原盘 4 项 Token 拆分</strong>：按官方协议精确对齐（Claude <code>input + cache_read + cache_write</code>；Codex <code>input</code> 内含 <code>cached</code> 并按 <code>response_id</code> 去重；Gemini/AGY 增量累加并补齐 <code>.db</code> 尾部未写入轮次；T3 Code 按真实线程 UUID 归属，自动排除 <code>import:*</code> 历史导入会话并覆盖 <code>antigravity-acp</code>，绝不双计），悬停可核对 <strong>新输入 · 缓存读 · 缓存写 · 输出（含推理 Token）</strong> 绝对值。</div>
           <div class="m-formula">缓存命中率 = ΣCache_Read / ΣTotal_Input × 100%</div>
           <div>• <strong>实测 TPM / RPM</strong>：按本地真实分钟桶统计活跃分钟均速与单分钟峰值（每分钟 Token 数 / 请求数），便于对照 OpenAI / Anthropic / Google 官方流控配额。</div>
-          <div>• <strong>参考等价 API 费用</strong>：订阅制平台按公开/同档参考 API 价目表核算（Gemini 4、GPT-5/6、Claude 5 缓存读取按最高 95% 折扣 <code>0.05×</code>，Gemini 3/2.5 与 Claude 3/4 按 90% 折扣 <code>0.10×</code>，Claude 5m 缓存写 <code>1.25×</code>）；Pi 等 BYOK 平台直接读取日志原生 <code>cost.total</code>。</div>
+          <div>• <strong>参考等价 API 费用与服务档倍率</strong>：订阅制平台按 2026 官方公开 Standard API 价目表核算（Gemini 4、GPT-5/6、Claude 5 缓存读按最高 95% 折扣 <code>0.05×</code>，Gemini 3/2.5 与 Claude 3/4 按 90% 折扣 <code>0.10×</code>，Claude 5m 缓存写 <code>1.25×</code>），并识别 Codex 原生 <code>service_tier</code> 档位倍率（<code>priority</code> / Fast 档按官方 <strong><code>2×</code></strong>、<code>flex</code> 按 <code>0.5×</code> 同步计算费用与缓存节省）；Pi 等 BYOK 平台直接读取日志原生 <code>cost.total</code>。</div>
         </div>`
     },
     {
       id: 'sess',
-      title: '5. 主/子会话归并、阶段耗时与零封号只读保障',
+      title: '5. 时间窗口、归档归并、阶段耗时与零封号只读保障',
       tags: [tagRo],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>自然日口径与按月历史归档</strong>：<code>今日</code>、<code>近 7 天</code>、<code>近 30 天</code> 严格按本地自然日 <code>00:00</code> 对齐；<code>近 1 小时</code> 与 <code>近 24 小时</code> 为滚动时间窗。超过 30 天的历史会话可通过单会话区「🗂 历史归档」按自然月检索与展开。</div>
           <div>• <strong>层级归并 &amp; 全量轮次</strong>：子代理（Subagent）与 Codex 安全审查（<code>guardian_review / Auto-Review</code>）归并至所属主会话内；所有会话标记完整起止日期（<code>MM/DD HH:MM → MM/DD HH:MM</code>），展开按需毫秒级加载 100% 全量轮次并分页展示。</div>
           <div>• <strong>阶段耗时（绝不伪造）</strong>：单轮仅在日志具备真实耗时测量时绘制「首字 · 思考 · 输出 · 工具」阶段条；缺结束时间戳的轮次直接显示 <code>— 未计耗时</code>。</div>
           <div>• <strong>报错归类与脱敏</strong>：从各平台原盘日志提取真实错误原因并自动脱敏本地路径、IP/端口与 URL 参数。</div>
-          <div>• <strong>零封号红线</strong>：仅只读本地磁盘日志与 <code>?mode=ro</code> SQLite，仅绑定 <code>127.0.0.1</code>，绝不碰 <code>auth.json</code> / Keychain，无后台轮询、无流量代理。</div>
+          <div>• <strong>零封号红线与按需额度同步</strong>：仅只读本地磁盘日志与 <code>?mode=ro</code> SQLite，仅绑定 <code>127.0.0.1</code>，绝不碰 <code>auth.json</code> / Keychain，无后台轮询、无流量代理（Codex 优先零网络直读本地 JSONL，仅在手动点击或快照过期/滞后时按需调用一次性官方 <code>codex app-server</code>）。</div>
         </div>`
     }
   ];
