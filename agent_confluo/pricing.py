@@ -34,7 +34,9 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("gemini-4-neon", ModelRate(3.00, 0.15, 3.00, 15.00)),
     ("gemini-4-hydrogen", ModelRate(1.50, 0.075, 1.50, 7.50)),
     ("gemini-helium", ModelRate(1.50, 0.075, 1.50, 7.50)),
-    ("gemini-4-argon", ModelRate(0.35, 0.0175, 0.35, 1.80)),
+    # Gemini 4 Argon is deprecated and routed to Carbon tier ($4 / $0.20 / $20)
+    ("gemini-4-argon", ModelRate(4.00, 0.20, 4.00, 20.00)),
+    # Intro pricing ($0.75/$0.075/$3.75) through 2026-12-31 UTC; switches to $1.50/$0.15/$7.50 on 2027-01-01 UTC
     ("gemini-3.8-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
     ("gemini-3.7-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
     ("gemini-3.6-flash", ModelRate(0.75, 0.075, 0.75, 3.75)),
@@ -49,7 +51,10 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("gpt-6-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
     ("gpt-6.2-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
     ("gpt-6.1-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
+    ("gpt-6.1-terra", ModelRate(1.00, 0.05, 1.00, 5.00)),
+    ("gpt-6-terra", ModelRate(1.00, 0.05, 1.00, 5.00)),
     ("gpt-6-luna", ModelRate(0.10, 0.01, 0.10, 0.50)),
+    ("gpt-5.6-sol", ModelRate(5.00, 0.50, 5.00, 30.00)),
     ("gpt-5.4-nano", ModelRate(0.20, 0.02, 0.20, 1.25)),
     ("gpt-5.4-mini", ModelRate(0.75, 0.075, 0.75, 4.50)),
     ("gpt-5.4", ModelRate(2.50, 0.25, 2.50, 15.00)),
@@ -65,10 +70,16 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("o4-mini", ModelRate(1.10, 0.275, 1.10, 4.40)),
     ("gpt-4o-mini", ModelRate(0.15, 0.075, 0.15, 0.60)),
     ("gpt-4o", ModelRate(2.50, 1.25, 2.50, 10.00)),
-    # Anthropic / Claude family (explicit 1.25x 5m cache-write pricing; 90% cache-read discount)
-    ("claude-opus-5-5", ModelRate(4.00, 0.40, 5.00, 20.00)),
-    ("claude-opus-5.5", ModelRate(4.00, 0.40, 5.00, 20.00)),
+    # Anthropic / Claude family (explicit 1.25x 5m / 2.0x 1h cache-write; 95% cache-read on 5.5+, 90% on <=5.0/4/3)
+    ("claude-opus-5-6", ModelRate(4.00, 0.20, 5.00, 20.00)),
+    ("claude-opus-5.6", ModelRate(4.00, 0.20, 5.00, 20.00)),
+    ("claude-opus-5-5", ModelRate(4.00, 0.20, 5.00, 20.00)),
+    ("claude-opus-5.5", ModelRate(4.00, 0.20, 5.00, 20.00)),
     ("claude-opus-5", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-sonnet-5-6", ModelRate(2.00, 0.10, 2.50, 10.00)),
+    ("claude-sonnet-5.6", ModelRate(2.00, 0.10, 2.50, 10.00)),
+    ("claude-sonnet-5-5", ModelRate(2.00, 0.10, 2.50, 10.00)),
+    ("claude-sonnet-5.5", ModelRate(2.00, 0.10, 2.50, 10.00)),
     ("claude-sonnet-5", ModelRate(2.00, 0.20, 2.50, 10.00)),
     ("claude-haiku-5", ModelRate(0.80, 0.08, 1.00, 4.00)),
     ("claude-opus-4-6", ModelRate(5.00, 0.50, 6.25, 25.00)),
@@ -90,6 +101,17 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("claude-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-haiku", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    # DeepSeek family (Official 2026 Peak USD/1M; Pi native component costs handle Peak/Off-Peak automatically)
+    ("deepseek-v4.1-pro", ModelRate(1.32, 0.044, 1.32, 3.96)),
+    ("deepseek-v4-pro", ModelRate(1.32, 0.044, 1.32, 3.96)),
+    ("deepseek-v4.1-flash", ModelRate(0.30, 0.006, 0.30, 1.20)),
+    ("deepseek-v4-flash", ModelRate(0.30, 0.006, 0.30, 1.20)),
+    ("deepseek-flash", ModelRate(0.30, 0.006, 0.30, 1.20)),
+    ("deepseek-reasoner", ModelRate(0.55, 0.14, 0.55, 2.19)),
+    ("deepseek-r1", ModelRate(0.55, 0.14, 0.55, 2.19)),
+    ("deepseek-chat", ModelRate(0.28, 0.028, 0.28, 0.42)),
+    ("deepseek-v3", ModelRate(0.28, 0.028, 0.28, 0.42)),
+    ("deepseek", ModelRate(0.28, 0.028, 0.28, 0.42)),
     # Alibaba Qwen family (Model Studio / DashScope published USD tiers; ~80% implicit cache-read discount)
     ("qwen4-35b", ModelRate(0.14, 0.03, 0.14, 1.00)),
     ("qwen3.5-35b", ModelRate(0.14, 0.03, 0.14, 1.00)),
@@ -108,6 +130,8 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
 ]
 
 _DEFAULT_RATE = ModelRate(2.00, 0.20, 2.00, 10.00)
+_GEMINI_38_FLASH_STD_TS = 1798761600.0  # 2027-01-01T00:00:00Z (intro pricing ends 2026-12-31T23:59:59Z)
+_GEMINI_38_FLASH_STD_RATE = ModelRate(1.50, 0.15, 1.50, 7.50)
 
 _COMPILED_PRICING_RULES: tuple[tuple[str, re.Pattern[str] | None, ModelRate], ...] = tuple(
     (
@@ -146,6 +170,43 @@ def service_tier_multiplier(service_tier: str) -> float:
     return 1.0
 
 
+def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, float]:
+    """Return `(input_mult, output_mult)` for published long-context pricing tiers.
+
+    - OpenAI flagship models (`gpt-6` Astra/Sol/Terra, `gpt-5.6`, `gpt-5.4` non-mini/nano):
+      requests with `total_input > 272_000` bill 2.0x input/cached-input and 1.5x output.
+    - Google `gemini-2.5-pro`: requests with `total_input > 200_000` bill 2.0x input/cached-input and 1.5x output.
+    - Gemini 4 and Claude 4/5 have flat context pricing (no >200K surcharge).
+    """
+    if total_input <= 200_000:
+        return 1.0, 1.0
+    m = (model_raw or "").strip().lower()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    if m.startswith("gemini-2.5-pro"):
+        return 2.0, 1.5
+    if total_input > 272_000:
+        if (
+            (m.startswith("gpt-6") and "luna" not in m)
+            or m.startswith("gpt-5.6")
+            or (m.startswith("gpt-5.4") and "mini" not in m and "nano" not in m)
+        ):
+            return 2.0, 1.5
+    return 1.0, 1.0
+
+
+def _finite_nonneg(val: float | None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(fv) and fv >= 0.0:
+        return fv
+    return None
+
+
 def compute_cost_and_savings(
     model_raw: str,
     uncached_input: int,
@@ -154,30 +215,89 @@ def compute_cost_and_savings(
     output_tokens: int,
     native_cost_usd: float | None = None,
     service_tier: str = "",
+    *,
+    cache_write_1h: int = 0,
+    call_ts: float | None = None,
+    native_input_cost_usd: float | None = None,
+    native_cache_read_cost_usd: float | None = None,
+    native_cache_write_cost_usd: float | None = None,
 ) -> tuple[float, float]:
-    """Return `(cost_usd, net_cache_savings_usd)` respecting official service tier multipliers."""
+    """Return `(cost_usd, net_cache_savings_usd)` respecting service tiers, long-context tiers, 1h cache writes, and Pi native cost parts."""
     rate = lookup_rate(model_raw)
-    mult = service_tier_multiplier(service_tier)
-    has_native = (
-        native_cost_usd is not None
-        and not isinstance(native_cost_usd, bool)
-        and math.isfinite(float(native_cost_usd))
-        and float(native_cost_usd) >= 0.0
-    )
-    if has_native:
-        cost = float(native_cost_usd)
+    m_clean = (model_raw or "").strip().lower()
+    if "/" in m_clean:
+        m_clean = m_clean.rsplit("/", 1)[-1]
+    if (
+        call_ts is not None
+        and not isinstance(call_ts, bool)
+        and math.isfinite(float(call_ts))
+        and float(call_ts) >= _GEMINI_38_FLASH_STD_TS
+        and m_clean.startswith("gemini-3.8-flash")
+    ):
+        rate = _GEMINI_38_FLASH_STD_RATE
+
+    tier_mult = service_tier_multiplier(service_tier)
+    total_in = max(0, uncached_input) + max(0, cache_read) + max(0, cache_write)
+    lc_in_mult, lc_out_mult = long_context_multipliers(model_raw, total_in)
+    in_mult = tier_mult * lc_in_mult
+    out_mult = tier_mult * lc_out_mult
+
+    cw_1h = max(0, min(cache_write, int(cache_write_1h or 0)))
+    cw_5m = max(0, cache_write - cw_1h)
+    cw_1h_rate = max(rate.cache_write_per_1m, rate.input_per_1m * 2.0)
+
+    nc = _finite_nonneg(native_cost_usd)
+    if nc is not None:
+        cost = nc
         if cost == 0.0:
             return 0.0, 0.0
+        ni_c = _finite_nonneg(native_input_cost_usd)
+        ncr_c = _finite_nonneg(native_cache_read_cost_usd)
+        ncw_c = _finite_nonneg(native_cache_write_cost_usd)
+        eff_in_per_tok: float | None = None
+        if uncached_input > 0 and ni_c is not None and ni_c > 0.0:
+            cand_rate = ni_c / uncached_input
+            if 0.0 < cand_rate <= 0.0005:  # <= $500 / 1M tokens sanity guard
+                eff_in_per_tok = cand_rate
+        elif cache_read > 0 and ncr_c is not None and ncr_c > 0.0 and rate.cache_read_per_1m > 0.0:
+            # 100% cache-hit turn (uncached_input == 0): infer effective input rate via canonical cache-read ratio
+            ratio = rate.input_per_1m / rate.cache_read_per_1m
+            cand_rate = (ncr_c / cache_read) * ratio
+            if 0.0 < cand_rate <= 0.0005:
+                eff_in_per_tok = cand_rate
+        if eff_in_per_tok is not None:
+            if cache_read > 0:
+                if ncr_c is not None:
+                    rd_usd = max(0.0, cache_read * eff_in_per_tok - ncr_c)
+                else:
+                    rd_usd = cache_read * max(0.0, eff_in_per_tok - (rate.cache_read_per_1m * in_mult / 1_000_000.0))
+            else:
+                rd_usd = 0.0
+            if cache_write > 0:
+                if ncw_c is not None:
+                    ws_usd = max(0.0, ncw_c - cache_write * eff_in_per_tok)
+                else:
+                    ws_usd = 0.0
+            else:
+                ws_usd = 0.0
+            return cost, max(0.0, rd_usd - ws_usd)
     else:
         cost = (
-            uncached_input * rate.input_per_1m
-            + cache_read * rate.cache_read_per_1m
-            + cache_write * rate.cache_write_per_1m
-            + output_tokens * rate.output_per_1m
-        ) * mult / 1_000_000.0
-    # Net savings = cache-read discount minus explicit cache-write surcharge (scaled by active service tier)
-    read_discount = cache_read * (rate.input_per_1m - rate.cache_read_per_1m) * mult
-    write_surcharge = cache_write * max(0.0, rate.cache_write_per_1m - rate.input_per_1m) * mult
+            (
+                uncached_input * rate.input_per_1m
+                + cache_read * rate.cache_read_per_1m
+                + cw_5m * rate.cache_write_per_1m
+                + cw_1h * cw_1h_rate
+            )
+            * in_mult
+            + output_tokens * rate.output_per_1m * out_mult
+        ) / 1_000_000.0
+    # Net savings = cache-read discount minus explicit cache-write surcharge (scaled by active tier & long-context)
+    read_discount = cache_read * (rate.input_per_1m - rate.cache_read_per_1m) * in_mult
+    write_surcharge = (
+        cw_5m * max(0.0, rate.cache_write_per_1m - rate.input_per_1m)
+        + cw_1h * max(0.0, cw_1h_rate - rate.input_per_1m)
+    ) * in_mult
     saved = max(0.0, (read_discount - write_surcharge) / 1_000_000.0)
     return cost, saved
 
@@ -208,6 +328,8 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return _finish("Gemini 4 Carbon", "high" if "high" in low else "std")
     if low.startswith("gemini-4-argon"):
         return _finish("Gemini 4 Argon", "fast")
+    if low.startswith("gemini-helium"):
+        return _finish("Gemini Helium", "high" if "high" in low else "std")
     if low.startswith("gemini-3"):
         return _finish(raw.replace("-", " ").title(), "std")
     if low.startswith("gemini-2.5-pro"):
@@ -222,6 +344,14 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return _finish("GPT-6.2-Astra", "high")
     if low == "gpt-6.2-sol":
         return _finish("GPT-6.2-Sol", "std")
+    if low == "gpt-6.1-sol":
+        return _finish("GPT-6.1-Sol", "std")
+    if low == "gpt-6.1-terra":
+        return _finish("GPT-6.1-Terra", "std")
+    if low == "gpt-6-terra":
+        return _finish("GPT-6-Terra", "std")
+    if low == "gpt-5.6-sol":
+        return _finish("GPT-5.6-Sol", "std")
     if low == "gpt-6-luna":
         return _finish("GPT-6-Luna", "fast")
     if low == "codex-auto-review":

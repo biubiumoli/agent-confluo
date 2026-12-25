@@ -4227,6 +4227,277 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertAlmostEqual(sp_stats["loP50"], 7.25, places=2)
             self.assertLess(sp_stats["hiP50"], sp_stats["loP50"])
 
+    def test_pricing_2026_rates_long_context_1h_cache_and_pi_native_savings(self) -> None:
+        """Verify audited 2026 API rates, long-context tiers, Claude 1h cache write, Gemini 3.8 Flash 2027 switch, and Pi native savings."""
+        from agent_confluo.cache import SCHEMA_VERSION, TelemetryStore
+        from agent_confluo.parsers.claude_code import parse_claude_file
+        from agent_confluo.parsers.pi_agent import parse_pi_file
+        from agent_confluo.pricing import (
+            compute_cost_and_savings,
+            format_model_label,
+            long_context_multipliers,
+            lookup_rate,
+        )
+
+        self.assertGreaterEqual(SCHEMA_VERSION, 17)
+
+        # 1. Audited model rate fixes & additions
+        r_ds_pro = lookup_rate("deepseek/deepseek-v4-pro")
+        self.assertEqual((r_ds_pro.input_per_1m, r_ds_pro.cache_read_per_1m, r_ds_pro.output_per_1m), (1.32, 0.044, 3.96))
+        r_ds_flash = lookup_rate("deepseek/deepseek-flash")
+        self.assertEqual((r_ds_flash.input_per_1m, r_ds_flash.cache_read_per_1m, r_ds_flash.output_per_1m), (0.30, 0.006, 1.20))
+        r_56sol = lookup_rate("gpt-5.6-sol")
+        self.assertEqual((r_56sol.input_per_1m, r_56sol.cache_read_per_1m, r_56sol.output_per_1m), (5.00, 0.50, 30.00))
+        r_61terra = lookup_rate("gpt-6.1-terra")
+        self.assertEqual((r_61terra.input_per_1m, r_61terra.cache_read_per_1m, r_61terra.output_per_1m), (1.00, 0.05, 5.00))
+        r_argon = lookup_rate("gemini-4-argon")
+        self.assertEqual((r_argon.input_per_1m, r_argon.cache_read_per_1m, r_argon.output_per_1m), (4.00, 0.20, 20.00))
+        # Claude 5.5/5.6 -> 5% cache read; legacy Claude 5.0/5.2 -> 10%
+        self.assertEqual(lookup_rate("claude-opus-5-5-high").cache_read_per_1m, 0.20)
+        self.assertEqual(lookup_rate("claude-opus-5-6").cache_read_per_1m, 0.20)
+        self.assertEqual(lookup_rate("claude-sonnet-5-5-low").cache_read_per_1m, 0.10)
+        self.assertEqual(lookup_rate("claude-sonnet-5-6").cache_read_per_1m, 0.10)
+        self.assertEqual(lookup_rate("claude-opus-5").cache_read_per_1m, 0.50)
+        self.assertEqual(lookup_rate("claude-sonnet-5-2").cache_read_per_1m, 0.20)
+
+        # 2. Label normalization polish
+        self.assertEqual(format_model_label("gemini-helium-high", "Antigravity"), ("Gemini Helium", "high"))
+        self.assertEqual(format_model_label("google-ai-ultra/gemini-helium", "Pi"), ("Pi · Gemini Helium", "byok"))
+        self.assertEqual(format_model_label("gpt-5.6-sol", "Codex"), ("GPT-5.6-Sol", "std"))
+        self.assertEqual(format_model_label("gpt-6.1-terra", "Codex"), ("GPT-6.1-Terra", "std"))
+
+        # 3. Long-context tiered multipliers
+        self.assertEqual(long_context_multipliers("gpt-6.3-astra", 272_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("gpt-6.3-astra", 272_001), (2.0, 1.5))
+        self.assertEqual(long_context_multipliers("gpt-5.6-sol", 300_000), (2.0, 1.5))
+        self.assertEqual(long_context_multipliers("gpt-5.4", 300_000), (2.0, 1.5))
+        self.assertEqual(long_context_multipliers("gpt-5.4-mini", 300_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("gpt-6-luna", 300_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("codex-auto-review", 300_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("gemini-2.5-pro", 200_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("gemini-2.5-pro", 200_001), (2.0, 1.5))
+        self.assertEqual(long_context_multipliers("gemini-4-neon", 500_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("claude-opus-5-5", 500_000), (1.0, 1.0))
+
+        # Check exact billing math for OpenAI >272K (2x input/cached, 1.5x output)
+        c_lc, s_lc = compute_cost_and_savings("gpt-6.2-sol", 100_000, 200_000, 0, 10_000)
+        # 2x input: 0.1M * $4 + 0.2M * $0.20 = $0.44; 1.5x output: 0.01M * $15 = $0.15 => $0.59
+        self.assertAlmostEqual(c_lc, 0.59, places=6)
+        # 2x cache-read discount: 0.2M * ($4.00 - $0.20) = $0.76
+        self.assertAlmostEqual(s_lc, 0.76, places=6)
+
+        # Gemini 2.5 Pro >200K ($2.50 / $0.25 / $15.00)
+        c_g25, s_g25 = compute_cost_and_savings("gemini-2.5-pro", 100_000, 150_000, 0, 10_000)
+        self.assertAlmostEqual(c_g25, 0.1 * 2.50 + 0.15 * 0.25 + 0.01 * 15.00, places=6)
+        self.assertAlmostEqual(s_g25, 0.15 * (2.50 - 0.25), places=6)
+
+        # 4. Gemini 3.8 Flash automatic 2027-01-01 UTC price transition
+        c_2026, _ = compute_cost_and_savings("gemini-3.8-flash", 1_000_000, 0, 0, 1_000_000, call_ts=1798761599.0)
+        c_2027, _ = compute_cost_and_savings("gemini-3.8-flash", 1_000_000, 0, 0, 1_000_000, call_ts=1798761600.0)
+        self.assertAlmostEqual(c_2026, 0.75 + 3.75, places=6)
+        self.assertAlmostEqual(c_2027, 1.50 + 7.50, places=6)
+        self.assertEqual(lookup_rate("gemini-3.8-flash").input_per_1m, 0.75)
+
+        # 5. Claude 1h cache write (2.0x) vs 5m cache write (1.25x) end-to-end parser + SQLite store
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cl_file = root / "claude" / "projects" / "ttl" / "sess-ttl.jsonl"
+            cl_file.parent.mkdir(parents=True)
+            cl_file.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {
+                            "type": "assistant",
+                            "sessionId": "sess-ttl",
+                            "timestamp": _iso(now - 30),
+                            "message": {
+                                "id": "msg_ttl_1",
+                                "role": "assistant",
+                                "model": "claude-opus-5-5",
+                                "content": [{"type": "text", "text": "partial"}],
+                                "usage": {
+                                    "input_tokens": 100_000,
+                                    "cache_read_input_tokens": 1_000_000,
+                                    "cache_creation_input_tokens": 300_000,
+                                    "cache_creation": {
+                                        "ephemeral_5m_input_tokens": 100_000,
+                                        "ephemeral_1h_input_tokens": 200_000,
+                                    },
+                                    "output_tokens": 50_000,
+                                },
+                            },
+                        },
+                        {
+                            "type": "assistant",
+                            "sessionId": "sess-ttl",
+                            "timestamp": _iso(now - 25),
+                            "message": {
+                                "id": "msg_ttl_1",
+                                "role": "assistant",
+                                "model": "claude-opus-5-5",
+                                "content": [{"type": "text", "text": "final"}],
+                                "usage": {
+                                    "input_tokens": 100_000,
+                                    "cache_read_input_tokens": 1_000_000,
+                                    "cache_creation_input_tokens": 300_000,
+                                    "cache_creation": {
+                                        "ephemeral_5m_input_tokens": 100_000,
+                                        "ephemeral_1h_input_tokens": 200_000,
+                                    },
+                                    "output_tokens": 100_000,
+                                },
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cl_res = parse_claude_file(cl_file)
+            self.assertEqual(len(cl_res.calls), 1)
+            self.assertEqual(cl_res.calls[0].cache_write_tokens, 300_000)
+            self.assertEqual(cl_res.calls[0].cache_write_1h_tokens, 200_000)
+
+            # Pi DeepSeek Peak, Off-Peak, and 100% cache-hit Off-Peak end-to-end
+            pi_file = root / "pi" / "sessions" / "ds" / "sess-ds.jsonl"
+            pi_file.parent.mkdir(parents=True)
+            pi_file.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "session", "id": "sess-ds", "cwd": "/tmp"},
+                        {
+                            "type": "message",
+                            "id": "e1",
+                            "timestamp": _iso(now - 20),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "deepseek",
+                                "model": "deepseek-flash",
+                                "content": [{"type": "text", "text": "peak"}],
+                                "usage": {
+                                    "input": 100_000,
+                                    "cacheRead": 1_000_000,
+                                    "cacheWrite": 0,
+                                    "output": 10_000,
+                                    "cost": {
+                                        "input": 0.030,
+                                        "cacheRead": 0.006,
+                                        "cacheWrite": 0.0,
+                                        "output": 0.012,
+                                        "total": 0.048,
+                                        "totalFromProvider": False,
+                                    },
+                                },
+                            },
+                        },
+                        {
+                            "type": "message",
+                            "id": "e2",
+                            "timestamp": _iso(now - 10),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "deepseek",
+                                "model": "deepseek-flash",
+                                "content": [{"type": "text", "text": "off-peak"}],
+                                "usage": {
+                                    "input": 100_000,
+                                    "cacheRead": 1_000_000,
+                                    "cacheWrite": 0,
+                                    "output": 10_000,
+                                    "cost": {
+                                        "input": 0.015,
+                                        "cacheRead": 0.003,
+                                        "cacheWrite": 0.0,
+                                        "output": 0.006,
+                                        "total": 0.024,
+                                        "totalFromProvider": False,
+                                    },
+                                },
+                            },
+                        },
+                        {
+                            "type": "message",
+                            "id": "e3",
+                            "timestamp": _iso(now - 5),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "deepseek",
+                                "model": "deepseek-v4-pro",
+                                "content": [{"type": "text", "text": "100pct-hit-offpeak"}],
+                                "usage": {
+                                    "input": 0,
+                                    "cacheRead": 1_000_000,
+                                    "cacheWrite": 0,
+                                    "output": 10_000,
+                                    "cost": {
+                                        "input": 0.0,
+                                        "cacheRead": 0.022,
+                                        "cacheWrite": 0.0,
+                                        "output": 0.0198,
+                                        "total": 0.0418,
+                                        "totalFromProvider": False,
+                                    },
+                                },
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pi_res = parse_pi_file(pi_file)
+            self.assertEqual(len(pi_res.calls), 3)
+            self.assertAlmostEqual(pi_res.calls[0].native_input_cost_usd or 0.0, 0.030, places=6)
+            self.assertAlmostEqual(pi_res.calls[1].native_cache_read_cost_usd or 0.0, 0.003, places=6)
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "empty_agy",
+                codex_root=root / "empty_codex",
+                claude_root=root / "claude",
+                pi_root=root / "pi",
+                t3_db_paths=[],
+            )
+            try:
+                store.sync()
+                con = sqlite3.connect(str(store.db_path))
+                try:
+                    rows = {
+                        (r[0], r[1]): (r[2], r[3])
+                        for r in con.execute(
+                            "SELECT platform, call_id, cost_usd, saved_usd FROM calls"
+                        ).fetchall()
+                    }
+                finally:
+                    con.close()
+            finally:
+                store.close()
+
+            # Claude Opus 5.5 ($4 in / $0.20 cr / $5 5m-cw / $8 1h-cw / $20 out):
+            # cost = 0.1*4 + 1.0*0.20 + 0.1*5 + 0.2*8 + 0.1*20 = 0.4 + 0.2 + 0.5 + 1.6 + 2.0 = $4.70
+            # saved = 1.0*(4 - 0.2) - 0.1*(5 - 4) - 0.2*(8 - 4) = 3.80 - 0.10 - 0.80 = $2.90
+            cl_c, cl_s = rows[("Claude Code", "sess-ttl:msg_ttl_1:1")]
+            self.assertAlmostEqual(cl_c, 4.70, places=5)
+            self.assertAlmostEqual(cl_s, 2.90, places=5)
+
+            # Pi DeepSeek Flash Peak: cost=$0.048, saved = 1M*($0.30 - $0.006) = $0.294 (NOT $1.80!)
+            p1_c, p1_s = rows[("Pi", "sess-ds:e1:1")]
+            self.assertAlmostEqual(p1_c, 0.048, places=6)
+            self.assertAlmostEqual(p1_s, 0.294, places=6)
+
+            # Pi DeepSeek Flash Off-Peak (50% off): cost=$0.024, saved = 1M*($0.15 - $0.003) = $0.147
+            p2_c, p2_s = rows[("Pi", "sess-ds:e2:2")]
+            self.assertAlmostEqual(p2_c, 0.024, places=6)
+            self.assertAlmostEqual(p2_s, 0.147, places=6)
+
+            # Pi DeepSeek V4 Pro 100% cache hit Off-Peak: cost=$0.0418, saved = 1M*($0.66 - $0.022) = $0.638
+            p3_c, p3_s = rows[("Pi", "sess-ds:e3:3")]
+            self.assertAlmostEqual(p3_c, 0.0418, places=6)
+            self.assertAlmostEqual(p3_s, 0.638, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

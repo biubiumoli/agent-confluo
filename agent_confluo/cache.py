@@ -63,7 +63,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -2390,6 +2390,11 @@ class TelemetryStore:
                 c.output_tokens,
                 native_cost_usd=c.native_cost_usd,
                 service_tier=c.service_tier,
+                cache_write_1h=c.cache_write_1h_tokens,
+                call_ts=c.ts,
+                native_input_cost_usd=c.native_input_cost_usd,
+                native_cache_read_cost_usd=c.native_cache_read_cost_usd,
+                native_cache_write_cost_usd=c.native_cache_write_cost_usd,
             )
             dur_v = float(c.duration_sec) if c.duration_sec is not None else None
             ttft_v = float(c.ttft_sec) if c.ttft_sec is not None else None

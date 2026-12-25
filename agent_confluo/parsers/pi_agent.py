@@ -112,20 +112,43 @@ def discover_pi_files(root: Path | None = None) -> list[Path]:
     return sorted(files)
 
 
-def _parse_native_cost(usage: dict[str, Any]) -> float | None:
-    cost_obj = usage.get("cost")
-    if isinstance(cost_obj, dict) and cost_obj.get("total") is not None and not isinstance(cost_obj["total"], bool):
-        try:
-            nc = float(cost_obj["total"])
-            if math.isfinite(nc) and nc >= 0.0:
-                # Self-hosted / unpriced custom providers emit `total: 0, totalFromProvider: false`;
-                # return None so pricing.py computes transparent API-equivalent reference cost & cache savings.
-                if nc == 0.0 and cost_obj.get("totalFromProvider") is False:
-                    return None
-                return nc
-        except (TypeError, ValueError):
-            return None
+def _parse_cost_field(cost_obj: dict[str, Any], key: str) -> float | None:
+    val = cost_obj.get(key)
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(fv) and fv >= 0.0:
+        return fv
     return None
+
+
+def _parse_native_cost_parts(
+    usage: dict[str, Any],
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """Return `(total, input_cost, cache_read_cost, cache_write_cost)` from Pi `usage.cost`."""
+    cost_obj = usage.get("cost")
+    if not isinstance(cost_obj, dict):
+        return None, None, None, None
+    nc = _parse_cost_field(cost_obj, "total")
+    if nc is None:
+        return None, None, None, None
+    # Self-hosted / unpriced custom providers emit `total: 0, totalFromProvider: false`;
+    # return None so pricing.py computes transparent API-equivalent reference cost & cache savings.
+    if nc == 0.0 and cost_obj.get("totalFromProvider") is False:
+        return None, None, None, None
+    return (
+        nc,
+        _parse_cost_field(cost_obj, "input"),
+        _parse_cost_field(cost_obj, "cacheRead"),
+        _parse_cost_field(cost_obj, "cacheWrite"),
+    )
+
+
+def _parse_native_cost(usage: dict[str, Any]) -> float | None:
+    return _parse_native_cost_parts(usage)[0]
 
 
 def _parse_ms_to_sec(val: object) -> float | None:
@@ -373,7 +396,7 @@ def parse_pi_file(
         ts = ev_ts if ev_ts > 0 else st.st_mtime
         eff_model = model_raw or current_model or "unknown"
         mdisp, msub = format_model_label(eff_model, "Pi")
-        native_cost = _parse_native_cost(usage)
+        native_cost, native_in_cost, native_cr_cost, native_cw_cost = _parse_native_cost_parts(usage)
 
         gap_sec = 0.0
         if prev_ts > 0 and ts > prev_ts:
@@ -450,6 +473,9 @@ def parse_pi_file(
             turn_index=len(calls) + 1,
             error_kind=err_kind,
             error_summary=err_sum,
+            native_input_cost_usd=native_in_cost,
+            native_cache_read_cost_usd=native_cr_cost,
+            native_cache_write_cost_usd=native_cw_cost,
         )
         calls.append(ev)
         call_entry_ids.append(raw_cid)

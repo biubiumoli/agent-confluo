@@ -186,19 +186,19 @@ def _extract_clean_user_prompt(content: Any) -> str:
     return stripped
 
 
-def _extract_claude_usage(usage: dict[str, Any]) -> tuple[int, int, int, int]:
-    """Extract `(uncached_input, cache_read, cache_write, output)` honoring nested 5m/1h TTL buckets."""
+def _extract_claude_usage(usage: dict[str, Any]) -> tuple[int, int, int, int, int]:
+    """Extract `(uncached_input, cache_read, cache_write, cache_write_1h, output)` honoring nested 5m/1h TTL buckets."""
     in_tok = max(0, safe_int(usage.get("input_tokens")))
     c_read = max(0, safe_int(usage.get("cache_read_input_tokens")))
     c_write = max(0, safe_int(usage.get("cache_creation_input_tokens")))
+    c_write_1h = 0
     cc_nested = usage.get("cache_creation")
     if isinstance(cc_nested, dict):
-        eph_sum = max(0, safe_int(cc_nested.get("ephemeral_5m_input_tokens"))) + max(
-            0, safe_int(cc_nested.get("ephemeral_1h_input_tokens"))
-        )
-        c_write = max(c_write, eph_sum)
+        eph_5m = max(0, safe_int(cc_nested.get("ephemeral_5m_input_tokens")))
+        c_write_1h = max(0, safe_int(cc_nested.get("ephemeral_1h_input_tokens")))
+        c_write = max(c_write, eph_5m + c_write_1h)
     out_tok = max(0, safe_int(usage.get("output_tokens")))
-    return in_tok, c_read, c_write, out_tok
+    return in_tok, c_read, c_write, c_write_1h, out_tok
 
 
 def _decode_cl_json_str(raw: bytes) -> str:
@@ -340,6 +340,7 @@ def parse_claude_file(
         in_tok: int,
         c_read: int,
         c_write: int,
+        c_write_1h: int = 0,
         out_tok: int,
         reas_est: int,
         cmd: str,
@@ -376,6 +377,7 @@ def parse_claude_file(
                 "uncached": in_tok,
                 "c_read": c_read,
                 "c_write": c_write,
+                "c_write_1h": c_write_1h,
                 "out": out_tok,
                 "reas": min(reas_est, out_tok) if out_tok > 0 else 0,
                 "cmd": cmd,
@@ -391,6 +393,7 @@ def parse_claude_file(
             prev["uncached"] = max(prev["uncached"], in_tok)
             prev["c_read"] = max(prev["c_read"], c_read)
             prev["c_write"] = max(prev["c_write"], c_write)
+            prev["c_write_1h"] = max(int(prev.get("c_write_1h") or 0), c_write_1h)
             prev["out"] = max(prev["out"], out_tok)
             prev["reas"] = min(max(prev["reas"], reas_est), prev["out"])
             if model_raw and prev["model_raw"] == "claude-sonnet-4-6":
@@ -475,7 +478,7 @@ def parse_claude_file(
                         tail_bytes, b"usage", from_end=True
                     ) or extract_json_object_after_key(head, b"usage", from_end=False)
                     if isinstance(usage_ov, dict):
-                        in_tok, c_read, c_write, out_tok = _extract_claude_usage(usage_ov)
+                        in_tok, c_read, c_write, c_write_1h, out_tok = _extract_claude_usage(usage_ov)
                         if in_tok or c_read or c_write or out_tok:
                             mm_id = (
                                 _CL_MSG_ID_RE.search(head)
@@ -501,6 +504,7 @@ def parse_claude_file(
                                 in_tok=in_tok,
                                 c_read=c_read,
                                 c_write=c_write,
+                                c_write_1h=c_write_1h,
                                 out_tok=out_tok,
                                 reas_est=0,
                                 cmd=ov_cmd,
@@ -591,7 +595,7 @@ def parse_claude_file(
             if not isinstance(usage, dict):
                 continue
 
-            in_tok, c_read, c_write, out_tok = _extract_claude_usage(usage)
+            in_tok, c_read, c_write, c_write_1h, out_tok = _extract_claude_usage(usage)
             if in_tok == 0 and c_read == 0 and c_write == 0 and out_tok == 0:
                 continue
 
@@ -620,6 +624,7 @@ def parse_claude_file(
                 in_tok=in_tok,
                 c_read=c_read,
                 c_write=c_write,
+                c_write_1h=c_write_1h,
                 out_tok=out_tok,
                 reas_est=reas_est,
                 cmd=cmd,
@@ -744,6 +749,7 @@ def parse_claude_file(
                 turn_index=idx,
                 error_kind=err_kind,
                 error_summary=err_sum,
+                cache_write_1h_tokens=min(rec["c_write"], int(rec.get("c_write_1h") or 0)),
             )
         )
         prev_ts = ts

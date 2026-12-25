@@ -84,6 +84,10 @@ class CallEvent:
     error_kind: str = ""
     error_summary: str = ""
     service_tier: str = ""
+    cache_write_1h_tokens: int = 0
+    native_input_cost_usd: float | None = None
+    native_cache_read_cost_usd: float | None = None
+    native_cache_write_cost_usd: float | None = None
 
     @property
     def total_input(self) -> int:
