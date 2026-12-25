@@ -55,7 +55,7 @@ from .skydive import (
     resolve_skydive_rate_context,
     summarize_skydive_for_window,
 )
-from .t3_code import default_t3_db_paths, load_t3_session_map
+from .t3_code import T3LoadResult, default_t3_db_paths, load_t3_session_map, load_t3_session_state
 
 __all__ = [
     "agy_file_stat_sig",
@@ -93,7 +93,9 @@ __all__ = [
     "load_codex_parent_edges",
     "load_codex_titles",
     "load_pi_sidecar_timings",
+    "T3LoadResult",
     "load_t3_session_map",
+    "load_t3_session_state",
     "normalize_codex_app_server_rate_limits",
     "parse_agy_file",
     "parse_claude_file",

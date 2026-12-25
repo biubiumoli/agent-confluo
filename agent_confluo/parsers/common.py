@@ -628,66 +628,90 @@ def sqlite_header_change_counter(path: Path) -> bytes:
         return b""
 
 
+def _configure_ro_sqlite_conn(
+    con: sqlite3.Connection,
+    *,
+    busy_timeout_ms: int = 0,
+    disable_mmap: bool = False,
+) -> None:
+    """Apply strict read-only pragmas and disable WAL checkpoint-on-close when supported."""
+    if hasattr(con, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+        try:
+            con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        except Exception:
+            pass
+    con.execute("PRAGMA query_only=ON")
+    if busy_timeout_ms > 0:
+        con.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+    if disable_mmap:
+        con.execute("PRAGMA mmap_size=0")
+
+
 @contextmanager
-def open_third_party_sqlite_ro(
+def open_third_party_sqlite_ro_with_state(
     db_path: Path,
     *,
     root: Path | None = None,
     max_bytes: int = 128 * 1024 * 1024,
-) -> Iterator[sqlite3.Connection | None]:
-    """Read a third-party SQLite DB with ZERO side effects in the source directory.
+) -> Iterator[tuple[sqlite3.Connection | None, bool]]:
+    """Open a third-party SQLite DB read-only with ZERO sidecar creation, yielding `(con, is_degraded)`.
 
-    Opening a WAL-mode SQLite file directly (even with `?mode=ro`) allows SQLite to
-    create `-shm` sidecars or contend for locks in the third-party app's directory.
-    - When the DB is quiescent (no non-empty `-wal`/`-journal` sidecar and mtime >= 2s ago),
-      we open it zero-copy via `?mode=ro&immutable=1` + `PRAGMA query_only=ON` (0 locks,
-      0 sidecars created, works even for multi-hundred-MB historical DBs in <1ms).
-    - Otherwise (active DB or WAL present), we stream-copy the DB file (and optional `-wal`)
-      read-only into a private `0o700` temp dir, open with `PRAGMA query_only=ON`, and delete on exit.
+    Tiered strategy:
+      1. Quiescent DB (no non-empty `-wal`/`-journal` and `mtime >= 2s` ago):
+         `?mode=ro&immutable=1` + `PRAGMA query_only=ON` (0 copy, 0 locks, 0 sidecars).
+      2. Active WAL DB with existing non-empty `-shm` and no `-journal`
+         (always preferred on POSIX; on Windows preferred when `sz > max_bytes`):
+         direct `?mode=ro` + `PRAGMA query_only=ON` + `PRAGMA busy_timeout=1500`
+         + `PRAGMA mmap_size=0` + `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` (0 copy, 0 new sidecars).
+         Probes `sqlite_master` before yielding so stale/broken `-shm` (`SQLITE_READONLY_RECOVERY`)
+         or lock errors fall back cleanly.
+      3. Isolated temp copy (`sz <= max_bytes`): copies DB + optional `-wal` into a `0o700`
+         temp directory and opens read-only.
+      4. Oversized orphan-WAL degraded fallback (`sz > max_bytes`, no `-journal`):
+         opens main DB via `?mode=ro&immutable=1` and sets `is_degraded=True` when a non-empty
+         `-wal` exists (caller can apply additive attribution while skipping destructive revokes).
+         NEVER uses `immutable=1` when an active `-journal` exists.
     """
     if not is_safe_regular_file(db_path, root=root):
-        yield None
+        yield None, False
         return
     try:
         st = db_path.stat()
         sz = st.st_size
         if sz <= 0:
-            yield None
+            yield None, False
             return
     except OSError:
-        yield None
+        yield None, False
         return
 
     src_wal = db_path.with_name(f"{db_path.name}-wal")
     src_journal = db_path.with_name(f"{db_path.name}-journal")
-    has_active_sidecar = False
-    for sc in (src_wal, src_journal):
-        try:
-            if sc.exists() and sc.stat().st_size > 0:
-                has_active_sidecar = True
-                break
-        except OSError:
-            has_active_sidecar = True
-            break
+    src_shm = db_path.with_name(f"{db_path.name}-shm")
 
-    con: sqlite3.Connection | None = None
-    yielded = False
-    # Zero-copy immutable fast path for quiescent, already-checkpointed DBs (zero locks / zero -shm!)
+    try:
+        has_wal = src_wal.exists() and src_wal.stat().st_size > 0
+    except OSError:
+        has_wal = True
+    try:
+        has_journal = src_journal.exists() and src_journal.stat().st_size > 0
+    except OSError:
+        has_journal = True
+    try:
+        has_shm = src_shm.exists() and src_shm.stat().st_size > 0
+    except OSError:
+        has_shm = False
+
+    has_active_sidecar = has_wal or has_journal
+
+    # Tier 1: Quiescent already-checkpointed DB (zero copy, zero locks, zero -shm)
     if not has_active_sidecar and (time.time() - st.st_mtime) >= 2.0:
+        con: sqlite3.Connection | None = None
         try:
             uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
             con = sqlite3.connect(uri, uri=True, timeout=2.0)
-            try:
-                con.execute("PRAGMA query_only=ON")
-                yielded = True
-                yield con
-                return
-            finally:
-                try:
-                    con.close()
-                except Exception:
-                    pass
-                con = None
+            _configure_ro_sqlite_conn(con)
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         except Exception:
             if con is not None:
                 try:
@@ -695,15 +719,49 @@ def open_third_party_sqlite_ro(
                 except Exception:
                     pass
                 con = None
-            if yielded:
-                return
+        if con is not None:
+            try:
+                yield con, False
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            return
 
-    if sz > max_bytes:
-        yield None
-        return
+    # Tier 2: Direct zero-copy ?mode=ro when existing non-empty -shm is present (and no -journal)
+    prefer_direct_wal = has_shm and not has_journal and (os.name != "nt" or sz > max_bytes)
+    if prefer_direct_wal:
+        con = None
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            _configure_ro_sqlite_conn(con, busy_timeout_ms=1500, disable_mmap=True)
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except Exception:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
+        if con is not None:
+            try:
+                yield con, False
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            return
 
-    try:
-        with tempfile.TemporaryDirectory(prefix="confluo-ro-") as tmp_dir:
+    # Tier 3: Isolated 0o700 temp copy for bounded DBs
+    if sz <= max_bytes:
+        tmp_cm: tempfile.TemporaryDirectory[str] | None = None
+        con = None
+        try:
+            tmp_cm = tempfile.TemporaryDirectory(prefix="confluo-ro-")
+            tmp_dir = tmp_cm.name
             try:
                 os.chmod(tmp_dir, 0o700)
             except OSError:
@@ -717,24 +775,74 @@ def open_third_party_sqlite_ro(
                 except OSError:
                     pass
             con = sqlite3.connect(str(dst_db), timeout=2.0)
-            try:
-                con.execute("PRAGMA query_only=ON")
-                yielded = True
-                yield con
-            finally:
+            _configure_ro_sqlite_conn(con)
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except Exception:
+            if con is not None:
                 try:
                     con.close()
                 except Exception:
                     pass
                 con = None
-    except Exception:
+            if tmp_cm is not None:
+                try:
+                    tmp_cm.cleanup()
+                except Exception:
+                    pass
+                tmp_cm = None
         if con is not None:
             try:
-                con.close()
-            except Exception:
-                pass
-        if not yielded:
-            yield None
+                yield con, False
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                if tmp_cm is not None:
+                    try:
+                        tmp_cm.cleanup()
+                    except Exception:
+                        pass
+            return
+
+    # Tier 4: Oversized orphan-WAL degraded fallback (never if an active rollback -journal exists!)
+    if sz > max_bytes and not has_journal:
+        con = None
+        try:
+            uri = f"{db_path.resolve().as_uri()}?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            _configure_ro_sqlite_conn(con)
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except Exception:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+                con = None
+        if con is not None:
+            try:
+                yield con, bool(has_wal)
+            finally:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            return
+
+    yield None, False
+
+
+@contextmanager
+def open_third_party_sqlite_ro(
+    db_path: Path,
+    *,
+    root: Path | None = None,
+    max_bytes: int = 128 * 1024 * 1024,
+) -> Iterator[sqlite3.Connection | None]:
+    """Read a third-party SQLite DB with ZERO side effects in the source directory."""
+    with open_third_party_sqlite_ro_with_state(db_path, root=root, max_bytes=max_bytes) as (con, _degraded):
+        yield con
 
 
 def parse_ts(val: object) -> float:

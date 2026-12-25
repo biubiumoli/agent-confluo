@@ -10,6 +10,7 @@ from collections import OrderedDict
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Any
 from .models import HARNESS_REGISTRY, ParsedFileResult
 from .otlp_receiver import load_claude_otel_timings
 from .parsers import (
+    T3LoadResult,
     agy_file_stat_sig,
     claude_config_roots,
     discover_agy_files,
@@ -32,6 +34,7 @@ from .parsers import (
     load_codex_titles,
     load_pi_sidecar_timings,
     load_t3_session_map,
+    load_t3_session_state,
     parse_agy_file,
     parse_claude_file,
     parse_codex_bridge_file,
@@ -67,7 +70,12 @@ _META_PLATFORM = "_meta"
 _META_CLAUDE_OTEL = "__meta__:claude_otel"
 _META_PI_SIDECARS = "__meta__:pi_sidecars"
 _META_AUX_SIG = "__meta__:aux_sig"
+_META_T3_RECONCILE = "__meta__:t3_reconcile"
 _META_DB_GEN = "__meta__:db_generation"
+_T3_RECONCILE_VER = 1
+_T3_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 _SIDECAR_HASH_WINDOW = 65_536
 _SIDECAR_METADATA_FASTPATH_MIN_BYTES = 262_144  # Skip full SHA-256 on unchanged sidecars > 256 KiB
 _SIDECAR_MAX_TRACKED_SIDS = 500
@@ -162,6 +170,9 @@ class TelemetryStore:
         self._aux_sig: tuple[tuple[str, int, int, bytes], ...] | None = None
         self._cached_t3_detected: bool = False
         self._cached_t3_map: dict[str, str] | None = None
+        self._cached_t3_state: T3LoadResult | None = None
+        self._cached_t3_authoritative: bool = True
+        self._cached_t3_failed: bool = False
         self._codex_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._claude_hist_cache: tuple[tuple[Any, ...], dict[tuple[int, int, int], int]] | None = None
         self._annual_activity_cache: OrderedDict[
@@ -418,6 +429,68 @@ class TelemetryStore:
             ensure_ascii=False,
             separators=(",", ":"),
         )
+
+    @staticmethod
+    def _serialize_t3_reconcile_state(t3_res: T3LoadResult) -> str:
+        """Canonical JSON digest of authoritative T3 attribution state (empty string if non-authoritative)."""
+        if not t3_res.authoritative:
+            return ""
+        if not t3_res.db_present:
+            return json.dumps({"v": _T3_RECONCILE_VER, "state": "absent"}, separators=(",", ":"))
+        h = hashlib.sha256()
+        for k, v in sorted((str(k).lower(), str(v)) for k, v in t3_res.mapping.items()):
+            h.update(k.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(v.encode("utf-8"))
+            h.update(b"\n")
+        return json.dumps(
+            {"v": _T3_RECONCILE_VER, "state": "ok", "digest": h.hexdigest()[:32]},
+            separators=(",", ":"),
+        )
+
+    def _resolve_t3_load(self) -> tuple[bool, dict[str, str], T3LoadResult, bool]:
+        """Load T3 session state while protecting against transient read failures & degraded snapshots."""
+        t3_res = load_t3_session_state(self.t3_db_paths)
+        if t3_res.db_present and not t3_res.opened_ok:
+            # Transient read failure: freeze existing cached state (never flip t3_detected -> False!)
+            if self._cached_t3_map is not None:
+                eff_det = bool(self._cached_t3_detected or True)
+                eff_map = self._cached_t3_map
+            else:
+                eff_det = True
+                eff_map = {}
+            self._cached_t3_detected = eff_det
+            self._cached_t3_state = t3_res
+            self._cached_t3_authoritative = False
+            self._cached_t3_failed = True
+            return eff_det, eff_map, t3_res, True
+
+        if t3_res.db_present and t3_res.opened_ok and not t3_res.authoritative:
+            # Degraded read (e.g. immutable=1 skipping orphan -wal): additive merge only, never revoke!
+            merged = dict(self._cached_t3_map or {})
+            merged.update(t3_res.mapping)
+            self._cached_t3_detected = True
+            self._cached_t3_map = merged
+            self._cached_t3_state = t3_res
+            self._cached_t3_authoritative = False
+            self._cached_t3_failed = False
+            return True, merged, t3_res, False
+
+        if not t3_res.db_present:
+            self._cached_t3_detected = False
+            self._cached_t3_map = {}
+            self._cached_t3_state = t3_res
+            self._cached_t3_authoritative = True
+            self._cached_t3_failed = False
+            return False, {}, t3_res, False
+
+        # Clean authoritative read
+        self._cached_t3_detected = True
+        self._cached_t3_map = t3_res.mapping
+        self._cached_t3_state = t3_res
+        self._cached_t3_authoritative = True
+        self._cached_t3_failed = False
+        return True, t3_res.mapping, t3_res, False
 
     @staticmethod
     def _hash_file_content(path: Path, size: int) -> str:
@@ -815,13 +888,21 @@ class TelemetryStore:
 
             prev_t3_detected = self.t3_detected
             t3_loaded_this_sync = False
-            if not was_synced or aux_changed or self._cached_t3_map is None:
-                t3_detected, t3_map = load_t3_session_map(self.t3_db_paths)
-                self._cached_t3_detected = t3_detected
-                self._cached_t3_map = t3_map
+            if (
+                not was_synced
+                or aux_changed
+                or self._cached_t3_map is None
+                or self._cached_t3_state is None
+                or self._cached_t3_failed
+                or not self._cached_t3_authoritative
+            ):
+                t3_detected, t3_map, t3_res, t3_failed_this_sync = self._resolve_t3_load()
                 t3_loaded_this_sync = True
             else:
-                t3_detected, t3_map = self._cached_t3_detected, self._cached_t3_map
+                t3_detected = self._cached_t3_detected
+                t3_map = self._cached_t3_map
+                t3_res = self._cached_t3_state
+                t3_failed_this_sync = False
             with self._mem_cache_lock:
                 self.t3_detected = t3_detected
             changed_platforms: set[str] = set()
@@ -888,13 +969,25 @@ class TelemetryStore:
                 if aux_sig_mismatch and existing:
                     aux_changed = True
                 if aux_changed and not t3_loaded_this_sync:
-                    t3_detected, t3_map = load_t3_session_map(self.t3_db_paths)
-                    self._cached_t3_detected = t3_detected
-                    self._cached_t3_map = t3_map
+                    t3_detected, t3_map, t3_res, t3_failed_this_sync = self._resolve_t3_load()
+                    t3_loaded_this_sync = True
                     with self._mem_cache_lock:
                         self.t3_detected = t3_detected
                     if was_synced and t3_detected != prev_t3_detected:
                         meta_global_changed = True
+
+                # Self-healing T3 reconciliation digest: detects upgrades from washed-out index.sqlite
+                # even when statev2.sqlite mtime/size did not change since the failed sync!
+                persisted_t3_row = meta_rows.get(_META_T3_RECONCILE)
+                persisted_t3_json = persisted_t3_row[2] if persisted_t3_row is not None else None
+                cur_t3_reconcile_json = self._serialize_t3_reconcile_state(t3_res)
+                t3_reconcile_mismatch = bool(cur_t3_reconcile_json) and (persisted_t3_json != cur_t3_reconcile_json)
+                t3_can_revoke = bool(t3_res.authoritative)
+                t3_reconcile_needed = bool(existing) and (
+                    t3_reconcile_mismatch
+                    or (aux_changed and (t3_res.opened_ok or not t3_res.db_present))
+                    or (t3_res.opened_ok and not t3_res.authoritative and bool(t3_map))
+                )
 
                 # Gate expensive Antigravity `transcript_full.jsonl` rescans when no codex-bridge traces exist
                 bridge_ledgers = discover_codex_bridge_files(
@@ -1134,6 +1227,9 @@ class TelemetryStore:
                     and not removed
                     and not aux_changed
                     and not aux_sig_mismatch
+                    and not t3_reconcile_needed
+                    and not t3_reconcile_mismatch
+                    and not t3_failed_this_sync
                     and not claude_otel_changed
                     and not pi_sc_changed
                     and not meta_global_changed
@@ -1682,6 +1778,24 @@ class TelemetryStore:
                 try:
                     for pf, path, res, resume_st, out_st in parsed_files:
                         _ensure_write_tx()
+                        # Preserve existing client='t3' in SQLite if a file updates during a transient T3 read outage
+                        if t3_failed_this_sync:
+                            existing_t3_sids = {
+                                (str(r[0]), str(r[1]))
+                                for r in con.execute(
+                                    "SELECT platform, session_id FROM sessions WHERE file_path = ? AND client = 't3'",
+                                    (res.file_path,),
+                                ).fetchall()
+                            }
+                            if existing_t3_sids:
+                                if res.session is not None and (res.session.platform, res.session.session_id) in existing_t3_sids:
+                                    res.session.client = "t3"
+                                for xs in res.extra_sessions:
+                                    if (xs.platform, xs.session_id) in existing_t3_sids:
+                                        xs.client = "t3"
+                                for c in res.calls:
+                                    if (c.platform, c.session_id) in existing_t3_sids:
+                                        c.client = "t3"
                         if resume_st is not None and "_committed" in resume_st:
                             self._active_tail_hints[res.file_path] = resume_st
                         old_file_sids = (
@@ -1845,73 +1959,168 @@ class TelemetryStore:
                         if cur.rowcount:
                             meta_updated += cur.rowcount
                             changed_platforms.add("Codex")
-                    # Reconcile T3 attribution bidirectionally (including subagent child sessions!)
-                    cur_t3_rows = [
-                        (str(r[0]), str(r[1]), str(r[2] or ""), str(r[3] or ""))
+
+                # Reconcile & self-heal T3 attribution cleanly in one table scan + bounded multi-hop child propagation
+                if t3_reconcile_needed:
+                    all_sess_rows = [
+                        (
+                            str(r[0]),
+                            str(r[1]),
+                            str(r[2] or ""),
+                            str(r[3] or "native"),
+                            str(r[4] or ""),
+                            str(r[5] or ""),
+                            str(r[6] or ""),
+                        )
                         for r in con.execute(
-                            "SELECT platform, session_id, parent_session_id, file_path FROM sessions WHERE client = 't3'"
+                            "SELECT platform, session_id, parent_session_id, client, originator, file_path, title FROM sessions"
                         ).fetchall()
                     ]
-                    t3_lower = {k.lower() for k in t3_map}
-                    for t3_sid, t3_title in t3_map.items():
-                        t3_key = t3_sid.lower()
-                        matched_rows = [
-                            (str(r[0]), str(r[1]))
-                            for r in con.execute(
-                                """
-                                SELECT platform, session_id FROM sessions
-                                WHERE (LOWER(session_id) = ? OR LOWER(parent_session_id) = ?)
-                                  AND client != 't3'
-                                """,
-                                (t3_key, t3_key),
-                            ).fetchall()
-                        ]
-                        for mpf, msid in matched_rows:
+                    t3_lower_map = {str(k).lower(): str(v) for k, v in t3_map.items()}
+
+                    def _match_t3_key(pf_v: str, sid_v: str) -> str | None:
+                        sl = sid_v.lower()
+                        if sl in t3_lower_map:
+                            return sl
+                        if pf_v == "Pi":
+                            um = _T3_UUID_RE.search(sl)
+                            if um and um.group(0) in t3_lower_map:
+                                return um.group(0)
+                        return None
+
+                    def _is_self_t3(orig_v: str, fp_v: str) -> bool:
+                        return ("antigravity-acp" in fp_v) or ("t3" in orig_v.lower())
+
+                    target_t3_pks: set[tuple[str, str]] = set()
+                    matched_t3_keys: dict[tuple[str, str], str] = {}
+                    t3_sids_by_pf: dict[str, set[str]] = {}
+                    for s_pf, s_sid, s_pid, s_cli, s_orig, s_fp, _s_title in all_sess_rows:
+                        pk = (s_pf, s_sid)
+                        mk = _match_t3_key(s_pf, s_sid)
+                        if mk is not None:
+                            target_t3_pks.add(pk)
+                            matched_t3_keys[pk] = mk
+                            t3_sids_by_pf.setdefault(s_pf, set()).add(s_sid.lower())
+                        elif _is_self_t3(s_orig, s_fp):
+                            target_t3_pks.add(pk)
+                            t3_sids_by_pf.setdefault(s_pf, set()).add(s_sid.lower())
+                        elif s_pid and _match_t3_key(s_pf, s_pid) is not None:
+                            target_t3_pks.add(pk)
+                            t3_sids_by_pf.setdefault(s_pf, set()).add(s_sid.lower())
+                        elif not t3_can_revoke and s_cli == "t3":
+                            t3_sids_by_pf.setdefault(s_pf, set()).add(s_sid.lower())
+
+                    # Bounded multi-hop parent_session_id -> child subagent propagation (max 8 hops)
+                    for _hop in range(8):
+                        added_hop = False
+                        for s_pf, s_sid, s_pid, _s_cli, _s_orig, _s_fp, _s_title in all_sess_rows:
+                            if not s_pid:
+                                continue
+                            pk = (s_pf, s_sid)
+                            if pk in target_t3_pks:
+                                continue
+                            pf_set = t3_sids_by_pf.get(s_pf)
+                            if pf_set and s_pid.lower() in pf_set:
+                                target_t3_pks.add(pk)
+                                pf_set.add(s_sid.lower())
+                                added_hop = True
+                        if not added_hop:
+                            break
+
+                    # 1. Promote matched / self-attributed / child sessions & calls to client='t3'
+                    for s_pf, s_sid, _s_pid, s_cli, _s_orig, _s_fp, s_title in all_sess_rows:
+                        pk = (s_pf, s_sid)
+                        if pk in target_t3_pks and s_cli != "t3":
+                            _ensure_write_tx()
                             cur = con.execute(
                                 "UPDATE sessions SET client = 't3' WHERE platform = ? AND session_id = ? AND client != 't3'",
-                                (mpf, msid),
+                                (s_pf, s_sid),
                             )
                             if cur.rowcount:
                                 con.execute(
                                     "UPDATE calls SET client = 't3' WHERE platform = ? AND session_id = ? AND client != 't3'",
-                                    (mpf, msid),
+                                    (s_pf, s_sid),
                                 )
                                 t3_calls_mutated = True
                                 meta_updated += cur.rowcount
-                                changed_platforms.add(mpf)
+                                changed_platforms.add(s_pf)
                                 meta_global_changed = True
-                        safe_t3_title = clean_title(t3_title, fallback="") if t3_title else ""
-                        if safe_t3_title:
-                            cur_t = con.execute(
+                        t3_k = matched_t3_keys.get(pk)
+                        if t3_k is not None:
+                            raw_t3_title = t3_lower_map.get(t3_k, "")
+                            safe_t3_title = clean_title(raw_t3_title, fallback="") if raw_t3_title else ""
+                            if safe_t3_title and (not s_title or "会话 " in s_title) and s_title != safe_t3_title:
+                                _ensure_write_tx()
+                                cur_t = con.execute(
+                                    """
+                                    UPDATE sessions
+                                    SET title = ?
+                                    WHERE platform = ? AND session_id = ?
+                                      AND (title LIKE '%会话 %' OR title = '')
+                                      AND title != ?
+                                    """,
+                                    (safe_t3_title, s_pf, s_sid, safe_t3_title),
+                                )
+                                if cur_t.rowcount:
+                                    meta_updated += cur_t.rowcount
+                                    changed_platforms.add(s_pf)
+                                    meta_global_changed = True
+
+                    # Repair any split-brain calls whose session is already client='t3'
+                    if target_t3_pks:
+                        orphan_call_pfs = [
+                            str(r[0])
+                            for r in con.execute(
                                 """
-                                UPDATE sessions
-                                SET title = ?
-                                WHERE LOWER(session_id) = ?
-                                  AND (title LIKE '%会话 %' OR title = '')
-                                  AND title != ?
-                                """,
-                                (safe_t3_title, t3_key, safe_t3_title),
+                                SELECT DISTINCT c.platform FROM calls c
+                                JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
+                                WHERE s.client = 't3' AND c.client != 't3'
+                                """
+                            ).fetchall()
+                        ]
+                        if orphan_call_pfs:
+                            _ensure_write_tx()
+                            cur_oc = con.execute(
+                                """
+                                UPDATE calls SET client = 't3'
+                                WHERE client != 't3'
+                                  AND EXISTS (
+                                      SELECT 1 FROM sessions s
+                                      WHERE s.platform = calls.platform
+                                        AND s.session_id = calls.session_id
+                                        AND s.client = 't3'
+                                  )
+                                """
                             )
-                            if cur_t.rowcount:
-                                meta_updated += cur_t.rowcount
-                                meta_global_changed = True
-                    for stale_pf, stale_sid, stale_pid, stale_src in cur_t3_rows:
-                        if "antigravity-acp" in stale_src:
-                            continue
-                        if stale_sid.lower() not in t3_lower and (not stale_pid or stale_pid.lower() not in t3_lower):
-                            cur = con.execute(
-                                "UPDATE sessions SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
-                                (stale_pf, stale_sid),
-                            )
-                            if cur.rowcount:
-                                con.execute(
-                                    "UPDATE calls SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
-                                    (stale_pf, stale_sid),
-                                )
+                            if cur_oc.rowcount:
                                 t3_calls_mutated = True
-                                meta_updated += cur.rowcount
-                                changed_platforms.add(stale_pf)
+                                meta_updated += cur_oc.rowcount
+                                for opf in orphan_call_pfs:
+                                    changed_platforms.add(opf)
                                 meta_global_changed = True
+
+                    # 2. Revoke stale client='t3' ONLY when T3 state is authoritative (never on transient fail / degraded read!)
+                    if t3_can_revoke:
+                        for s_pf, s_sid, _s_pid, s_cli, s_orig, s_fp, _s_title in all_sess_rows:
+                            if s_cli != "t3":
+                                continue
+                            if _is_self_t3(s_orig, s_fp):
+                                continue
+                            if (s_pf, s_sid) not in target_t3_pks:
+                                _ensure_write_tx()
+                                cur = con.execute(
+                                    "UPDATE sessions SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
+                                    (s_pf, s_sid),
+                                )
+                                if cur.rowcount:
+                                    con.execute(
+                                        "UPDATE calls SET client = 'native' WHERE platform = ? AND session_id = ? AND client = 't3'",
+                                        (s_pf, s_sid),
+                                    )
+                                    t3_calls_mutated = True
+                                    meta_updated += cur.rowcount
+                                    changed_platforms.add(s_pf)
+                                    meta_global_changed = True
 
                 claude_reparse_ok = claude_sidecar_targets.issubset(succeeded_parse_paths)
                 pi_reparse_ok = pi_sidecar_targets.issubset(succeeded_parse_paths)
@@ -1939,7 +2148,7 @@ class TelemetryStore:
                         (_META_PI_SIDECARS, _META_PLATFORM, pi_sc_mtime_ns, pi_sc_size, cur_pi_meta_json),
                     )
                     meta_persisted = True
-                if aux_sig_mismatch:
+                if aux_sig_mismatch and not t3_failed_this_sync and t3_res.authoritative:
                     _ensure_write_tx()
                     con.execute(
                         """
@@ -1948,6 +2157,17 @@ class TelemetryStore:
                         VALUES (?, ?, 0, 0, 0, 0, ?, 0)
                         """,
                         (_META_AUX_SIG, _META_PLATFORM, new_aux_sig_json),
+                    )
+                    meta_persisted = True
+                if t3_reconcile_mismatch and t3_res.authoritative and cur_t3_reconcile_json:
+                    _ensure_write_tx()
+                    con.execute(
+                        """
+                        INSERT OR REPLACE INTO indexed_files
+                        (file_path, platform, mtime_ns, size_bytes, error_count, checkpoint_count, rate_limit_json, rate_limit_ts)
+                        VALUES (?, ?, 0, 0, 0, 0, ?, 0)
+                        """,
+                        (_META_T3_RECONCILE, _META_PLATFORM, cur_t3_reconcile_json),
                     )
                     meta_persisted = True
 
@@ -2003,7 +2223,7 @@ class TelemetryStore:
                     self._bridge_clean_tail.pop(vp, None)
                 self._bridge_clean_tail.update(bridge_clean_set)
 
-                if external_db_gen_advanced or aux_changed or claude_otel_changed or pi_sc_changed:
+                if external_db_gen_advanced or aux_changed or t3_reconcile_needed or t3_calls_mutated or claude_otel_changed or pi_sc_changed:
                     self._tail_parse_cache.clear()
                 else:
                     for fp_fail in failed_tail_paths:
@@ -2063,8 +2283,9 @@ class TelemetryStore:
                 con = None
                 self._last_db_sig = self._db_external_sig()
 
-                # Advance aux signature strictly AFTER transaction commit succeeds
-                self._aux_sig = new_aux_sig
+                # Advance aux signature strictly AFTER transaction commit succeeds (and only if T3 read was authoritative)
+                if not t3_failed_this_sync and t3_res.authoritative:
+                    self._aux_sig = new_aux_sig
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
                 with self._mem_cache_lock:
@@ -2089,7 +2310,7 @@ class TelemetryStore:
                     if meta_global_changed or external_db_gen_advanced:
                         self.meta_revision += 1
                         self._source_summary_cache = None
-                    if aux_changed or meta_updated or external_db_gen_advanced:
+                    if aux_changed or t3_calls_mutated or meta_updated or external_db_gen_advanced:
                         self.aux_revision += 1
                     if not was_synced:
                         self._annual_activity_cache.clear()

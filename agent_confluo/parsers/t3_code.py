@@ -10,6 +10,7 @@ NEVER double-counting tokens or cost.
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -17,7 +18,11 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .common import is_safe_regular_file, open_third_party_sqlite_ro, sqlite_header_change_counter
+from .common import (
+    is_safe_regular_file,
+    open_third_party_sqlite_ro_with_state,
+    sqlite_header_change_counter,
+)
 
 
 _UUID_RE = re.compile(
@@ -191,8 +196,17 @@ def _extract_sids_from_json(obj: Any, out: set[str], depth: int = 0) -> None:
                 _extract_sids_from_json(item, out, depth + 1)
 
 
+_FORBIDDEN_TABLE_TOKENS = frozenset(
+    {"auth", "pairing", "device", "devices", "credential", "credentials", "token", "tokens", "secret", "secrets"}
+)
+
+
 def _is_eligible_table(tbl: str) -> bool:
     low = tbl.lower()
+    if low.startswith("auth_") or "context_transfer" in low:
+        return False
+    if set(low.split("_")) & _FORBIDDEN_TABLE_TOKENS:
+        return False
     if not any(k in low for k in ("thread", "session", "projection")):
         return False
     if "session" not in low and any(w in low for w in _SKIP_TABLE_WORDS):
@@ -200,8 +214,18 @@ def _is_eligible_table(tbl: str) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class T3LoadResult:
+    """Structured T3 SQLite discovery & read result distinguishing uninstall from read failures."""
+
+    db_present: bool
+    opened_ok: bool
+    authoritative: bool
+    mapping: dict[str, str]
+
+
 _T3_CACHE_LOCK = threading.Lock()
-_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, bytes], ...], tuple[bool, dict[str, str]]] = OrderedDict()
+_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, bytes], ...], T3LoadResult] = OrderedDict()
 _T3_MAP_CACHE_MAX = 8
 
 
@@ -240,10 +264,11 @@ def t3_db_paths_signature(
     return valid_paths, tuple(sig_parts)
 
 
-def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[str, str]]:
-    """Return `(detected, {session_id_lower: thread_title})`.
+def load_t3_session_state(db_paths: list[Path] | None = None) -> T3LoadResult:
+    """Load T3 Code session mappings with explicit `(db_present, opened_ok, authoritative)` state.
 
-    Performs a 2-pass read over isolated read-only SQLite snapshots (mtime/size cached in memory):
+    Performs a 2-pass read over isolated/zero-copy read-only SQLite snapshots (mtime/size cached
+    only for clean authoritative reads):
       1. Collects `thread_id -> title` from thread tables (e.g. `orchestration_v2_projection_threads`).
       2. Extracts provider session IDs from direct columns AND JSON cursor/payload columns
          (e.g. `orchestration_v2_projection_provider_sessions`, `resume_cursor_json`), joining
@@ -251,22 +276,30 @@ def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[
     """
     paths, sig = t3_db_paths_signature(db_paths)
     if not paths:
-        return False, {}
+        return T3LoadResult(db_present=False, opened_ok=False, authoritative=True, mapping={})
 
     with _T3_CACHE_LOCK:
         cached = _T3_MAP_CACHE.get(sig)
         if cached is not None:
             _T3_MAP_CACHE.move_to_end(sig)
-            return cached[0], dict(cached[1])
+            return T3LoadResult(
+                db_present=cached.db_present,
+                opened_ok=cached.opened_ok,
+                authoritative=cached.authoritative,
+                mapping=dict(cached.mapping),
+            )
 
     mapping: dict[str, str] = {}
     opened_any = False
+    all_authoritative = True
     for db_path in paths:
         try:
-            with open_third_party_sqlite_ro(db_path, max_bytes=256 * 1024 * 1024) as con:
+            with open_third_party_sqlite_ro_with_state(db_path, max_bytes=256 * 1024 * 1024) as (con, is_degraded):
                 if con is None:
+                    all_authoritative = False
                     continue
-                opened_any = True
+                if is_degraded:
+                    all_authoritative = False
                 tables = [
                     str(r[0])
                     for r in con.execute(
@@ -412,12 +445,32 @@ def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[
                             prev = mapping.get(sid_key)
                             if prev is None or (not prev and row_title):
                                 mapping[sid_key] = row_title
+                opened_any = True
         except Exception:
+            all_authoritative = False
             continue
-    if opened_any:
+
+    result = T3LoadResult(
+        db_present=True,
+        opened_ok=opened_any,
+        authoritative=bool(opened_any and all_authoritative),
+        mapping=mapping,
+    )
+    if result.opened_ok and result.authoritative:
         with _T3_CACHE_LOCK:
-            _T3_MAP_CACHE[sig] = (opened_any, dict(mapping))
+            _T3_MAP_CACHE[sig] = T3LoadResult(
+                db_present=True,
+                opened_ok=True,
+                authoritative=True,
+                mapping=dict(mapping),
+            )
             _T3_MAP_CACHE.move_to_end(sig)
             while len(_T3_MAP_CACHE) > _T3_MAP_CACHE_MAX:
                 _T3_MAP_CACHE.popitem(last=False)
-    return opened_any, mapping
+    return result
+
+
+def load_t3_session_map(db_paths: list[Path] | None = None) -> tuple[bool, dict[str, str]]:
+    """Return `(detected, {session_id_lower: thread_title})` (backwards-compatible wrapper)."""
+    st = load_t3_session_state(db_paths)
+    return st.opened_ok, st.mapping
