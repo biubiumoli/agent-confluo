@@ -287,6 +287,9 @@
       justify-content: center;
       width: 15px;
       height: 15px;
+      padding: 0;
+      border: 0;
+      line-height: 1;
       border-radius: 9999px;
       background: var(--pill-bg);
       color: var(--ink3);
@@ -299,6 +302,22 @@
       touch-action: manipulation;
     }
     #app .q-badge:hover { color: var(--ink); background: var(--hov); }
+    #app .q-badge:focus-visible,
+    #app .kpi-tab:focus-visible,
+    #app [data-pcard]:focus-visible,
+    #app tr[data-mod]:focus-visible,
+    #app .h-tile:focus-visible,
+    #app .act-cell:focus-visible,
+    #app .act-wk:focus-visible,
+    #app .act-cum:focus-visible,
+    #app .d-arc:focus-visible,
+    #modal-box:focus-visible,
+    #modal-box .zm-act-cell:focus-visible,
+    #modal-box .zm-act-wk:focus-visible,
+    #modal-box .zm-act-cum:focus-visible {
+      outline: 2px solid var(--c);
+      outline-offset: 2px;
+    }
 
     /* GLOBAL FIXED PORTAL POPOVERS (ESCAPES EVERY CARD STACKING CONTEXT — ZERO CLIPPING EVER!) */
     #global-qpop, #act-ftip {
@@ -1640,7 +1659,7 @@
         <div class="flex items-center gap-2 min-w-0">
           <div class="flex items-center gap-1.5 shrink-0">
             <h2 id="act-heading" class="l3">Token 活动</h2>
-            <span class="q-badge" data-q="act">?</span>
+            <button type="button" class="q-badge" data-q="act" aria-label="Token 活动指标口径说明">?</button>
             <span id="act-badge" class="p-lbl px-1.5 py-0.5 rounded" style="background:var(--pill-bg)">全年 52 周</span>
           </div>
           <span id="act-readout" class="l5 truncate"></span>
@@ -1717,7 +1736,7 @@
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 shrink-0">
           <h2 id="mod-heading" class="l3">分模型用量与速度</h2>
-          <span class="q-badge" data-q="mod">?</span>
+          <button type="button" class="q-badge" data-q="mod" aria-label="分模型指标口径说明">?</button>
         </div>
         <div id="mod-mid-slot" class="art-mid-slot mid-lg"></div>
         <div class="flex items-center gap-2 shrink-0">
@@ -1752,7 +1771,7 @@
         <div class="flex items-center justify-between gap-1">
           <div class="flex items-center gap-1 min-w-0">
             <h2 id="tps-heading" class="l3 truncate">速度口径拆解</h2>
-            <span class="q-badge" data-q="tps">?</span>
+            <button type="button" class="q-badge" data-q="tps" aria-label="速度口径拆解说明">?</button>
           </div>
           <div class="flex items-center gap-1 shrink-0">
             <div class="pill-grp shrink-0">
@@ -1772,7 +1791,7 @@
         <div class="flex items-center justify-between gap-1">
           <div class="flex items-center gap-1 min-w-0">
             <h2 id="gap-heading" class="l3 truncate">轮间间隔 × 缓存衰减</h2>
-            <span class="q-badge" data-q="gap">?</span>
+            <button type="button" class="q-badge" data-q="gap" aria-label="轮间间隔与缓存衰减说明">?</button>
           </div>
           <div class="flex items-center gap-1 shrink-0">
             <span id="gap-subbadge" class="l5 shrink-0">各平台实测</span>
@@ -1789,7 +1808,7 @@
         <div class="flex items-center justify-between gap-1">
           <div class="flex items-center gap-1 min-w-0">
             <h2 id="bar-heading" class="l3 truncate">调用与重试</h2>
-            <span class="q-badge" data-q="bar">?</span>
+            <button type="button" class="q-badge" data-q="bar" aria-label="调用与重试说明">?</button>
           </div>
           <div class="flex items-center gap-1 shrink-0">
             <div class="pill-grp shrink-0">
@@ -1809,7 +1828,7 @@
         <div class="flex items-center justify-between gap-1">
           <div class="flex items-center gap-1 min-w-0">
             <h2 id="heat-heading" class="l3 truncate">24h 吞吐热力</h2>
-            <span class="q-badge" data-q="heat">?</span>
+            <button type="button" class="q-badge" data-q="heat" aria-label="24小时吞吐热力说明">?</button>
           </div>
           <div class="pill-grp shrink-0">
             <button data-hm="otps" class="hm-b pill-b active">OTPS</button>
@@ -1830,7 +1849,7 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <h2 id="sess-heading" class="l3">单会话明细</h2>
-          <span class="q-badge" data-q="sess">?</span>
+          <button type="button" class="q-badge" data-q="sess" aria-label="单会话明细说明">?</button>
           <span id="sess-count" class="p-lbl px-1.5 py-0.5 rounded" style="background:var(--pill-bg)"></span>
           <button id="sess-batch-toggle" type="button" class="pill-b q-tip-host hidden" style="padding:1.5px 7px;font-size:11px;border:1px solid var(--edge);background:var(--pill-bg);color:var(--ink2);"></button>
           <button id="open-archive-btn" type="button" class="pill-b q-tip-host" style="padding:1.5px 7px;font-size:11px;border:1px solid var(--edge);background:var(--pill-bg);color:var(--ink2);">🗂 历史归档</button>
@@ -1863,7 +1882,7 @@
   <div id="global-qpop" role="tooltip" aria-hidden="true"></div>
   <div id="act-ftip" role="tooltip" aria-hidden="true"></div>
   <div id="pet-bubble" role="status" aria-live="polite"></div>
-  <div id="modal-mask"><div id="modal-box"></div></div>
+  <div id="modal-mask" aria-hidden="true"><div id="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"></div></div>
 </div>
 
 <script>
@@ -2971,11 +2990,108 @@ function hideAllFixedTips() {
   hideFixedTip(document.getElementById('act-ftip'));
   hidePetBubble();
 }
+const _MODAL_FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+let _modalTriggerEl = null;
+
+function _getModalFocusableEls(box) {
+  if (!box || typeof box.querySelectorAll !== 'function') return [];
+  return Array.from(box.querySelectorAll(_MODAL_FOCUSABLE_SEL)).filter(el => {
+    if (!el || el.hidden || el.getAttribute?.('aria-hidden') === 'true') return false;
+    if (el.disabled) return false;
+    if (el.closest?.('.hidden')) return false;
+    return true;
+  });
+}
+
+function _activateModalFocus(isNewModal, opts = {}) {
+  const mask = document.getElementById('modal-mask');
+  const box = document.getElementById('modal-box');
+  if (!mask || !box) return;
+  const wasOpen = mask.classList.contains('open');
+  if (isNewModal || !wasOpen) {
+    const cur = document.activeElement;
+    if (cur && cur !== document.body && cur !== document.documentElement && (!box.contains || !box.contains(cur))) {
+      _modalTriggerEl = cur;
+    } else if (!wasOpen) {
+      _modalTriggerEl = cur && cur !== document.body && cur !== document.documentElement ? cur : null;
+    }
+  }
+  mask.classList.add('open');
+  mask.setAttribute('aria-hidden', 'false');
+  const active = document.activeElement;
+  const alreadyInside = Boolean(active && box.contains && box.contains(active));
+  if (!opts.preserveFocus && (isNewModal || !wasOpen || !alreadyInside)) {
+    const focusables = _getModalFocusableEls(box);
+    const target = focusables[0] || box;
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
+    }
+  }
+}
+
+function _handleModalKeydown(e) {
+  const mask = document.getElementById('modal-mask');
+  const box = document.getElementById('modal-box');
+  if (!mask || !box || !mask.classList.contains('open')) return false;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    document.getElementById('alpha-pop')?.classList.remove('open');
+    closeActiveModal();
+    return true;
+  }
+  if (e.key === 'Tab') {
+    const focusables = _getModalFocusableEls(box);
+    if (!focusables.length) {
+      e.preventDefault();
+      if (typeof box.focus === 'function') box.focus();
+      return true;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    const inModal = Boolean(active && box.contains && box.contains(active));
+    if (e.shiftKey) {
+      if (!inModal || active === first || active === box) {
+        e.preventDefault();
+        if (typeof last.focus === 'function') last.focus();
+        return true;
+      }
+    } else {
+      if (!inModal || active === last) {
+        e.preventDefault();
+        if (typeof first.focus === 'function') first.focus();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function _bindKeyboardActivate(el, handler) {
+  if (!el) return;
+  el.onclick = handler;
+  el.onkeydown = e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      handler(e);
+    }
+  };
+}
+
 function closeActiveModal() {
   hideAllFixedTips();
   ST.activeModal = null;
   ST.modalOpenGen++;
-  document.getElementById('modal-mask')?.classList.remove('open');
+  const mask = document.getElementById('modal-mask');
+  if (mask) {
+    mask.classList.remove('open');
+    mask.setAttribute('aria-hidden', 'true');
+  }
+  const restoreEl = _modalTriggerEl;
+  _modalTriggerEl = null;
+  if (restoreEl && restoreEl.isConnected !== false && typeof restoreEl.focus === 'function') {
+    try { restoreEl.focus({ preventScroll: true }); } catch (_) { restoreEl.focus(); }
+  }
   if (ST.pendingRefresh && ST.serverConnected && ST.serverMode === 'live' && !ST.refreshing && !_isScopeUnavailableForCurRev(_currentScopeKey())) {
     const extra = (!ST.isCloud && ST.pendingQuotaChanged) ? { patchQuotas: true, noEtag: true } : null;
     setTimeout(() => {
@@ -6687,15 +6803,10 @@ function _applySnapshotData(rawData, opts = {}) {
 async function _fetchCloudHydrationBase(reqRng, reqClient, ctrl, seq) {
   const baseRng = reqRng || ST.rng;
   const baseClient = reqClient || ST.client || 'all';
-  const baseKey = `${baseRng}|all|${baseClient}||`;
-  const baseParams = new URLSearchParams({
-    rng: baseRng,
-    pf: 'all',
-    client: baseClient
-  });
   const fetchOpts = { cache: 'no-store', redirect: 'manual' };
   if (ctrl) fetchOpts.signal = ctrl.signal;
-  const fetchOneBase = async (rngArg, clientArg) => {
+
+  const fetchRawBase = async (rngArg, clientArg) => {
     const bp = new URLSearchParams({ rng: rngArg, pf: 'all', client: clientArg });
     const r = await fetch(`/api/snapshot?${bp.toString()}`, fetchOpts);
     if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
@@ -6712,46 +6823,76 @@ async function _fetchCloudHydrationBase(reqRng, reqClient, ctrl, seq) {
     if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
     const chk = _validateReturnedScope(rawObj, { rng: rngArg, pf: 'all', client: clientArg, mod: null, modPf: null });
     if (!chk.exactMatch) return { ok: false };
-    const hyd = _hydrateCloudSlimSlice(rawObj, rngArg, clientArg);
-    if (!_isCloudSliceUnhydrated(hyd)) {
-      _putSnapMemCache(`${rngArg}|all|${clientArg}||`, hyd, et);
-      return { ok: true, data: hyd };
-    }
-    return { ok: false, raw: rawObj, etag: et };
+    return { ok: true, raw: rawObj, etag: et, rng: rngArg, client: clientArg };
   };
+
+  const fetchShared = async () => {
+    try {
+      const sr = await fetch('/api/cloud/shared', fetchOpts);
+      if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+      if (sr.type === 'opaqueredirect' || sr.status === 401 || sr.status === 403) return { ok: false, authExpired: true };
+      if (!sr.ok) return { ok: false };
+      const sj = await sr.json().catch(() => null);
+      if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+      return sj && typeof sj === 'object' ? { ok: true, shared: sj } : { ok: false };
+    } catch (err) {
+      if (err?.name === 'AbortError' || ctrl?.signal?.aborted || seq !== _fetchSeq) return { ok: false, aborted: true };
+      return { ok: false };
+    }
+  };
+
   try {
-    // Ensure `/api/cloud/shared` (~4 KB) + root `7d|all|all||` are available for v2 shared & actDays hydration
-    if (!_cloudShared) {
-      try {
-        const sr = await fetch('/api/cloud/shared', fetchOpts);
-        if (sr.ok) {
-          const sj = await sr.json().catch(() => null);
-          if (sj && typeof sj === 'object') _cloudShared = sj;
-        }
-      } catch (_) {}
-    }
-    if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+    // Launch all missing cloud hydration dependencies concurrently (eliminates 4-5 hop serial waterfalls!)
     const d7Key = '7d|all|all||';
-    if (!_snapMemCache.has(d7Key) || _isCloudSliceUnhydrated(_snapMemCache.get(d7Key)?.data)) {
-      const r7 = await fetchOneBase('7d', 'all');
-      if (r7.aborted || r7.authExpired) return r7;
+    const rAllKey = `${baseRng}|all|all||`;
+    const rCliKey = `${baseRng}|all|${baseClient}||`;
+    const needShared = !_cloudShared;
+    const needD7 = !_snapMemCache.has(d7Key) || _isCloudSliceUnhydrated(_snapMemCache.get(d7Key)?.data);
+    const needRngAll = baseRng !== '7d' && (!_snapMemCache.has(rAllKey) || _isCloudSliceUnhydrated(_snapMemCache.get(rAllKey)?.data));
+    const needRngCli = baseClient !== 'all' && (!_snapMemCache.has(rCliKey) || _isCloudSliceUnhydrated(_snapMemCache.get(rCliKey)?.data));
+
+    const [sharedRes, d7Res, rngAllRes, rngCliRes] = await Promise.all([
+      needShared ? fetchShared() : Promise.resolve(null),
+      needD7 ? fetchRawBase('7d', 'all') : Promise.resolve(null),
+      needRngAll ? fetchRawBase(baseRng, 'all') : Promise.resolve(null),
+      needRngCli ? fetchRawBase(baseRng, baseClient) : Promise.resolve(null),
+    ]);
+
+    if (seq !== _fetchSeq || ctrl?.signal?.aborted) return { ok: false, aborted: true };
+    for (const res of [sharedRes, d7Res, rngAllRes, rngCliRes]) {
+      if (res && res.aborted) return { ok: false, aborted: true };
     }
-    if (baseRng !== '7d') {
-      const rAllKey = `${baseRng}|all|all||`;
-      if (!_snapMemCache.has(rAllKey) || _isCloudSliceUnhydrated(_snapMemCache.get(rAllKey)?.data)) {
-        const rAll = await fetchOneBase(baseRng, 'all');
-        if (rAll.aborted || rAll.authExpired) return rAll;
+    for (const res of [sharedRes, d7Res, rngAllRes, rngCliRes]) {
+      if (res && res.authExpired) return { ok: false, authExpired: true };
+    }
+
+    // Apply hydration strictly in dependency order: shared -> 7d|all|all -> baseRng|all|all -> baseRng|all|baseClient
+    if (sharedRes && sharedRes.ok && sharedRes.shared) {
+      _cloudShared = sharedRes.shared;
+    }
+    const hydrateAndStore = (res) => {
+      if (!res || !res.ok || !res.raw) return null;
+      const hyd = _hydrateCloudSlimSlice(res.raw, res.rng, res.client);
+      if (!_isCloudSliceUnhydrated(hyd)) {
+        _putSnapMemCache(`${res.rng}|all|${res.client}||`, hyd, res.etag);
+        return { ok: true, data: hyd };
+      }
+      return null;
+    };
+    hydrateAndStore(d7Res);
+    hydrateAndStore(rngAllRes);
+    if (baseClient !== 'all') {
+      const cliHyd = hydrateAndStore(rngCliRes);
+      if (cliHyd) return cliHyd;
+      if (rngCliRes && rngCliRes.scopeUnavailable) return { ok: false, scopeUnavailable: true };
+      const cachedCli = _snapMemCache.get(rCliKey);
+      if (cachedCli && cachedCli.data && !_isCloudSliceUnhydrated(cachedCli.data)) {
+        return { ok: true, data: cachedCli.data };
       }
     }
-    if (baseClient !== 'all') {
-      const rCli = await fetchOneBase(baseRng, baseClient);
-      if (rCli.aborted || rCli.authExpired) return rCli;
-      if (rCli.ok) return rCli;
-    }
-    const targetKey = `${baseRng}|all|all||`;
-    const cached = _snapMemCache.get(targetKey);
-    if (cached && cached.data && !_isCloudSliceUnhydrated(cached.data)) {
-      return { ok: true, data: cached.data };
+    const cachedAll = _snapMemCache.get(rAllKey);
+    if (cachedAll && cachedAll.data && !_isCloudSliceUnhydrated(cachedAll.data)) {
+      return { ok: true, data: cachedAll.data };
     }
     return { ok: false };
   } catch (err) {
@@ -8245,7 +8386,7 @@ function openUpdateModal() {
   box.innerHTML = `
     <div class="flex items-center justify-between pb-2.5 gap-2" style="border-bottom:1px solid var(--edge);">
       <div>
-        <div class="l3">${L('版本与更新检查', 'Version & Updates')}</div>
+        <div id="modal-title" class="l3">${L('版本与更新检查', 'Version & Updates')}</div>
         <div class="p-lbl mt-0.5">${L('默认零自动外网请求 · 仅只读比对 GitHub 版本，绝不自动下载或静默执行代码', 'Zero auto-network by default · Read-only GitHub version check; never auto-downloads or runs remote code')}</div>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
@@ -8270,7 +8411,7 @@ function openUpdateModal() {
       ${statusHtml}
     </div>`;
 
-  mask.classList.add('open');
+  _activateModalFocus(isNewModal);
   document.getElementById('close-modal').onclick = closeActiveModal;
   const chkBtn = document.getElementById('upd-check-btn');
   if (chkBtn) chkBtn.onclick = () => triggerUpdateCheck(true);
@@ -8322,12 +8463,12 @@ function openSourcesModal() {
   box.innerHTML = `
     <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
       <div>
-        <div class="l3">${isLive ? L('本机数据源只读探测', 'Local Read-Only Data Sources') : L('数据源自动探测（演示模拟）', 'Data Source Discovery (Demo Simulator)')} (${activeCnt}/${srcList.length} ${L('引擎', 'engines')}${ST.installed.T3 ? L(' · 含 T3 归并', ' · with T3 attribution') : ''})</div>
+        <div id="modal-title" class="l3">${isLive ? L('本机数据源只读探测', 'Local Read-Only Data Sources') : L('数据源自动探测（演示模拟）', 'Data Source Discovery (Demo Simulator)')} (${activeCnt}/${srcList.length} ${L('引擎', 'engines')}${ST.installed.T3 ? L(' · 含 T3 归并', ' · with T3 attribution') : ''})</div>
         <div class="p-lbl mt-0.5">${isLive ? L('严格只读本地磁盘日志与 SQLite (?mode=ro)，绝不触碰任何 auth.json / 密钥；未安装平台自动隐藏', 'Strictly read-only local logs and isolated SQLite copies; never accesses credentials. Uninstalled platforms auto-hide.') : L('按字母顺序排列 · 未安装或零数据平台在主看板自动隐藏，绝不留空卡', 'Alphabetical order · Uninstalled or empty platforms auto-hide without leaving empty cards.')}</div>
       </div>
       <div class="flex items-center gap-1.5">
-        ${isLive ? `<button id="modal-rescan" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('↻ 重新扫描', '↻ Rescan')}</button>` : ''}
-        <button id="close-modal" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+        ${isLive ? `<button id="modal-rescan" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('↻ 重新扫描', '↻ Rescan')}</button>` : ''}
+        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
       </div>
     </div>
     <div class="mt-2.5 space-y-1.5">
@@ -8361,7 +8502,7 @@ function openSourcesModal() {
           : `<button data-mtog="T3" class="pill-b ${ST.installed.T3?'active':''}" style="border:1px solid var(--edge);">${ST.installed.T3 ? L('模拟未装', 'Hide') : L('模拟接入', 'Enable')}</button>`}
       </div>
     </div>`;
-  mask.classList.add('open');
+  _activateModalFocus(isNewModal);
   document.getElementById('close-modal').onclick = closeActiveModal;
   const rescanBtn = document.getElementById('modal-rescan');
   if (rescanBtn) {
@@ -8525,12 +8666,12 @@ async function openArchiveModal() {
     box.innerHTML = `
       <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
         <div>
-          <div class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
+          <div id="modal-title" class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
           <div class="p-lbl mt-0.5">${isCloud
             ? L('按自然月只读归档历史会话（超出 30 天热窗依然随时可查）', 'Read-only monthly historical archives (browse older sessions beyond the 30d hot window)')
             : L('直查本地 SQLite 全部历史月份（不限 30 天），点击任意会话可展开完整逐轮记录', 'Queries full local SQLite history across all calendar months; click any row to inspect turns')}</div>
         </div>
-        <button id="close-modal" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
       </div>
       ${aState.months.length ? `
       <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
@@ -8628,8 +8769,9 @@ async function openArchiveModal() {
     }
   };
 
-  mask.classList.add('open');
+  _activateModalFocus(isNewModal, { preserveFocus: true });
   renderArchiveBody();
+  _activateModalFocus(false);
   if (!isLive) return;
   try {
     const resp = await fetch('/api/sessions/archive?list=1', { cache: 'no-store' });
@@ -8832,14 +8974,14 @@ function openMetricsModal(focusSec = null) {
   box.innerHTML = `
     <div class="flex items-center justify-between gap-2 pb-2.5 sticky top-0 z-10" style="background:var(--sf);border-bottom:1px solid var(--edge);">
       <div>
-        <div class="l3 flex items-center gap-2"><span>${L('ⓘ 指标含义与计算口径说明', 'ⓘ Metrics Definitions & Methodology')}</span></div>
+        <div id="modal-title" class="l3 flex items-center gap-2"><span>${L('ⓘ 指标含义与计算口径说明', 'ⓘ Metrics Definitions & Methodology')}</span></div>
         <div class="p-lbl mt-0.5 flex flex-wrap items-center gap-1.5">
           ${tagRaw}<span>${L('来自本地日志原生字段', 'From native local logs')}</span>
           ${tagCalc}<span>${L('按官方精确公式汇总', 'Exact official formulas')}</span>
           ${tagEst}<span>${L('基于统计拟合，悬停可见 n 与 r', 'Statistical fit; hover for n & r')}</span>
         </div>
       </div>
-      <button id="close-modal" class="pill-b shrink-0" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)', 'Close (Esc)')}</button>
+      <button id="close-modal" type="button" class="pill-b shrink-0" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)', 'Close (Esc)')}</button>
     </div>
     <div class="mt-3 space-y-2.5">
       ${sections.map(sec => `
@@ -8852,7 +8994,7 @@ function openMetricsModal(focusSec = null) {
         </div>
       `).join('')}
     </div>`;
-  mask.classList.add('open');
+  _activateModalFocus(isNewModal);
   document.getElementById('close-modal').onclick = closeActiveModal;
   if (focusSec) {
     const targetEl = document.getElementById(`msec-${focusSec}`);
@@ -9001,7 +9143,9 @@ function openChartZoomModal(spec, opts = {}) {
         ${dowLabels.map(([row, lb]) => `<text x="${x0 - 7}" y="${(y0 + row*rowStep + 10.4).toFixed(1)}" text-anchor="end" fill="${ink3}" font-size="11">${lb}</text>`).join('')}
         ${aDays.map((d, i) => {
           const v = aVals[i], lv = lvl(v);
-          return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="2.8" fill="${aRamp[lv]}"/>`;
+          const lblTxt = `${trDyn(d.lbl)}: ${v > 0 ? `${fmtTokM(v)} tokens` : L('当日无活动','No activity')}`;
+          const isInitTab = i === (aDays.length - 1);
+          return `<rect class="act-cell zm-act-cell cursor-pointer" data-zai="${i}" role="button" tabindex="${isInitTab ? '0' : '-1'}" aria-label="${escHtml(lblTxt)}" x="${(x0 + d.w*colStep).toFixed(1)}" y="${(y0 + d.d*rowStep).toFixed(1)}" width="${sz}" height="${sz}" rx="2.8" fill="${aRamp[lv]}"/>`;
         }).join('')}
         ${aMonths.map(mc => `<text x="${(x0 + mc.col*colStep + 1).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
@@ -9015,7 +9159,8 @@ function openChartZoomModal(spec, opts = {}) {
         ${[0, 0.25, 0.5, 0.75, 1].map(f => { const v = wMax * f; return `<line x1="${apL}" y1="${wy(v)}" x2="${AWZ-apR}" y2="${wy(v)}" stroke="${grid}"/><text x="${apL-8}" y="${wy(v)+4}" text-anchor="end" fill="${ink3}" font-size="11.5">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`; }).join('')}
         ${aWeeks.map((wk, i) => {
           const h = (wk.tot / wMax) * plotH, x = apL + i*wStep + (wStep - barW)/2;
-          return `<g class="act-wk zm-act-wk cursor-pointer" data-zwi="${i}">
+          const wkLbl = `${L(`第 ${wk.w+1} 周`, `Week ${wk.w+1}`)}: ${fmtTokM(wk.tot)} tokens`;
+          return `<g class="act-wk zm-act-wk cursor-pointer" data-zwi="${i}" role="button" tabindex="${i === aWeeks.length - 1 ? '0' : '-1'}" aria-label="${escHtml(wkLbl)}">
             <rect x="${x.toFixed(1)}" y="${(AHZ-apB-Math.max(2,h)).toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2,h).toFixed(1)}" rx="3" fill="${wk.tot>0?aCol:aRamp[0]}" opacity="${wk.tot>0?0.9:1}"/>
             <rect x="${(apL+i*wStep).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>
           </g>`;
@@ -9037,7 +9182,10 @@ function openChartZoomModal(spec, opts = {}) {
         <polyline points="${pStr(cPts)}" fill="none" stroke="${aCol}" stroke-width="2.6"/>
         <line id="zm-act-xh" x1="-10" y1="${apT}" x2="-10" y2="${AHZ-apB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
         <circle id="zm-act-dot" cx="-10" cy="-10" r="5" fill="${aCol}" stroke="${sf}" stroke-width="2" opacity="0"/>
-        ${cumZ.map((wk, i) => `<rect class="zm-act-cum cursor-crosshair" data-zci="${i}" data-zx="${cx(i).toFixed(2)}" data-zy="${cy(wk.cum).toFixed(2)}" x="${(cx(i)-wStep/2).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>`).join('')}
+        ${cumZ.map((wk, i) => {
+          const cumLbl = `${L('截至','Through')} ${trDyn(wk.end)}: ${fmtTokM(wk.cum)} tokens`;
+          return `<rect class="zm-act-cum cursor-crosshair" data-zci="${i}" role="button" tabindex="${i === cumZ.length - 1 ? '0' : '-1'}" aria-label="${escHtml(cumLbl)}" data-zx="${cx(i).toFixed(2)}" data-zy="${cy(wk.cum).toFixed(2)}" x="${(cx(i)-wStep/2).toFixed(1)}" y="${apT}" width="${wStep.toFixed(1)}" height="${plotH}" fill="transparent"/>`;
+        }).join('')}
         ${aMonths.map(mc => `<text x="${cx(mc.col).toFixed(1)}" y="${AHZ - 6}" fill="${ink3}" font-size="11.5">${escHtml(trDyn(mc.label))}</text>`).join('')}
       </svg>`;
     }
@@ -9078,9 +9226,27 @@ function openChartZoomModal(spec, opts = {}) {
             ? `<span><strong style="color:var(--ink)">${lblEsc}</strong> · <strong style="color:var(--ink)">${fmtTokM(v)}</strong> tokens${pfPart}</span>`
             : `<span><strong style="color:var(--ink)">${lblEsc}</strong> · ${L('当日无活动','No activity')}</span>`;
         };
-        box.querySelectorAll('.zm-act-cell').forEach(el => {
+        const zmCells = Array.from(box.querySelectorAll('.zm-act-cell'));
+        zmCells.forEach((el, idx) => {
           el.onmouseenter = () => showDay(el);
+          el.onfocus = () => showDay(el);
           el.onclick = () => showDay(el);
+          el.onkeydown = e => {
+            let nextIdx = -1;
+            if (e.key === 'ArrowRight') nextIdx = Math.min(zmCells.length - 1, idx + 7);
+            else if (e.key === 'ArrowLeft') nextIdx = Math.max(0, idx - 7);
+            else if (e.key === 'ArrowDown') nextIdx = Math.min(zmCells.length - 1, idx + 1);
+            else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = zmCells.length - 1;
+            else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showDay(el); return; }
+            if (nextIdx >= 0 && nextIdx !== idx && zmCells[nextIdx]) {
+              e.preventDefault();
+              el.setAttribute('tabindex', '-1');
+              zmCells[nextIdx].setAttribute('tabindex', '0');
+              zmCells[nextIdx].focus();
+            }
+          };
         });
       } else if (ST.actMode === 'weekly') {
         const showWk = el => {
@@ -9090,9 +9256,25 @@ function openChartZoomModal(spec, opts = {}) {
           const rangeStr = sLbl === eLbl ? sLbl : `${sLbl}–${eLbl}`;
           if (rd) rd.innerHTML = `<span><strong style="color:var(--ink)">${L(`第 ${wk.w+1} 周`, `Week ${wk.w+1}`)} (${escHtml(rangeStr)})</strong> · <strong style="color:var(--ink)">${fmtTokM(wk.tot)}</strong> tokens</span>`;
         };
-        box.querySelectorAll('.zm-act-wk').forEach(el => {
+        const zmWks = Array.from(box.querySelectorAll('.zm-act-wk'));
+        zmWks.forEach((el, idx) => {
           el.onmouseenter = () => showWk(el);
+          el.onfocus = () => showWk(el);
           el.onclick = () => showWk(el);
+          el.onkeydown = e => {
+            let nextIdx = -1;
+            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = Math.min(zmWks.length - 1, idx + 1);
+            else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = zmWks.length - 1;
+            else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showWk(el); return; }
+            if (nextIdx >= 0 && nextIdx !== idx && zmWks[nextIdx]) {
+              e.preventDefault();
+              el.setAttribute('tabindex', '-1');
+              zmWks[nextIdx].setAttribute('tabindex', '0');
+              zmWks[nextIdx].focus();
+            }
+          };
         });
       } else {
         let runZ = 0;
@@ -9106,9 +9288,25 @@ function openChartZoomModal(spec, opts = {}) {
           if (dot && x && y) { dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('opacity', '1'); }
           if (rd) rd.innerHTML = `<span><strong style="color:var(--ink)">${L('截至','Through')} ${escHtml(trDyn(wk.end))}</strong> · ${L('累计','Total')} <strong style="color:var(--ink)">${fmtTokM(wk.cum)}</strong> <span style="color:var(--ink3)">(+${fmtTokM(wk.tot)})</span></span>`;
         };
-        box.querySelectorAll('.zm-act-cum').forEach(el => {
+        const zmCums = Array.from(box.querySelectorAll('.zm-act-cum'));
+        zmCums.forEach((el, idx) => {
           el.onmouseenter = () => showCum(el);
+          el.onfocus = () => showCum(el);
           el.onclick = () => showCum(el);
+          el.onkeydown = e => {
+            let nextIdx = -1;
+            if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = Math.min(zmCums.length - 1, idx + 1);
+            else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = zmCums.length - 1;
+            else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showCum(el); return; }
+            if (nextIdx >= 0 && nextIdx !== idx && zmCums[nextIdx]) {
+              e.preventDefault();
+              el.setAttribute('tabindex', '-1');
+              zmCums[nextIdx].setAttribute('tabindex', '0');
+              zmCums[nextIdx].focus();
+            }
+          };
         });
       }
     };
@@ -9717,12 +9915,12 @@ function openChartZoomModal(spec, opts = {}) {
   box.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom:1px solid var(--edge);">
       <div class="min-w-0">
-        <div class="l3 truncate">${escHtml(title)}</div>
+        <div id="modal-title" class="l3 truncate">${escHtml(title)}</div>
         <div class="p-lbl mt-0.5 truncate">${escHtml(subtitle)}</div>
       </div>
       <div class="flex flex-wrap items-center gap-2 shrink-0">
         ${topControls}
-        <button id="close-modal" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)','Close (Esc)')}</button>
+        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)','Close (Esc)')}</button>
       </div>
     </div>
     <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -9733,7 +9931,7 @@ function openChartZoomModal(spec, opts = {}) {
       <svg id="zm-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
     </div>`}
     <div id="zm-rd" class="readout-lock mt-2.5" style="min-height:30px;"><span>${escHtml(defaultRd)}</span></div>`;
-  mask.classList.add('open');
+  _activateModalFocus(!isSameOpenChart);
   document.getElementById('close-modal').onclick = closeActiveModal;
   box.querySelectorAll('[data-zm-rng]').forEach(b => b.onclick = () => {
     if (b.dataset.zmRng === ST.rng) return;
@@ -10089,7 +10287,7 @@ function render(opts = {}) {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5 shrink-0">
             <h2 class="l3">${L('订阅额度', 'Subscription Quotas')}</h2>
-            <span class="q-badge" data-q="quota">?</span>
+            <button type="button" class="q-badge" data-q="quota" aria-label="${escHtml(L('额度口径说明', 'Quota methodology'))}">?</button>
           </div>
           <div id="quota-mid-slot" class="art-mid-slot mid-xl"></div>
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
@@ -10269,11 +10467,14 @@ function render(opts = {}) {
     if (ST.actMode === 'daily') {
       const colStep = 17.6, rowStep = 11.0, sz = 9.2, x0 = 4, y0 = 2;
       const lvl = v => v <= 0 ? 0 : v < actMaxDay*0.20 ? 1 : v < actMaxDay*0.44 ? 2 : v < actMaxDay*0.72 ? 3 : 4;
+      let initActIdx = actDays.length - 1;
+      for (let i = actDays.length - 1; i >= 0; i--) { if (actVals[i] > 0) { initActIdx = i; break; } }
       document.getElementById('act-chart').innerHTML = `
-        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none">
+        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none" role="group" aria-label="${escHtml(L('全年 52 周每日 Token 活动热力图（方向键切换日期，回车放大）', '52-week daily token activity heatmap (arrow keys navigate, Enter zooms)'))}">
           ${actDays.map((d,i)=>{
             const v = actVals[i], lv = lvl(v);
-            return `<rect class="act-cell cursor-pointer" data-ai="${i}" x="${x0 + d.w*colStep}" y="${y0 + d.d*rowStep}" width="${sz}" height="${sz}" rx="2.6" fill="${actRamp[lv]}"/>`;
+            const cellLbl = `${trDyn(d.lbl)}: ${v > 0 ? `${fmtTokM(v)} tokens` : L('当日无活动','No activity')}`;
+            return `<rect class="act-cell cursor-pointer" data-ai="${i}" role="button" tabindex="${i === initActIdx ? '0' : '-1'}" aria-label="${escHtml(cellLbl)}" x="${x0 + d.w*colStep}" y="${y0 + d.d*rowStep}" width="${sz}" height="${sz}" rx="2.6" fill="${actRamp[lv]}"/>`;
           }).join('')}
           ${actMonthCols.map(mc=>`<text x="${x0 + mc.col*colStep + 1}" y="${AH - 3}" fill="${ink3}" font-size="11">${escHtml(trDyn(mc.label))}</text>`).join('')}
         </svg>`;
@@ -10282,12 +10483,15 @@ function render(opts = {}) {
       const apL = 34, apR = 8, apT = 6, apB = 18, plotW = AW - apL - apR, plotH = AH - apT - apB;
       const wStep = plotW / 52, barW = wStep * 0.66;
       const wy = v => apT + plotH - (v / wMax) * plotH;
+      let initWkIdx = weeklySums.length - 1;
+      for (let i = weeklySums.length - 1; i >= 0; i--) { if (weeklySums[i].tot > 0) { initWkIdx = i; break; } }
       document.getElementById('act-chart').innerHTML = `
-        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none">
+        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none" role="group" aria-label="${escHtml(L('全年 52 周每周 Token 活动图', '52-week weekly token activity chart'))}">
           ${[0, wMax/2, wMax].map(v=>`<line x1="${apL}" y1="${wy(v)}" x2="${AW-apR}" y2="${wy(v)}" stroke="${grid}"/><text x="${apL-5}" y="${wy(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`).join('')}
           ${weeklySums.map((wk,i)=>{
             const h = (wk.tot / wMax) * plotH, x = apL + i*wStep + (wStep-barW)/2;
-            return `<g class="act-wk cursor-pointer" data-wi="${i}">
+            const wkLbl = `${L(`第 ${wk.w+1} 周`, `Week ${wk.w+1}`)}: ${fmtTokM(wk.tot)} tokens`;
+            return `<g class="act-wk cursor-pointer" data-wi="${i}" role="button" tabindex="${i === initWkIdx ? '0' : '-1'}" aria-label="${escHtml(wkLbl)}">
               <rect x="${x}" y="${AH-apB-Math.max(1.5,h)}" width="${barW}" height="${Math.max(1.5,h)}" rx="2.2" fill="${wk.tot>0?actCol:actRamp[0]}" opacity="${wk.tot>0?0.88:1}"/>
               <rect x="${apL+i*wStep}" y="${apT}" width="${wStep}" height="${plotH}" fill="transparent"/>
             </g>`;
@@ -10304,13 +10508,16 @@ function render(opts = {}) {
       const areaPts = `${apL},${AH-apB} ${pStr(cPts)} ${AW-apR},${AH-apB}`;
       const wStep = plotW / 51;
       document.getElementById('act-chart').innerHTML = `
-        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none">
+        <svg id="act-svg" viewBox="0 0 ${AW} ${AH}" class="w-full max-h-[96px] block select-none" role="group" aria-label="${escHtml(L('全年 52 周累计 Token 活动图', '52-week cumulative token activity chart'))}">
           ${[0, cMax/2, cMax].map(v=>`<line x1="${apL}" y1="${cy(v)}" x2="${AW-apR}" y2="${cy(v)}" stroke="${grid}"/><text x="${apL-5}" y="${cy(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v>=1000?(v/1000).toFixed(1)+'B':v.toFixed(0)+'M'}</text>`).join('')}
           <polygon points="${areaPts}" fill="${actCol}" opacity="0.14"/>
           <polyline points="${pStr(cPts)}" fill="none" stroke="${actCol}" stroke-width="2"/>
           <line id="act-xh" x1="-10" y1="${apT}" x2="-10" y2="${AH-apB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
           <circle id="act-dot" cx="-10" cy="-10" r="3.4" fill="${actCol}" stroke="${sf}" stroke-width="1.8" opacity="0"/>
-          ${cum.map((wk,i)=>`<rect class="act-cum cursor-crosshair" data-ci="${i}" x="${cx(i)-wStep/2}" y="${apT}" width="${wStep}" height="${plotH}" fill="transparent"/>`).join('')}
+          ${cum.map((wk,i)=>{
+            const cumLbl = `${L('截至','Through')} ${trDyn(wk.end)}: ${fmtTokM(wk.cum)} tokens`;
+            return `<rect class="act-cum cursor-crosshair" data-ci="${i}" role="button" tabindex="${i === cum.length - 1 ? '0' : '-1'}" aria-label="${escHtml(cumLbl)}" x="${cx(i)-wStep/2}" y="${apT}" width="${wStep}" height="${plotH}" fill="transparent"/>`;
+          }).join('')}
           ${actMonthCols.map(mc=>`<text x="${cx(mc.col)}" y="${AH - 3}" fill="${ink3}" font-size="11">${escHtml(trDyn(mc.label))}</text>`).join('')}
         </svg>`;
     }
@@ -10393,7 +10600,7 @@ function render(opts = {}) {
     { k:'waste', lb:L('错误/重试率','Error / Retry'),     val:kpi.calls?`${kpi.wastePct.toFixed(1)}%`:'—', sub:L('异常比','Anomalies'), tip:wasteKpiTip }
   ];
   document.getElementById('kpi-strip').innerHTML = kpis.map(x=>`
-    <div data-k="${x.k}" ${x.tip?`data-tip="${encodeURIComponent(x.tip)}"`:''} class="kpi-tab ${x.tip?'q-tip-host':''} ${ST.kpi===x.k?'active':''} px-2.5 py-2">
+    <div data-k="${x.k}" role="button" tabindex="0" aria-pressed="${ST.kpi===x.k?'true':'false'}" ${x.tip?`data-tip="${encodeURIComponent(x.tip)}"`:''} class="kpi-tab ${x.tip?'q-tip-host':''} ${ST.kpi===x.k?'active':''} px-2.5 py-2">
       <div class="l5 whitespace-nowrap truncate leading-tight">${x.lb}</div>
       <div class="flex items-baseline gap-1.5 mt-1 whitespace-nowrap">
         <span class="l2">${x.val}</span>
@@ -10612,7 +10819,7 @@ function render(opts = {}) {
     const seg = Math.max(0, pct * circ - (activeHarnesses.length > 1 && pct > 0 ? 3.5 : 0));
     const curOff = arcOff;
     arcOff -= pct * circ;
-    return `<circle class="d-arc cursor-pointer" data-dpf="${escHtml(h.id)}" cx="59" cy="59" r="44" fill="none" stroke="${t[h.colKey]}" stroke-width="${effPf===h.id?13.5:10.5}" opacity="${selMod&&selMod.pf!==h.id?0.28:1}"
+    return `<circle class="d-arc cursor-pointer" data-dpf="${escHtml(h.id)}" role="button" tabindex="0" aria-label="${escHtml(h.id)}" aria-pressed="${effPf===h.id?'true':'false'}" cx="59" cy="59" r="44" fill="none" stroke="${t[h.colKey]}" stroke-width="${effPf===h.id?13.5:10.5}" opacity="${selMod&&selMod.pf!==h.id?0.28:1}"
       stroke-dasharray="${seg.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${curOff.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 59 59)"/>`;
   }).join('');
 
@@ -10693,7 +10900,7 @@ function render(opts = {}) {
     }));
     if (isCompact) {
       return `
-        <div data-pcard="${escHtml(h.id)}" class="well p-2.5 cursor-pointer transition flex flex-col justify-between gap-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+        <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition flex flex-col justify-between gap-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
           <div class="space-y-1">
             <div class="flex items-center justify-between gap-1.5 pb-1" style="border-bottom:1px solid var(--edge);">
               <div class="flex items-center gap-1.5 min-w-0">
@@ -10725,7 +10932,7 @@ function render(opts = {}) {
       [L('错误/重试率','Err / Retry'),escHtml(hWasteStr)]
     ];
     return `
-      <div data-pcard="${escHtml(h.id)}" class="well p-2.5 cursor-pointer transition space-y-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+      <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition space-y-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
         <div class="flex items-center justify-between gap-2 pb-1" style="border-bottom:1px solid var(--edge);">
           <div class="flex items-center gap-1.5 min-w-0">
             <i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i>
@@ -10809,7 +11016,7 @@ function render(opts = {}) {
       ? `<span class="q-tip-host underline decoration-dotted" style="${m.waste > 5 ? `color:${wTx}` : ''}" data-tip="${encodeURIComponent(mErrTipHtml)}">${m.waste.toFixed(1)}%</span>`
       : `${m.waste.toFixed(1)}%`;
     return `
-      <tr data-mod="${mIdEsc}" data-mod-pf="${escHtml(m.pf)}" class="row-h ${isModSel?'sel':''} ${isModDim?'dim':''} l4" style="${isModSel?`--sel-col:${col};`:''}">
+      <tr data-mod="${mIdEsc}" data-mod-pf="${escHtml(m.pf)}" role="button" tabindex="0" aria-pressed="${isModSel?'true':'false'}" class="row-h ${isModSel?'sel':''} ${isModDim?'dim':''} l4" style="${isModSel?`--sel-col:${col};`:''}">
         <td class="py-1.5 pr-3 font-semibold whitespace-nowrap">${isAutoRev ? `<span class="q-tip-host underline decoration-dotted" data-tip="${autoRevTip}">${mIdEsc}</span>` : mIdEsc} <span class="l5">${escHtml(m.sub)}</span>${selBadge}</td>
         <td class="py-1.5 px-2 l5b whitespace-nowrap"><i class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style="background:${col}"></i>${escHtml(m.pf)}</td>
         <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${mTokTip ? `<span class="q-tip-host underline decoration-dotted" data-tip="${mTokTip}">${m.calls.toLocaleString()}</span>` : m.calls.toLocaleString()}</td>
@@ -11045,9 +11252,10 @@ function render(opts = {}) {
   const hrMed = hrVals.length ? hrVals.reduce((a,b)=>a+b,0)/hrVals.length : 50;
   document.getElementById('heat-readout').innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`;
   document.getElementById('heat-grid').innerHTML = hoursData.map((row, idx) => {
-    const hr = row[0], v = hrPickVal(row), est = hrPickEst(row);
+    const hr = row[0], pt = row[1], v = hrPickVal(row), est = hrPickEst(row);
     if (v === null || v === undefined) {
-      return `<div data-hi="${idx}" class="h-tile" style="background:var(--well);opacity:0.55"><div class="l5">${escHtml(hr)}</div><div class="l4" style="color:var(--ink3)">—</div></div>`;
+      const emptyLbl = `${hr} (${pt}): ${L('该时段暂无调用','No calls in slot')}`;
+      return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(emptyLbl)}" class="h-tile" style="background:var(--well);opacity:0.55"><div class="l5">${escHtml(hr)}</div><div class="l4" style="color:var(--ink3)">—</div></div>`;
     }
     const mStrong = t.mode==='day' ? 20 : 22;
     const mMid    = t.mode==='day' ? 12 : 13;
@@ -11058,7 +11266,8 @@ function render(opts = {}) {
       : v >= loCut ? `var(--well)`
       : `color-mix(in srgb,${wCol} ${mWarn}%,var(--well))`;
     const fg = v < loCut ? wTx : v >= hiCut ? gTx : 'var(--ink)';
-    return `<div data-hi="${idx}" class="h-tile" style="background:${bgTile}"><div class="l5">${escHtml(hr)}</div><div class="l4 font-semibold" style="color:${fg}">${fmtTileVal(v, est)}</div></div>`;
+    const tileLbl = `${hr} (${pt}): ${effHm==='otps'?'OTPS':'E2E'} ${fmtTileVal(v, est)} t/s, n=${row[4]}`;
+    return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(tileLbl)}" class="h-tile" style="background:${bgTile}"><div class="l5">${escHtml(hr)}</div><div class="l4 font-semibold" style="color:${fg}">${fmtTileVal(v, est)}</div></div>`;
   }).join('');
 
   // ROW 6: HIERARCHICAL SINGLE SESSIONS (extracted to renderSessionsSection for instant partial re-render!)
@@ -12377,11 +12586,8 @@ function wireActivitySvg(actDays, actVals, weeklySums, actDefaultReadout) {
   const cumArr = weeklySums.map(wk => { runC += wk.tot; return { ...wk, cum:+runC.toFixed(3) }; });
   const cMax = Math.max(runC, 1) * 1.08;
   let lastTarget = null;
-  // Single delegated mouse-only pointerover/pointerleave replaces 364+ individual cell listeners
-  actSvg.addEventListener('pointerover', e => {
-    if (e.pointerType !== 'mouse') return;
-    const el = e.target.closest?.('.act-cell, .act-wk, .act-cum');
-    if (!el || el === lastTarget) return;
+  const showActivityEl = el => {
+    if (!el) return;
     lastTarget = el;
     if (el.classList.contains('act-cell')) {
       const i = Number(el.dataset.ai), d = actDays[i], v = actVals[i];
@@ -12410,14 +12616,60 @@ function wireActivitySvg(actDays, actVals, weeklySums, actDefaultReadout) {
       actRd.innerHTML = txt;
       placeFixedTip(actTip, el.getBoundingClientRect(), txt, true);
     }
-  });
-  actSvg.addEventListener('pointerleave', e => {
-    if (e.pointerType !== 'mouse') return;
+  };
+  const resetActivityReadout = () => {
     lastTarget = null;
     actRd.textContent = actDefaultReadout;
     hideFixedTip(actTip);
     if (actXh) actXh.setAttribute('opacity', '0');
     if (actDot) actDot.setAttribute('opacity', '0');
+  };
+  // Single delegated pointer + keyboard focus/navigation handlers (roving tabindex across 365+ cells)
+  actSvg.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'mouse') return;
+    const el = e.target.closest?.('.act-cell, .act-wk, .act-cum');
+    if (!el || el === lastTarget) return;
+    showActivityEl(el);
+  });
+  actSvg.addEventListener('pointerleave', e => {
+    if (e.pointerType !== 'mouse') return;
+    resetActivityReadout();
+  });
+  actSvg.addEventListener('focusin', e => {
+    const el = e.target.closest?.('.act-cell, .act-wk, .act-cum');
+    if (el) showActivityEl(el);
+  });
+  actSvg.addEventListener('focusout', e => {
+    const rel = e.relatedTarget;
+    if (rel && actSvg.contains(rel)) return;
+    resetActivityReadout();
+  });
+  actSvg.addEventListener('keydown', e => {
+    const el = e.target.closest?.('.act-cell, .act-wk, .act-cum');
+    if (!el) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      openChartZoomModal('act');
+      return;
+    }
+    const sel = el.classList.contains('act-cell') ? '.act-cell' : (el.classList.contains('act-wk') ? '.act-wk' : '.act-cum');
+    const items = Array.from(actSvg.querySelectorAll(sel));
+    const idx = items.indexOf(el);
+    if (idx < 0) return;
+    const stepCol = sel === '.act-cell' ? 7 : 1;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = Math.min(items.length - 1, idx + stepCol);
+    else if (e.key === 'ArrowLeft') nextIdx = Math.max(0, idx - stepCol);
+    else if (e.key === 'ArrowDown') nextIdx = Math.min(items.length - 1, idx + 1);
+    else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = items.length - 1;
+    if (nextIdx >= 0 && nextIdx !== idx && items[nextIdx]) {
+      e.preventDefault();
+      el.setAttribute('tabindex', '-1');
+      items[nextIdx].setAttribute('tabindex', '0');
+      items[nextIdx].focus();
+    }
   });
 }
 
@@ -12428,10 +12680,7 @@ function initDelegatedTips() {
   const app = document.getElementById('app');
   if (!app) return;
   const qToSec = { tps:'tps', mod:'mod', gap:'gap', sess:'sess', act:'cache', bar:'gap', heat:'tps', quota:'cache' };
-  // Touch-safe mouse-only delegated tooltip handler (zero per-element rebinding on render)
-  app.addEventListener('pointerover', e => {
-    if (e.pointerType !== 'mouse') return;
-    const host = e.target.closest?.('.q-badge[data-q], .q-tip-host');
+  const showHostTip = host => {
     if (!host || host === _activeTipHost) return;
     _activeTipHost = host;
     const qPop = document.getElementById('global-qpop');
@@ -12441,6 +12690,12 @@ function initDelegatedTips() {
     } else if (host.dataset.tip) {
       placeFixedTip(qPop, host.getBoundingClientRect(), decodeURIComponent(host.dataset.tip), true);
     }
+  };
+  // Touch-safe mouse + keyboard focus delegated tooltip handler (zero per-element rebinding on render)
+  app.addEventListener('pointerover', e => {
+    if (e.pointerType !== 'mouse') return;
+    const host = e.target.closest?.('.q-badge[data-q], .q-tip-host');
+    if (host) showHostTip(host);
   });
   app.addEventListener('pointerout', e => {
     if (!_activeTipHost) return;
@@ -12448,6 +12703,17 @@ function initDelegatedTips() {
     if (rel && _activeTipHost.contains(rel)) return;
     const nextHost = rel?.closest?.('.q-badge[data-q], .q-tip-host') || null;
     if (nextHost === _activeTipHost) return;
+    _activeTipHost = null;
+    hideFixedTip(document.getElementById('global-qpop'));
+  });
+  app.addEventListener('focusin', e => {
+    const host = e.target.closest?.('.q-badge[data-q], .kpi-tab.q-tip-host');
+    if (host) showHostTip(host);
+  });
+  app.addEventListener('focusout', e => {
+    if (!_activeTipHost) return;
+    const rel = e.relatedTarget;
+    if (rel && _activeTipHost.contains(rel)) return;
     _activeTipHost = null;
     hideFixedTip(document.getElementById('global-qpop'));
   });
@@ -12500,8 +12766,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     updateScopeAndRender(p);
   });
 
-  document.querySelectorAll('[data-k]').forEach(el => el.onclick = () => { ST.kpi = el.dataset.k; render(); });
-  document.querySelectorAll('[data-mod]').forEach(el => el.onclick = () => {
+  document.querySelectorAll('[data-k]').forEach(el => _bindKeyboardActivate(el, () => { ST.kpi = el.dataset.k; render(); }));
+  document.querySelectorAll('[data-mod]').forEach(el => _bindKeyboardActivate(el, () => {
     const p = snapScopeState();
     const mId = el.dataset.mod;
     const mPf = el.dataset.modPf || null;
@@ -12514,8 +12780,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     }
     ST.sessPage = 1;
     updateScopeAndRender(p);
-  });
-  document.querySelectorAll('[data-pcard]').forEach(el => el.onclick = () => togglePf(el.dataset.pcard));
+  }));
+  document.querySelectorAll('[data-pcard]').forEach(el => _bindKeyboardActivate(el, () => togglePf(el.dataset.pcard)));
   document.querySelectorAll('[data-ml]').forEach(el => el.onclick = () => { ST.visMain[el.dataset.ml] = !ST.visMain[el.dataset.ml]; render(); });
   document.querySelectorAll('[data-mgran]').forEach(el => el.onclick = () => { if (ST.mainGran !== el.dataset.mgran) { ST.mainGran = el.dataset.mgran; render(); } });
   document.querySelectorAll('[data-mopt]').forEach(el => el.onclick = () => { ST.zoomOpt[el.dataset.mopt] = !ST.zoomOpt[el.dataset.mopt]; render(); });
@@ -12525,20 +12791,20 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   document.querySelectorAll('[data-bl]').forEach(el => el.onclick = () => { ST.visBar[el.dataset.bl] = !ST.visBar[el.dataset.bl]; render(); });
 
   document.querySelectorAll('.d-arc').forEach(arc => {
-    arc.onclick = () => togglePf(arc.dataset.dpf);
-    bindMouseHoverTip(
-      arc,
-      () => {
-        const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
-        if (!item) return;
-        document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
-        document.getElementById('dn-s').textContent = item.short;
-      },
-      () => {
-        document.getElementById('dn-v').textContent = dnCenterVal;
-        document.getElementById('dn-s').textContent = dnCenterSub;
-      }
-    );
+    const showArc = () => {
+      const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
+      if (!item) return;
+      document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
+      document.getElementById('dn-s').textContent = item.short;
+    };
+    const resetArc = () => {
+      document.getElementById('dn-v').textContent = dnCenterVal;
+      document.getElementById('dn-s').textContent = dnCenterSub;
+    };
+    _bindKeyboardActivate(arc, () => togglePf(arc.dataset.dpf));
+    arc.onfocus = showArc;
+    arc.onblur = resetArc;
+    bindMouseHoverTip(arc, showArc, resetArc);
   });
 
   const bindChartReadout = (svgEl, hitSel, getIdx, showFn, resetFn) => {
@@ -12770,9 +13036,11 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   }
 
   const hRd=document.getElementById('heat-readout');
-  document.querySelectorAll('.h-tile').forEach(c => {
-    c.onmouseenter = () => {
+  const hTiles = Array.from(document.querySelectorAll('.h-tile'));
+  hTiles.forEach((c, idx) => {
+    const showHeatTile = () => {
       const row = hoursData[Number(c.dataset.hi)];
+      if (!row) return;
       const [hr, pt, e2eVal, p90, cnt, p50, visVal, otpsVal, otpsEst] = row;
       if (e2eVal === null || e2eVal === undefined) {
         hRd.innerHTML = `<strong style="color:var(--ink)">${escHtml(hr)} (${escHtml(pt)})</strong><span>${L('该时段暂无调用','No calls in slot')}</span>`;
@@ -12782,7 +13050,28 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
       const pctPart = (p50 !== null && p50 !== undefined && p90 !== null && p90 !== undefined) ? ` · P50 ${p50}/P95 ${p90}` : '';
       hRd.innerHTML = `<strong style="color:var(--ink)">${escHtml(hr)} (${escHtml(pt)})</strong><span>OTPS <strong style="color:var(--c-tx)">${otpsStr}</strong> · E2E <strong style="color:var(--r-tx)">${e2eVal}</strong>${pctPart} · n=${cnt}</span>`;
     };
-    c.onmouseleave = () => { hRd.innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`; };
+    const resetHeatTile = () => { hRd.innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`; };
+    c.onmouseenter = showHeatTile;
+    c.onmouseleave = resetHeatTile;
+    c.onfocus = showHeatTile;
+    c.onblur = resetHeatTile;
+    c.onclick = showHeatTile;
+    c.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        showHeatTile();
+        return;
+      }
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = Math.min(hTiles.length - 1, idx + 1);
+      else if (e.key === 'ArrowLeft') nextIdx = Math.max(0, idx - 1);
+      else if (e.key === 'ArrowDown') nextIdx = Math.min(hTiles.length - 1, idx + 4);
+      else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 4);
+      if (nextIdx >= 0 && nextIdx !== idx && hTiles[nextIdx]) {
+        e.preventDefault();
+        hTiles[nextIdx].focus();
+      }
+    };
   });
 
   wireSessionsSection(sessDispMap, sessGapMap);
@@ -12904,13 +13193,13 @@ if (alphaBtnEl && alphaPopEl) {
   alphaPopEl.onclick = e => e.stopPropagation();
   window.addEventListener('resize', () => { if (alphaPopEl.classList.contains('open')) placeAlphaPop(); }, { passive: true });
   document.addEventListener('click', () => alphaPopEl.classList.remove('open'));
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') {
-      alphaPopEl.classList.remove('open');
-      closeActiveModal();
-    }
-  });
 }
+document.addEventListener('keydown', e => {
+  if (_handleModalKeydown(e)) return;
+  if (e.key === 'Escape') {
+    document.getElementById('alpha-pop')?.classList.remove('open');
+  }
+});
 if (alphaRangeEl) {
   alphaRangeEl.oninput = e => setCardTrans(parseInt(e.target.value, 10));
 }

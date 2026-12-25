@@ -11,6 +11,7 @@ savings transparently.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 import re
 from dataclasses import dataclass
@@ -108,17 +109,29 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
 
 _DEFAULT_RATE = ModelRate(2.00, 0.20, 2.00, 10.00)
 
+_COMPILED_PRICING_RULES: tuple[tuple[str, re.Pattern[str] | None, ModelRate], ...] = tuple(
+    (
+        prefix,
+        re.compile(rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:0-9])") if len(prefix) >= 3 else None,
+        rate,
+    )
+    for prefix, rate in _PRICING_RULES
+)
+_CLAUDE_VER_RE = re.compile(r"claude-(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2})(?=$|[-_.@:]))?")
+_CLAUDE3_VER_RE = re.compile(r"claude-3(?:[-.](\d{1,2}))?-(opus|sonnet|haiku)")
 
+
+@lru_cache(maxsize=4096)
 def lookup_rate(model_raw: str) -> ModelRate:
     m = (model_raw or "").strip().lower()
     # Strip multi-level provider prefixes like "openrouter/openai/gpt-5.4" -> "gpt-5.4"
     if "/" in m:
         m = m.rsplit("/", 1)[-1]
-    for prefix, rate in _PRICING_RULES:
+    for prefix, pat, rate in _COMPILED_PRICING_RULES:
         if m.startswith(prefix):
             return rate
         # Boundary-safe match so e.g. "o3" never hijacks "qwen-pro3", while supporting Bedrock/Vertex delimiters
-        if len(prefix) >= 3 and re.search(rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:0-9])", m):
+        if pat is not None and pat.search(m):
             return rate
     return _DEFAULT_RATE
 
@@ -169,6 +182,7 @@ def compute_cost_and_savings(
     return cost, saved
 
 
+@lru_cache(maxsize=4096)
 def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> tuple[str, str]:
     """Normalize raw model IDs into clean (display_name, sub_badge)."""
     raw = (model_raw or "unknown").strip()
@@ -217,14 +231,14 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return _finish(pretty, "std")
 
     # Claude (generic version parser covering 4.x / 5.x / future releases + Bedrock/Vertex IDs)
-    m_cl = re.search(r"claude-(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2})(?=$|[-_.@:]))?", low)
+    m_cl = _CLAUDE_VER_RE.search(low)
     if m_cl:
         fam = m_cl.group(1).title()
         ver = f"{m_cl.group(2)}.{m_cl.group(3)}" if m_cl.group(3) else m_cl.group(2)
         default_sub = "high" if "high" in low else ("max" if fam == "Opus" else "fast" if fam == "Haiku" else "std")
         label = f"Pi · {fam} {ver}" if is_pi else f"Claude {fam} {ver}"
         return label, effort or ("byok" if is_pi else default_sub)
-    m_cl3 = re.search(r"claude-3(?:[-.](\d{1,2}))?-(opus|sonnet|haiku)", low)
+    m_cl3 = _CLAUDE3_VER_RE.search(low)
     if m_cl3:
         fam = m_cl3.group(2).title()
         ver = f"3.{m_cl3.group(1)}" if m_cl3.group(1) else "3"

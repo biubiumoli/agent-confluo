@@ -66,6 +66,7 @@ _PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d", "30d")
 _FAST_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d")
 _TURNS_CACHE_MAX = 32
 _TURNS_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_ARCHIVE_CACHE_MAX = 32
 _SCRIPT_TAG_RE = re.compile(rb"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
 _ETAG_TOKEN_RE = re.compile(r'(?:^|,)\s*(\*|(?:W/)?"[^"]*")\s*(?=,|$)')
 
@@ -133,6 +134,12 @@ def _accepts_gzip(accept_encoding: str) -> bool:
 
 def _pack_snapshot_entry(raw_bytes: bytes) -> tuple[bytes, bytes, str]:
     gz_bytes = gzip.compress(raw_bytes, compresslevel=5, mtime=0)
+    etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+    return raw_bytes, gz_bytes, etag
+
+
+def _pack_cached_json_entry(raw_bytes: bytes) -> tuple[bytes, bytes | None, str]:
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5, mtime=0) if len(raw_bytes) >= 1024 else None
     etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
     return raw_bytes, gz_bytes, etag
 
@@ -296,9 +303,10 @@ class ConfluoContext:
         self._quota_rev: int = 0
         self._snap_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
-        self._turns_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._turns_cache: OrderedDict[tuple[Any, ...], tuple[bytes, bytes | None, str]] = OrderedDict()
         self._turns_cache_bytes: int = 0
         self._turns_inflight: dict[tuple[Any, ...], threading.Event] = {}
+        self._archive_cache: OrderedDict[tuple[Any, ...], tuple[bytes, bytes | None, str, bool]] = OrderedDict()
         self._model_fit_rev: dict[str, tuple[Any, ...]] = {}
         self._model_fit_cache: dict[str, dict[tuple[str, str, int], dict[str, Any] | None]] = {}
         self._snap_fit_rev: tuple[int, int] = (-1, -1)
@@ -463,6 +471,7 @@ class ConfluoContext:
             self._snap_cache.clear()
             self._turns_cache.clear()
             self._turns_cache_bytes = 0
+            self._archive_cache.clear()
         with self._fit_lock:
             self._model_fit_rev.clear()
             self._model_fit_cache.clear()
@@ -829,10 +838,76 @@ class ConfluoContext:
             cache_store=cache_store,
         )[0]
 
-    def get_session_turns_bytes(self, pf: str, sid: str, *, blocking_sync: bool = False) -> bytes:
-        """Return pre-encoded UTF-8 JSON bytes for a single session's turns with LRU & single-flight caching."""
+    def get_snapshot_dict(
+        self,
+        *,
+        rng: str,
+        pf: str,
+        client: str,
+        mod: str | None,
+        mod_pf: str | None = None,
+        include_turns: bool = True,
+        blocking_sync: bool = False,
+        skip_sync: bool = False,
+        cache_store: bool = True,
+    ) -> dict[str, Any]:
+        """Return a mutable snapshot dict without redundant JSON encode/decode round-trips on cache misses."""
         if self.demo or self.store is None:
-            return b'{"ok":true,"demo":true,"turns":null}'
+            return build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
+        if not skip_sync:
+            self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
+        now = time.time()
+        rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
+        qrev = self._quota_rev
+        key = (
+            rev_scope,
+            qrev,
+            snapshot_cache_slot(rng, now),
+            rng,
+            pf,
+            client,
+            mod or "",
+            mod_pf or "",
+            include_turns,
+        )
+        with self._cache_lock:
+            cached = self._snap_cache.get(key)
+            if cached is not None:
+                self._snap_cache.move_to_end(key)
+                raw_bytes = _unpack_snapshot_entry(cached)[0]
+                return json.loads(raw_bytes.decode("utf-8"))
+        snap_fit_cache = self._get_snap_fit_cache()
+        snap = _invoke_build_live_snapshot(
+            self.store,
+            rng=rng,
+            pf=pf,
+            client=client,
+            mod=mod,
+            mod_pf=mod_pf,
+            include_turns=include_turns,
+            quota_rev=qrev,
+            mod_fit_cache=snap_fit_cache,
+        )
+        if cache_store:
+            encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            entry = _pack_snapshot_entry(encoded)
+            with self._cache_lock:
+                self._snap_cache[key] = entry
+                self._snap_cache.move_to_end(key)
+                self._evict_snap_cache_locked()
+        return snap
+
+    def get_session_turns_entry(
+        self,
+        pf: str,
+        sid: str,
+        *,
+        blocking_sync: bool = False,
+    ) -> tuple[bytes, bytes | None, str]:
+        """Return cached `(raw_utf8_json, precompressed_gzip_or_none, etag)` for one session's turns."""
+        if self.demo or self.store is None:
+            raw_demo = b'{"ok":true,"demo":true,"turns":null}'
+            return _pack_cached_json_entry(raw_demo)
 
         self.ensure_fresh_logs(max_age_sec=2.5, blocking=blocking_sync)
         now = time.time()
@@ -871,34 +946,65 @@ class ConfluoContext:
                 fit_lock=self._fit_lock,
             )
             encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            entry = _pack_cached_json_entry(encoded)
+            entry_bytes = len(entry[0]) + (len(entry[1]) if entry[1] is not None else 0)
             with self._cache_lock:
                 prev = self._turns_cache.pop(key, None)
                 if prev is not None:
-                    self._turns_cache_bytes -= len(prev)
-                if len(encoded) <= _TURNS_CACHE_MAX_BYTES:
-                    self._turns_cache[key] = encoded
+                    self._turns_cache_bytes -= len(prev[0]) + (len(prev[1]) if prev[1] is not None else 0)
+                if entry_bytes <= _TURNS_CACHE_MAX_BYTES:
+                    self._turns_cache[key] = entry
                     self._turns_cache.move_to_end(key)
-                    self._turns_cache_bytes += len(encoded)
+                    self._turns_cache_bytes += entry_bytes
                     while (
                         len(self._turns_cache) > _TURNS_CACHE_MAX
                         or self._turns_cache_bytes > _TURNS_CACHE_MAX_BYTES
                     ) and self._turns_cache:
                         _, evicted = self._turns_cache.popitem(last=False)
-                        self._turns_cache_bytes -= len(evicted)
-            return encoded
+                        self._turns_cache_bytes -= len(evicted[0]) + (len(evicted[1]) if evicted[1] is not None else 0)
+            return entry
         finally:
             with self._cache_lock:
                 ev = self._turns_inflight.pop(key, None)
                 if ev is not None:
                     ev.set()
 
-    def get_archive_months_bytes(self) -> bytes:
-        if self.demo or self.store is None:
-            return json.dumps({"ok": True, "months": []}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        months = list_archive_months(self.store)
-        return json.dumps({"ok": True, "months": months}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    def get_session_turns_bytes(self, pf: str, sid: str, *, blocking_sync: bool = False) -> bytes:
+        """Return pre-encoded UTF-8 JSON bytes for a single session's turns with LRU & single-flight caching."""
+        return self.get_session_turns_entry(pf, sid, blocking_sync=blocking_sync)[0]
 
-    def get_archive_month_bytes(
+    def _put_archive_cache_locked(self, key: tuple[Any, ...], val: tuple[bytes, bytes | None, str, bool]) -> None:
+        cur_rev = (self.store.revision, self.store.meta_revision) if self.store is not None else (0, 0)
+        stale_keys = [k for k in self._archive_cache if k[0] != cur_rev]
+        for sk in stale_keys:
+            self._archive_cache.pop(sk, None)
+        self._archive_cache[key] = val
+        self._archive_cache.move_to_end(key)
+        while len(self._archive_cache) > _ARCHIVE_CACHE_MAX:
+            self._archive_cache.popitem(last=False)
+
+    def get_archive_months_entry(self) -> tuple[bytes, bytes | None, str]:
+        if self.demo or self.store is None:
+            raw_demo = json.dumps({"ok": True, "months": []}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return _pack_cached_json_entry(raw_demo)
+        rev_sig = (self.store.revision, self.store.meta_revision)
+        key: tuple[Any, ...] = (rev_sig, "months")
+        with self._cache_lock:
+            cached = self._archive_cache.get(key)
+            if cached is not None:
+                self._archive_cache.move_to_end(key)
+                return cached[0], cached[1], cached[2]
+        months = list_archive_months(self.store)
+        raw = json.dumps({"ok": True, "months": months}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw_b, gz_b, etag = _pack_cached_json_entry(raw)
+        with self._cache_lock:
+            self._put_archive_cache_locked(key, (raw_b, gz_b, etag, True))
+        return raw_b, gz_b, etag
+
+    def get_archive_months_bytes(self) -> bytes:
+        return self.get_archive_months_entry()[0]
+
+    def get_archive_month_entry(
         self,
         month: str,
         *,
@@ -907,10 +1013,19 @@ class ConfluoContext:
         q: str = "",
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[bytes, bool]:
+    ) -> tuple[bytes, bytes | None, str, bool]:
         if self.demo or self.store is None:
             payload = {"ok": True, "month": month, "total": 0, "page": 1, "pageSize": page_size, "summary": {"sessions": 0, "calls": 0, "totTokM": 0.0, "costUsd": 0.0}, "sessions": []}
-            return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), True
+            raw_demo = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            raw_b, gz_b, etag = _pack_cached_json_entry(raw_demo)
+            return raw_b, gz_b, etag, True
+        rev_sig = (self.store.revision, self.store.meta_revision)
+        key: tuple[Any, ...] = (rev_sig, "month", month, pf, client, q, page, page_size)
+        with self._cache_lock:
+            cached = self._archive_cache.get(key)
+            if cached is not None:
+                self._archive_cache.move_to_end(key)
+                return cached
         data = get_archive_month_sessions(
             self.store,
             month,
@@ -923,7 +1038,33 @@ class ConfluoContext:
             paginate=True,
         )
         ok = bool(data.get("ok"))
-        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"), ok
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        raw_b, gz_b, etag = _pack_cached_json_entry(raw)
+        val = (raw_b, gz_b, etag, ok)
+        if ok:
+            with self._cache_lock:
+                self._put_archive_cache_locked(key, val)
+        return val
+
+    def get_archive_month_bytes(
+        self,
+        month: str,
+        *,
+        pf: str = "all",
+        client: str = "all",
+        q: str = "",
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[bytes, bool]:
+        raw_b, _gz_b, _etag, ok = self.get_archive_month_entry(
+            month,
+            pf=pf,
+            client=client,
+            q=q,
+            page=page,
+            page_size=page_size,
+        )
+        return raw_b, ok
 
     def _get_update_cache_path(self) -> Path:
         if self.store is not None:
@@ -1441,16 +1582,37 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         self._send_json({"ok": False, "error": "missing_params"}, status=HTTPStatus.BAD_REQUEST)
                         return
                     with ctx.interactive_request():
-                        body = ctx.get_session_turns_bytes(pf_arg, sid_arg, blocking_sync=False)
-                    if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                        raw_body, gz_body, base_etag = ctx.get_session_turns_entry(pf_arg, sid_arg, blocking_sync=False)
+                    use_gzip = gz_body is not None and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+                    rep_etag = _variant_etag(base_etag, gzipped=use_gzip)
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if _etag_matches(inm, rep_etag):
                         self._send_bytes(
-                            gzip.compress(body, compresslevel=5, mtime=0),
+                            b"",
                             "application/json; charset=utf-8",
+                            status=HTTPStatus.NOT_MODIFIED,
+                            cache_ctl="no-cache",
+                            etag=rep_etag,
+                            vary="Accept-Encoding",
+                        )
+                        return
+                    if use_gzip and gz_body is not None:
+                        self._send_bytes(
+                            gz_body,
+                            "application/json; charset=utf-8",
+                            cache_ctl="no-cache",
+                            etag=rep_etag,
                             content_encoding="gzip",
                             vary="Accept-Encoding",
                         )
                     else:
-                        self._send_bytes(body, "application/json; charset=utf-8", vary="Accept-Encoding")
+                        self._send_bytes(
+                            raw_body,
+                            "application/json; charset=utf-8",
+                            cache_ctl="no-cache",
+                            etag=rep_etag,
+                            vary="Accept-Encoding",
+                        )
                     return
 
                 if path == "/api/sessions/archive":
@@ -1458,7 +1620,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     list_arg = (qs.get("list") or [""])[0].strip().lower()
                     with ctx.interactive_request():
                         if not month_arg or list_arg in ("1", "true", "yes"):
-                            body = ctx.get_archive_months_bytes()
+                            raw_body, gz_body, base_etag = ctx.get_archive_months_entry()
                             ok_arch = True
                         else:
                             pf_arg = (qs.get("pf") or ["all"])[0]
@@ -1472,7 +1634,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                                 ps_arg = int((qs.get("page_size") or ["20"])[0])
                             except ValueError:
                                 ps_arg = 20
-                            body, ok_arch = ctx.get_archive_month_bytes(
+                            raw_body, gz_body, base_etag, ok_arch = ctx.get_archive_month_entry(
                                 month_arg,
                                 pf=pf_arg,
                                 client=cl_arg,
@@ -1481,16 +1643,49 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                                 page_size=ps_arg,
                             )
                     status_code = HTTPStatus.OK if ok_arch else HTTPStatus.BAD_REQUEST
-                    if len(body) >= 1024 and _accepts_gzip(self.headers.get("Accept-Encoding") or ""):
+                    use_gzip = gz_body is not None and _accepts_gzip(self.headers.get("Accept-Encoding") or "")
+                    if ok_arch:
+                        rep_etag = _variant_etag(base_etag, gzipped=use_gzip)
+                        inm = (self.headers.get("If-None-Match") or "").strip()
+                        if _etag_matches(inm, rep_etag):
+                            self._send_bytes(
+                                b"",
+                                "application/json; charset=utf-8",
+                                status=HTTPStatus.NOT_MODIFIED,
+                                cache_ctl="no-cache",
+                                etag=rep_etag,
+                                vary="Accept-Encoding",
+                            )
+                            return
+                        if use_gzip and gz_body is not None:
+                            self._send_bytes(
+                                gz_body,
+                                "application/json; charset=utf-8",
+                                status=status_code,
+                                cache_ctl="no-cache",
+                                etag=rep_etag,
+                                content_encoding="gzip",
+                                vary="Accept-Encoding",
+                            )
+                        else:
+                            self._send_bytes(
+                                raw_body,
+                                "application/json; charset=utf-8",
+                                status=status_code,
+                                cache_ctl="no-cache",
+                                etag=rep_etag,
+                                vary="Accept-Encoding",
+                            )
+                    elif use_gzip and gz_body is not None:
                         self._send_bytes(
-                            gzip.compress(body, compresslevel=5, mtime=0),
+                            gz_body,
                             "application/json; charset=utf-8",
                             status=status_code,
                             content_encoding="gzip",
                             vary="Accept-Encoding",
                         )
                     else:
-                        self._send_bytes(body, "application/json; charset=utf-8", status=status_code, vary="Accept-Encoding")
+                        self._send_bytes(raw_body, "application/json; charset=utf-8", status=status_code, vary="Accept-Encoding")
                     return
 
                 self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)

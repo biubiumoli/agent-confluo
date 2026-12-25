@@ -33,13 +33,18 @@ const JSON_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 const PACK_SNAPS_MEM_TTL_MS = 60_000;
 const PACK_TURNS_MEM_TTL_MS = 180_000;
 const PACK_ARCHIVE_MEM_TTL_MS = 300_000;
+const JWT_VERIFY_CACHE_TTL_MS = 60_000;
+const MAX_VERIFIED_JWT_CACHE = 32;
 const MAX_CACHED_TURN_PACKS = 2;
 const MAX_CACHED_ARCHIVE_PACKS = 2;
 
-let jwksCache = { fetchedAt: 0, keys: new Map() };
+let jwksCache = { fetchedAt: 0, domain: "", keys: new Map() };
+const jwksInFlight = new Map();
+const verifiedJwtCache = new Map();
 const packMemCache = new Map();
 const packInFlight = new Map();
 const archiveMemCache = new Map();
+const archiveInFlight = new Map();
 
 function pruneBoundedMap(map, prefix, maxEntries) {
   const keys = [];
@@ -67,36 +72,77 @@ function decodeJwtPart(part) {
 }
 
 async function fetchJwks(teamDomain, forceRefresh = false) {
+  const normDomain = teamDomain.replace(/\/$/, "");
   const now = Date.now();
-  if (!forceRefresh && jwksCache.keys.size > 0 && now - jwksCache.fetchedAt < 300_000) {
+  if (
+    !forceRefresh &&
+    jwksCache.domain === normDomain &&
+    jwksCache.keys.size > 0 &&
+    now - jwksCache.fetchedAt < 300_000
+  ) {
     return jwksCache.keys;
   }
-  const resp = await fetch(`${teamDomain.replace(/\/$/, "")}/cdn-cgi/access/certs`, {
-    cf: { cacheTtl: 300, cacheEverything: true },
-  });
-  if (!resp.ok) {
-    throw new Error(`JWKS fetch failed: HTTP ${resp.status}`);
+  const flightKey = `${normDomain}|${forceRefresh ? "1" : "0"}`;
+  const existing = jwksInFlight.get(flightKey);
+  if (existing) {
+    return existing;
   }
-  const data = await resp.json();
-  const next = new Map();
-  for (const jwk of data.keys || []) {
-    if (!jwk || !jwk.kid || jwk.kty !== "RSA") continue;
-    const key = await crypto.subtle.importKey(
-      "jwk",
-      jwk,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["verify"]
-    );
-    next.set(jwk.kid, key);
+  const loadP = (async () => {
+    const resp = await fetch(`${normDomain}/cdn-cgi/access/certs`, {
+      cf: { cacheTtl: 300, cacheEverything: true },
+    });
+    if (!resp.ok) {
+      throw new Error(`JWKS fetch failed: HTTP ${resp.status}`);
+    }
+    const data = await resp.json();
+    const next = new Map();
+    for (const jwk of data.keys || []) {
+      if (!jwk || !jwk.kid || jwk.kty !== "RSA") continue;
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      );
+      next.set(jwk.kid, key);
+    }
+    jwksCache = { fetchedAt: Date.now(), domain: normDomain, keys: next };
+    return next;
+  })();
+  jwksInFlight.set(flightKey, loadP);
+  try {
+    return await loadP;
+  } finally {
+    if (jwksInFlight.get(flightKey) === loadP) {
+      jwksInFlight.delete(flightKey);
+    }
   }
-  jwksCache = { fetchedAt: now, keys: next };
-  return next;
 }
 
 async function verifyAccessJwt(request, env) {
   const jwt = request.headers.get("Cf-Access-Jwt-Assertion");
   if (!jwt) return null;
+
+  const teamDomain = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/$/, "");
+  const expectedAud = env.ACCESS_AUD || "";
+  if (!teamDomain || !expectedAud) return null;
+
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const jwtCacheKey = `${teamDomain}\0${expectedAud}\0${jwt}`;
+  const cachedJwt = verifiedJwtCache.get(jwtCacheKey);
+  if (cachedJwt) {
+    if (
+      nowMs - cachedJwt.cachedAt < JWT_VERIFY_CACHE_TTL_MS &&
+      cachedJwt.expSec > nowSec &&
+      (typeof cachedJwt.payload.nbf !== "number" || cachedJwt.payload.nbf <= nowSec + 60)
+    ) {
+      return cachedJwt.payload;
+    }
+    verifiedJwtCache.delete(jwtCacheKey);
+  }
+
   const parts = jwt.split(".");
   if (parts.length !== 3) return null;
 
@@ -111,11 +157,6 @@ async function verifyAccessJwt(request, env) {
 
   if (header.alg !== "RS256" || !header.kid) return null;
 
-  const teamDomain = (env.ACCESS_TEAM_DOMAIN || "").replace(/\/$/, "");
-  const expectedAud = env.ACCESS_AUD || "";
-  if (!teamDomain || !expectedAud) return null;
-
-  const nowSec = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
   if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
   if (String(payload.iss || "").replace(/\/$/, "") !== teamDomain) return null;
@@ -134,7 +175,14 @@ async function verifyAccessJwt(request, env) {
   const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
   const sigBytes = b64UrlToBytes(parts[2]);
   const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signingInput);
-  return valid ? payload : null;
+  if (!valid) return null;
+
+  if (verifiedJwtCache.size >= MAX_VERIFIED_JWT_CACHE) {
+    const oldestKey = verifiedJwtCache.keys().next().value;
+    if (oldestKey !== undefined) verifiedJwtCache.delete(oldestKey);
+  }
+  verifiedJwtCache.set(jwtCacheKey, { payload, expSec: payload.exp, cachedAt: Date.now() });
+  return payload;
 }
 
 async function timingSafeSecretEqual(candidate, expected) {
@@ -169,16 +217,43 @@ function jsonResp(obj, status = 200, extraHeaders = {}) {
   });
 }
 
-function streamJsonResp(stream, cacheCtl = "no-store") {
-  return new Response(stream, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": cacheCtl,
-      "Content-Security-Policy": JSON_CSP,
-      ...BASE_SECURITY_HEADERS,
-    },
-  });
+function streamJsonResp(stream, cacheCtl = "no-store", etag = "") {
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": cacheCtl,
+    "Content-Security-Policy": JSON_CSP,
+    ...BASE_SECURITY_HEADERS,
+  };
+  if (etag) headers.ETag = etag;
+  return new Response(stream, { status: 200, headers });
+}
+
+async function computeStrongEtag(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const arr = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < 8; i++) {
+    hex += arr[i].toString(16).padStart(2, "0");
+  }
+  return `"${hex}"`;
+}
+
+async function getSliceEtag(parsed, matchedKey, bytes) {
+  if (parsed && parsed.sliceEtags && matchedKey) {
+    const hit = parsed.sliceEtags.get(matchedKey);
+    if (hit) return hit;
+    const et = await computeStrongEtag(bytes);
+    parsed.sliceEtags.set(matchedKey, et);
+    return et;
+  }
+  return computeStrongEtag(bytes);
+}
+
+async function conditionalJsonBytesResp(request, bytes, etag, cacheCtl = "private, no-cache") {
+  if (etag && etagMatches(request, etag)) {
+    return notModifiedResp(etag, cacheCtl, JSON_CSP);
+  }
+  return streamJsonResp(bytes, cacheCtl, etag);
 }
 
 function isValidPack(bytes) {
@@ -198,13 +273,15 @@ function parsePackHeader(buf) {
   if (headerLen < 2 || bodyStart > buf.byteLength) return null;
   try {
     const index = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, headerLen)));
-    return index && typeof index === "object" ? { buf, bodyStart, index } : null;
+    return index && typeof index === "object"
+      ? { buf, bodyStart, index, sliceEtags: new Map(), metaParsed: undefined, bundleCache: null }
+      : null;
   } catch {
     return null;
   }
 }
 
-function sliceParsedPack(parsed, candidateKeys) {
+function sliceParsedPackWithKey(parsed, candidateKeys) {
   if (!parsed) return null;
   const { buf, bodyStart, index } = parsed;
   for (const k of candidateKeys) {
@@ -212,11 +289,16 @@ function sliceParsedPack(parsed, candidateKeys) {
     if (Array.isArray(span) && span.length === 2) {
       const [off, len] = span;
       if (off >= 0 && len > 0 && bodyStart + off + len <= buf.byteLength) {
-        return new Uint8Array(buf, bodyStart + off, len);
+        return { key: k, bytes: new Uint8Array(buf, bodyStart + off, len) };
       }
     }
   }
   return null;
+}
+
+function sliceParsedPack(parsed, candidateKeys) {
+  const hit = sliceParsedPackWithKey(parsed, candidateKeys);
+  return hit ? hit.bytes : null;
 }
 
 async function getParsedPack(env, packKey) {
@@ -254,19 +336,35 @@ async function getParsedPack(env, packKey) {
   }
 }
 
-async function getRawArchivePack(env, month) {
+async function getRawArchivePackEntry(env, month) {
   const key = `pack:archive:${month}`;
   const now = Date.now();
   const hit = archiveMemCache.get(key);
   if (hit && now - hit.fetchedAt < PACK_ARCHIVE_MEM_TTL_MS) {
-    return hit.bytes;
+    return hit;
   }
-  const buf = await env.CONFLUO_KV.get(key, { type: "arrayBuffer", cacheTtl: 300 });
-  if (!buf) return null;
-  const bytes = new Uint8Array(buf);
-  archiveMemCache.set(key, { fetchedAt: Date.now(), bytes });
-  pruneBoundedMap(archiveMemCache, "pack:archive:", MAX_CACHED_ARCHIVE_PACKS);
-  return bytes;
+  const existing = archiveInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+  const loadP = (async () => {
+    const buf = await env.CONFLUO_KV.get(key, { type: "arrayBuffer", cacheTtl: 300 });
+    if (!buf) return null;
+    const bytes = new Uint8Array(buf);
+    const etag = await computeStrongEtag(bytes);
+    const entry = { fetchedAt: Date.now(), bytes, etag };
+    archiveMemCache.set(key, entry);
+    pruneBoundedMap(archiveMemCache, "pack:archive:", MAX_CACHED_ARCHIVE_PACKS);
+    return entry;
+  })();
+  archiveInFlight.set(key, loadP);
+  try {
+    return await loadP;
+  } finally {
+    if (archiveInFlight.get(key) === loadP) {
+      archiveInFlight.delete(key);
+    }
+  }
 }
 
 async function readFromPack(env, packKey, candidateKeys) {
@@ -274,52 +372,56 @@ async function readFromPack(env, packKey, candidateKeys) {
   return sliceParsedPack(parsed, candidateKeys);
 }
 
-async function handleCloudBundle(env) {
+async function handleCloudBundle(request, env) {
   const parsed = await getParsedPack(env, "pack:snaps");
   if (!parsed) {
     return jsonResp({ ok: false, error: "no_snapshot_yet" }, 503);
   }
-  const enc = new TextEncoder();
-  const metaSlice = sliceParsedPack(parsed, ["meta"]);
-  const sharedSlice = sliceParsedPack(parsed, ["shared"]);
-  const parts = [enc.encode('{"ok":true,')];
-  if (metaSlice) {
-    parts.push(enc.encode('"meta":'));
-    parts.push(metaSlice);
-    parts.push(enc.encode(','));
+  if (!parsed.bundleCache) {
+    const enc = new TextEncoder();
+    const metaSlice = sliceParsedPack(parsed, ["meta"]);
+    const sharedSlice = sliceParsedPack(parsed, ["shared"]);
+    const parts = [enc.encode('{"ok":true,')];
+    if (metaSlice) {
+      parts.push(enc.encode('"meta":'));
+      parts.push(metaSlice);
+      parts.push(enc.encode(','));
+    }
+    if (sharedSlice) {
+      parts.push(enc.encode('"shared":'));
+      parts.push(sharedSlice);
+      parts.push(enc.encode(','));
+    }
+    parts.push(enc.encode('"slices":{'));
+    let first = true;
+    let count = 0;
+    for (const k of Object.keys(parsed.index)) {
+      if (!k.startsWith("snap:")) continue;
+      const scope = k.slice(5);
+      const segs = scope.split("|");
+      // Preload all 5 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
+      if (segs.length !== 5 || segs[2] !== "all" || segs[3] !== "" || segs[4] !== "") continue;
+      if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "30d") continue;
+      const slice = sliceParsedPack(parsed, [k]);
+      if (!slice) continue;
+      parts.push(enc.encode(`${first ? "" : ","}${JSON.stringify(scope)}:`));
+      parts.push(slice);
+      first = false;
+      count += 1;
+    }
+    parts.push(enc.encode(`},"count":${count}}`));
+    let total = 0;
+    for (const p of parts) total += p.byteLength;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      out.set(p, offset);
+      offset += p.byteLength;
+    }
+    const etag = await computeStrongEtag(out);
+    parsed.bundleCache = { bytes: out, etag };
   }
-  if (sharedSlice) {
-    parts.push(enc.encode('"shared":'));
-    parts.push(sharedSlice);
-    parts.push(enc.encode(','));
-  }
-  parts.push(enc.encode('"slices":{'));
-  let first = true;
-  let count = 0;
-  for (const k of Object.keys(parsed.index)) {
-    if (!k.startsWith("snap:")) continue;
-    const scope = k.slice(5);
-    const segs = scope.split("|");
-    // Preload all 5 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
-    if (segs.length !== 5 || segs[2] !== "all" || segs[3] !== "" || segs[4] !== "") continue;
-    if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "30d") continue;
-    const slice = sliceParsedPack(parsed, [k]);
-    if (!slice) continue;
-    parts.push(enc.encode(`${first ? "" : ","}${JSON.stringify(scope)}:`));
-    parts.push(slice);
-    first = false;
-    count += 1;
-  }
-  parts.push(enc.encode(`},"count":${count}}`));
-  let total = 0;
-  for (const p of parts) total += p.byteLength;
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.byteLength;
-  }
-  return streamJsonResp(out, "no-store");
+  return conditionalJsonBytesResp(request, parsed.bundleCache.bytes, parsed.bundleCache.etag, "private, no-cache");
 }
 
 async function readBoundedBytes(stream, maxBytes) {
@@ -432,7 +534,16 @@ function etagMatches(request, etag) {
   if (!etag) return false;
   const inm = (request.headers.get("If-None-Match") || "").trim();
   if (!inm) return false;
-  return inm === etag || inm === `W/${etag}` || inm.split(",").map(s => s.trim()).includes(etag);
+  if (inm === "*") return true;
+  const target = etag.startsWith("W/") ? etag.slice(2) : etag;
+  for (const part of inm.split(",")) {
+    let tok = part.trim();
+    if (!tok) continue;
+    if (tok === "*") return true;
+    if (tok.startsWith("W/")) tok = tok.slice(2);
+    if (tok === target) return true;
+  }
+  return false;
 }
 
 async function serveAssetWithHeaders(env, assetPath, request, extraHeaders = {}) {
@@ -486,8 +597,17 @@ function cleanUpdateSummary(text, maxLen = 200) {
 
 async function readCloudMeta(env) {
   try {
-    const packed = await readFromPack(env, "pack:snaps", ["meta"]);
-    if (packed) return JSON.parse(new TextDecoder().decode(packed));
+    const parsed = await getParsedPack(env, "pack:snaps");
+    if (parsed) {
+      if (parsed.metaParsed !== undefined) return parsed.metaParsed;
+      const packed = sliceParsedPack(parsed, ["meta"]);
+      if (packed) {
+        const obj = JSON.parse(new TextDecoder().decode(packed));
+        parsed.metaParsed = obj && typeof obj === "object" ? obj : null;
+        return parsed.metaParsed;
+      }
+      parsed.metaParsed = null;
+    }
     const legacy = await env.CONFLUO_KV.get("meta", "json");
     return legacy && typeof legacy === "object" ? legacy : null;
   } catch {
@@ -760,12 +880,16 @@ export default {
     }
 
     if (path === "/api/cloud/bundle") {
-      return handleCloudBundle(env);
+      return handleCloudBundle(request, env);
     }
 
     if (path === "/api/cloud/shared") {
-      const sharedSlice = await readFromPack(env, "pack:snaps", ["shared"]);
-      if (sharedSlice) return streamJsonResp(sharedSlice, "no-store");
+      const parsedPack = await getParsedPack(env, "pack:snaps");
+      const hit = sliceParsedPackWithKey(parsedPack, ["shared"]);
+      if (hit) {
+        const etag = await getSliceEtag(parsedPack, hit.key, hit.bytes);
+        return conditionalJsonBytesResp(request, hit.bytes, etag, "private, no-cache");
+      }
       return jsonResp({ ok: false, error: "shared_unavailable" }, 404);
     }
 
@@ -775,16 +899,18 @@ export default {
       if (!month || listArg === "1" || listArg === "true") {
         const meta = await readCloudMeta(env);
         const months = Array.isArray(meta?.archiveMonths) ? meta.archiveMonths : [];
-        return jsonResp({ ok: true, cloud: true, months });
+        const payloadBytes = new TextEncoder().encode(JSON.stringify({ ok: true, cloud: true, months }));
+        const etag = await computeStrongEtag(payloadBytes);
+        return conditionalJsonBytesResp(request, payloadBytes, etag, "private, no-cache");
       }
       if (!ARCHIVE_MONTH_RE.test(month)) {
         return jsonResp({ ok: false, error: "invalid_month" }, 400);
       }
-      const archBytes = await getRawArchivePack(env, month);
-      if (!archBytes) {
+      const archEntry = await getRawArchivePackEntry(env, month);
+      if (!archEntry) {
         return jsonResp({ ok: false, error: "archive_not_found", month }, 404);
       }
-      return streamJsonResp(archBytes, "no-store");
+      return conditionalJsonBytesResp(request, archEntry.bytes, archEntry.etag, "private, no-cache");
     }
 
     if (path === "/api/snapshot") {
@@ -808,8 +934,11 @@ export default {
 
       const parsedPack = await getParsedPack(env, "pack:snaps");
       if (parsedPack) {
-        const packedSnap = sliceParsedPack(parsedPack, candidates);
-        if (packedSnap) return streamJsonResp(packedSnap, "no-store");
+        const hit = sliceParsedPackWithKey(parsedPack, candidates);
+        if (hit) {
+          const etag = await getSliceEtag(parsedPack, hit.key, hit.bytes);
+          return conditionalJsonBytesResp(request, hit.bytes, etag, "private, no-cache");
+        }
         return jsonResp({ ok: false, error: "scope_unavailable", requested }, 404);
       }
 
@@ -829,16 +958,27 @@ export default {
       const sid = url.searchParams.get("sid") || "";
       if (!pf || !sid) return jsonResp({ ok: false, error: "missing_params" }, 400);
       const tKey = `turn:${pf}|${sid}`;
-      const meta = await readCloudMeta(env);
-      const targetBucket =
-        meta && meta.turnsOverflowMap && typeof meta.turnsOverflowMap[tKey] === "string"
-          ? meta.turnsOverflowMap[tKey]
-          : "pack:turns";
-      let packedTurns = await readFromPack(env, targetBucket, [tKey]);
-      if (!packedTurns && targetBucket !== "pack:turns") {
-        packedTurns = await readFromPack(env, "pack:turns", [tKey]);
+      // Fetch primary `pack:turns` and `pack:snaps` metadata in parallel to eliminate cold-isolate KV waterfalls
+      const [turnsPack0, meta] = await Promise.all([
+        getParsedPack(env, "pack:turns"),
+        readCloudMeta(env),
+      ]);
+      let matchedPack = turnsPack0;
+      let hit = sliceParsedPackWithKey(turnsPack0, [tKey]);
+      if (!hit) {
+        const targetBucket =
+          meta && meta.turnsOverflowMap && typeof meta.turnsOverflowMap[tKey] === "string"
+            ? meta.turnsOverflowMap[tKey]
+            : "pack:turns";
+        if (targetBucket !== "pack:turns") {
+          matchedPack = await getParsedPack(env, targetBucket);
+          hit = sliceParsedPackWithKey(matchedPack, [tKey]);
+        }
       }
-      if (packedTurns) return streamJsonResp(packedTurns, "no-store");
+      if (hit) {
+        const etag = await getSliceEtag(matchedPack, hit.key, hit.bytes);
+        return conditionalJsonBytesResp(request, hit.bytes, etag, "private, no-cache");
+      }
       const tStream = await env.CONFLUO_KV.get(tKey, "stream");
       if (!tStream) return jsonResp({ ok: false, turns: [], cloudMissing: true });
       return streamJsonResp(tStream, "no-store");

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import lru_cache
+import hashlib
 import json
 import math
 import os
@@ -380,6 +381,28 @@ def open_jsonl_stream(path: Path) -> Iterator[BinaryIO]:
         raise OSError(f"zstd exited with status {rc} while reading {path.name}")
 
 
+def jsonl_boundary_fingerprint(path: Path, offset: int, *, window: int = 4096) -> tuple[bytes, bytes] | None:
+    """Return fast (head_sha256, tail_at_offset_sha256) fingerprint for safe incremental JSONL tail resume."""
+    if offset <= 0:
+        return None
+    try:
+        with path.open("rb") as f:
+            head = f.read(min(window, offset))
+            if not head:
+                return None
+            if offset <= window:
+                h = hashlib.sha256(head).digest()
+                return (h, h)
+            tail_start = max(0, offset - window)
+            f.seek(tail_start)
+            tail = f.read(offset - tail_start)
+            if len(tail) != offset - tail_start:
+                return None
+            return (hashlib.sha256(head).digest(), hashlib.sha256(tail).digest())
+    except OSError:
+        return None
+
+
 def iter_jsonl_bounded(
     path: Path,
     *,
@@ -387,6 +410,8 @@ def iter_jsonl_bounded(
     head_keep: int = 2048,
     tail_keep: int = 2048,
     chunk_size: int = 65_536,
+    start_offset: int = 0,
+    offset_out: list[int] | None = None,
 ) -> Iterator[tuple[bytes, bytes, bool]]:
     """Stream JSONL (or `.jsonl.zst`) lines in O(1) memory even if a single line is 100+ MB.
 
@@ -394,17 +419,28 @@ def iter_jsonl_bounded(
       - Normal line (`<= max_line_bytes`): `(full_line, b"", False)`
       - Oversized line (`> max_line_bytes`): `(first_head_keep_bytes, last_tail_keep_bytes, True)`
         without ever buffering the middle megabytes in RAM!
+    When `start_offset > 0` (uncompressed regular files only), seeks directly to `start_offset`.
+    When `offset_out` is provided, appends `[last_complete_nl_offset, has_trailing_partial]` on EOF.
     """
     buf = bytearray()
     oversized = False
     head_buf = b""
     tail_buf = bytearray()
+    is_zst = path.name.endswith(".zst")
+    eff_start = start_offset if (start_offset > 0 and not is_zst) else 0
+    file_pos = eff_start
+    last_complete_pos = eff_start
 
-    with open_jsonl_stream(path) as f:
+    stream_cm = path.open("rb") if (eff_start > 0 or (offset_out is not None and not is_zst)) else open_jsonl_stream(path)
+    with stream_cm as f:
+        if eff_start > 0:
+            f.seek(eff_start)
         while True:
             chunk = f.read(chunk_size)
             if not chunk:
                 break
+            chunk_base = file_pos
+            file_pos += len(chunk)
             start = 0
             while True:
                 nl = chunk.find(b"\n", start)
@@ -437,6 +473,7 @@ def iter_jsonl_bounded(
                                 del tail_buf[:-tail_keep]
                     break
 
+                last_complete_pos = chunk_base + nl + 1
                 seg = chunk[start:nl]
                 if not oversized:
                     if len(buf) + len(seg) <= max_line_bytes:
@@ -471,6 +508,11 @@ def iter_jsonl_bounded(
                     tail_buf.clear()
                 start = nl + 1
 
+    has_trailing = 1 if (oversized or buf) else 0
+    if offset_out is not None:
+        offset_out.clear()
+        offset_out.append(last_complete_pos)
+        offset_out.append(has_trailing)
     if oversized:
         yield head_buf, bytes(tail_buf[-tail_keep:]), True
     elif buf:

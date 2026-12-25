@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict, defaultdict
+from dataclasses import replace as dc_replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from .common import (
     has_zstd_decoder,
     is_safe_regular_file,
     iter_jsonl_bounded,
+    jsonl_boundary_fingerprint,
     open_third_party_sqlite_ro,
     parse_ts,
     read_quota_cache_dict,
@@ -489,6 +491,9 @@ def parse_codex_file(
     titles_map: dict[str, str] | None = None,
     t3_sessions: dict[str, str] | None = None,
     parent_edges: dict[str, str] | None = None,
+    *,
+    resume_state: dict[str, Any] | None = None,
+    out_state: dict[str, Any] | None = None,
 ) -> ParsedFileResult:
     """Fast streaming parser for one Codex rollout JSONL file.
 
@@ -510,7 +515,8 @@ def parse_codex_file(
             size_bytes=0,
             io_error=True,
         )
-    if file_path.name.endswith(".zst") and not has_zstd_decoder():
+    is_zst = file_path.name.endswith(".zst")
+    if is_zst and not has_zstd_decoder():
         return ParsedFileResult(
             platform="Codex",
             file_path=str(file_path),
@@ -518,57 +524,102 @@ def parse_codex_file(
             size_bytes=st.st_size,
             io_error=True,
         )
-    import re as _re
 
     base_stem = file_path.name[:-10] if file_path.name.endswith(".jsonl.zst") else file_path.stem
-    _m_uuid = _re.search(
+    _m_uuid = re.search(
         r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
         base_stem,
     )
-    session_id = _m_uuid.group(1).lower() if _m_uuid else base_stem
-    parent_session_id = ""
-    seen_first_meta = False
-    thread_source = "user"
-    agent_nickname = ""
-    agent_path = ""
-    cwd = ""
-    originator = "Codex"
-    cur_model = "gpt-6.2-astra"
-    cur_effort = ""
-    cur_service_tier = ""
+    start_offset = 0
+    if resume_state is not None and not is_zst:
+        start_offset = int(resume_state["offset"])
+        session_id = str(resume_state["session_id"])
+        parent_session_id = str(resume_state["parent_session_id"])
+        seen_first_meta = bool(resume_state["seen_first_meta"])
+        thread_source = str(resume_state["thread_source"])
+        agent_nickname = str(resume_state["agent_nickname"])
+        agent_path = str(resume_state["agent_path"])
+        cwd = str(resume_state["cwd"])
+        originator = str(resume_state["originator"])
+        cur_model = str(resume_state["cur_model"])
+        cur_effort = str(resume_state["cur_effort"])
+        cur_service_tier = str(resume_state["cur_service_tier"])
+        tur_calls: list[CallEvent] = list(resume_state["tur_calls"])
+        tc_calls: list[CallEvent] = list(resume_state["tc_calls"])
+        seen_response_ids: set[str] = set(resume_state["seen_response_ids"])
+        prev_tc_total = int(resume_state["prev_tc_total"])
+        latest_rate_limits: dict[str, Any] | None = resume_state["latest_rate_limits"]
+        latest_rl_ts = float(resume_state["latest_rl_ts"])
+        error_count = int(resume_state["error_count"])
+        checkpoint_count = int(resume_state["checkpoint_count"])
+        last_event_ts = float(resume_state["last_event_ts"])
+        last_call_ts = float(resume_state["last_call_ts"])
+        tc_last_call_ts = float(resume_state["tc_last_call_ts"])
+        pending_first_stream_ts = float(resume_state["pending_first_stream_ts"])
+        tool_starts: dict[str, float] = dict(resume_state["tool_starts"])
+        tool_stack: list[float] = list(resume_state["tool_stack"])
+        seen_tool_ids: set[str] = set(resume_state["seen_tool_ids"])
+        pending_tool_sec = float(resume_state["pending_tool_sec"])
+        pending_cmd = str(resume_state["pending_cmd"])
+        pending_retry = bool(resume_state["pending_retry"])
+        pending_error_msg = str(resume_state["pending_error_msg"])
+        pending_compaction = bool(resume_state["pending_compaction"])
+        tc_pending_cmd = str(resume_state["tc_pending_cmd"])
+        tc_pending_retry = bool(resume_state["tc_pending_retry"])
+        tc_pending_error_msg = str(resume_state["tc_pending_error_msg"])
+        tc_pending_compaction = bool(resume_state["tc_pending_compaction"])
+        turn_idx = int(resume_state["turn_idx"])
+    else:
+        session_id = _m_uuid.group(1).lower() if _m_uuid else base_stem
+        parent_session_id = ""
+        seen_first_meta = False
+        thread_source = "user"
+        agent_nickname = ""
+        agent_path = ""
+        cwd = ""
+        originator = "Codex"
+        cur_model = "gpt-6.2-astra"
+        cur_effort = ""
+        cur_service_tier = ""
 
-    tur_calls: list[CallEvent] = []
-    tc_calls: list[CallEvent] = []
-    seen_response_ids: set[str] = set()
-    prev_tc_total = 0
+        tur_calls = []
+        tc_calls = []
+        seen_response_ids = set()
+        prev_tc_total = 0
 
-    latest_rate_limits: dict[str, Any] | None = None
-    latest_rl_ts = 0.0
-    error_count = 0
-    checkpoint_count = 0
+        latest_rate_limits = None
+        latest_rl_ts = 0.0
+        error_count = 0
+        checkpoint_count = 0
 
-    last_event_ts = 0.0
-    last_call_ts = 0.0
-    tc_last_call_ts = 0.0
-    pending_first_stream_ts = 0.0
-    tool_starts: dict[str, float] = {}
-    tool_stack: list[float] = []
-    seen_tool_ids: set[str] = set()
-    pending_tool_sec = 0.0
-    pending_cmd = "exec"
-    pending_retry = False
-    pending_error_msg = ""
-    pending_compaction = False
-    tc_pending_cmd = "exec"
-    tc_pending_retry = False
-    tc_pending_error_msg = ""
-    tc_pending_compaction = False
-    turn_idx = 0
+        last_event_ts = 0.0
+        last_call_ts = 0.0
+        tc_last_call_ts = 0.0
+        pending_first_stream_ts = 0.0
+        tool_starts = {}
+        tool_stack = []
+        seen_tool_ids = set()
+        pending_tool_sec = 0.0
+        pending_cmd = "exec"
+        pending_retry = False
+        pending_error_msg = ""
+        pending_compaction = False
+        tc_pending_cmd = "exec"
+        tc_pending_retry = False
+        tc_pending_error_msg = ""
+        tc_pending_compaction = False
+        turn_idx = 0
 
     t3_map = t3_sessions or {}
+    offset_tracker: list[int] | None = [] if (out_state is not None and not is_zst) else None
 
     try:
-        for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(file_path, max_line_bytes=_LARGE_LINE_BYTES):
+        for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(
+            file_path,
+            max_line_bytes=_LARGE_LINE_BYTES,
+            start_offset=start_offset,
+            offset_out=offset_tracker,
+        ):
             head = raw_line[:1024]
             # Fast-path 1: top-level `"type":"compacted"` lines can exceed 100 MB
             # (embedded `replacement_history`); detect from header bytes with ZERO json.loads!
@@ -984,26 +1035,78 @@ def parse_codex_file(
             io_error=True,
         )
 
+    if out_state is not None and offset_tracker and len(offset_tracker) == 2 and offset_tracker[1] == 0:
+        end_off = offset_tracker[0]
+        if end_off > 0:
+            fp = jsonl_boundary_fingerprint(file_path, end_off)
+            if fp is not None:
+                out_state.clear()
+                out_state.update(
+                    {
+                        "platform": "Codex",
+                        "ino": st.st_ino,
+                        "offset": end_off,
+                        "fp": fp,
+                        "session_id": session_id,
+                        "parent_session_id": parent_session_id,
+                        "seen_first_meta": seen_first_meta,
+                        "thread_source": thread_source,
+                        "agent_nickname": agent_nickname,
+                        "agent_path": agent_path,
+                        "cwd": cwd,
+                        "originator": originator,
+                        "cur_model": cur_model,
+                        "cur_effort": cur_effort,
+                        "cur_service_tier": cur_service_tier,
+                        "tur_calls": list(tur_calls),
+                        "tc_calls": list(tc_calls),
+                        "seen_response_ids": set(seen_response_ids),
+                        "prev_tc_total": prev_tc_total,
+                        "latest_rate_limits": latest_rate_limits,
+                        "latest_rl_ts": latest_rl_ts,
+                        "error_count": error_count,
+                        "checkpoint_count": checkpoint_count,
+                        "last_event_ts": last_event_ts,
+                        "last_call_ts": last_call_ts,
+                        "tc_last_call_ts": tc_last_call_ts,
+                        "pending_first_stream_ts": pending_first_stream_ts,
+                        "tool_starts": dict(tool_starts),
+                        "tool_stack": list(tool_stack),
+                        "seen_tool_ids": set(seen_tool_ids),
+                        "pending_tool_sec": pending_tool_sec,
+                        "pending_cmd": pending_cmd,
+                        "pending_retry": pending_retry,
+                        "pending_error_msg": pending_error_msg,
+                        "pending_compaction": pending_compaction,
+                        "tc_pending_cmd": tc_pending_cmd,
+                        "tc_pending_retry": tc_pending_retry,
+                        "tc_pending_error_msg": tc_pending_error_msg,
+                        "tc_pending_compaction": tc_pending_compaction,
+                        "turn_idx": turn_idx,
+                    }
+                )
+
     if tur_calls and tc_calls:
         first_tur_ts = tur_calls[0].ts
         pre_tc = [c for c in tc_calls if c.ts < first_tur_ts - 5.0]
-        calls = pre_tc + tur_calls
         if pre_tc:
-            for i, c in enumerate(calls, start=1):
-                c.turn_index = i
+            calls = [dc_replace(c, turn_index=i) for i, c in enumerate(pre_tc + tur_calls, start=1)]
+        else:
+            calls = list(tur_calls)
     else:
-        calls = tur_calls if tur_calls else tc_calls
+        calls = list(tur_calls) if tur_calls else list(tc_calls)
     if not parent_session_id and parent_edges:
         pe = parent_edges.get(session_id, "")
         if pe and pe != session_id:
             parent_session_id = pe
 
     client = "t3" if (session_id.lower() in t3_map or "t3" in originator.lower()) else "native"
-    for c in calls:
-        c.session_id = session_id
-        c.client = client
+    calls = [
+        dc_replace(c, session_id=session_id, client=client) if (c.session_id != session_id or c.client != client) else c
+        for c in calls
+    ]
     if calls and calls[-1].cmd == "exec" and not calls[-1].is_retry:
-        calls[-1].cmd = "final"
+        calls[-1] = dc_replace(calls[-1], cmd="final")
 
     role_label = ""
     if thread_source == "guardian_review" or cur_model.lower() == "codex-auto-review":

@@ -27,6 +27,7 @@ from .common import (
     format_reset_countdown,
     is_safe_regular_file,
     iter_jsonl_bounded,
+    jsonl_boundary_fingerprint,
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
@@ -237,6 +238,9 @@ def parse_claude_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
     otel_timings: dict[str, Any] | None = None,
+    *,
+    resume_state: dict[str, Any] | None = None,
+    out_state: dict[str, Any] | None = None,
 ) -> ParsedFileResult:
     """Parse one Claude Code session JSONL file (zero synthetic durations, safe sidechain scoping).
 
@@ -251,31 +255,52 @@ def parse_claude_file(
         return ParsedFileResult(platform="Claude Code", file_path=str(file_path), mtime_ns=0, size_bytes=0, io_error=True)
 
     is_subagent_path = file_path.stem.startswith("agent-") or "subagents" in file_path.parts
-    is_sidechain_file = is_subagent_path
-    saw_primary_entry = False
-    session_id = file_path.stem
-    parent_session_id = ""
-    if is_subagent_path and file_path.parent.name == "subagents":
-        cand_parent = file_path.parent.parent.name
-        if cand_parent and cand_parent != file_path.stem:
-            parent_session_id = cand_parent
-
     t3_map = t3_sessions or {}
-    custom_title = ""
-    summary_title = ""
-    first_user_prompt = ""
-    cwd = ""
-    error_count = 0
-    checkpoint_count = 0
-    pending_compaction = False
-    last_trigger_ts = 0.0
+    start_offset = 0
+    if resume_state is not None and not otel_timings:
+        start_offset = int(resume_state["offset"])
+        is_sidechain_file = bool(resume_state["is_sidechain_file"])
+        saw_primary_entry = bool(resume_state["saw_primary_entry"])
+        session_id = str(resume_state["session_id"])
+        parent_session_id = str(resume_state["parent_session_id"])
+        custom_title = str(resume_state["custom_title"])
+        summary_title = str(resume_state["summary_title"])
+        first_user_prompt = str(resume_state["first_user_prompt"])
+        cwd = str(resume_state["cwd"])
+        error_count = int(resume_state["error_count"])
+        checkpoint_count = int(resume_state["checkpoint_count"])
+        pending_compaction = bool(resume_state["pending_compaction"])
+        last_trigger_ts = float(resume_state["last_trigger_ts"])
+        msg_order: list[str] = list(resume_state["msg_order"])
+        msg_map: dict[str, dict[str, Any]] = {k: dict(v) for k, v in resume_state["msg_map"].items()}
+        fallback_idx = int(resume_state["fallback_idx"])
+        turn_mids: list[str] = list(resume_state["turn_mids"])
+        turn_has_tool = bool(resume_state["turn_has_tool"])
+    else:
+        is_sidechain_file = is_subagent_path
+        saw_primary_entry = False
+        session_id = file_path.stem
+        parent_session_id = ""
+        if is_subagent_path and file_path.parent.name == "subagents":
+            cand_parent = file_path.parent.parent.name
+            if cand_parent and cand_parent != file_path.stem:
+                parent_session_id = cand_parent
 
-    # Merge streaming chunks monotonically per message.id / requestId preserving encounter order
-    msg_order: list[str] = []
-    msg_map: dict[str, dict[str, Any]] = {}
-    fallback_idx = 0
-    turn_mids: list[str] = []
-    turn_has_tool = False
+        custom_title = ""
+        summary_title = ""
+        first_user_prompt = ""
+        cwd = ""
+        error_count = 0
+        checkpoint_count = 0
+        pending_compaction = False
+        last_trigger_ts = 0.0
+
+        # Merge streaming chunks monotonically per message.id / requestId preserving encounter order
+        msg_order = []
+        msg_map = {}
+        fallback_idx = 0
+        turn_mids = []
+        turn_has_tool = False
 
     def _apply_turn_duration(dur_ms_val: object) -> None:
         nonlocal turn_mids, turn_has_tool
@@ -381,12 +406,15 @@ def parse_claude_file(
             if err_msg and not prev.get("err_msg"):
                 prev["err_msg"] = err_msg
 
+    offset_tracker: list[int] | None = [] if (out_state is not None and not otel_timings) else None
     try:
         for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(
             file_path,
             max_line_bytes=_CL_LARGE_LINE,
             head_keep=_CL_KEEP_BYTES,
             tail_keep=_CL_KEEP_BYTES,
+            start_offset=start_offset,
+            offset_out=offset_tracker,
         ):
             if not raw_line.strip():
                 continue
@@ -606,6 +634,38 @@ def parse_claude_file(
             size_bytes=st.st_size,
             io_error=True,
         )
+
+    if out_state is not None and not otel_timings and offset_tracker and len(offset_tracker) == 2 and offset_tracker[1] == 0:
+        end_off = offset_tracker[0]
+        if end_off > 0:
+            fp = jsonl_boundary_fingerprint(file_path, end_off)
+            if fp is not None:
+                out_state.clear()
+                out_state.update(
+                    {
+                        "platform": "Claude Code",
+                        "ino": st.st_ino,
+                        "offset": end_off,
+                        "fp": fp,
+                        "is_sidechain_file": is_sidechain_file,
+                        "saw_primary_entry": saw_primary_entry,
+                        "session_id": session_id,
+                        "parent_session_id": parent_session_id,
+                        "custom_title": custom_title,
+                        "summary_title": summary_title,
+                        "first_user_prompt": first_user_prompt,
+                        "cwd": cwd,
+                        "error_count": error_count,
+                        "checkpoint_count": checkpoint_count,
+                        "pending_compaction": pending_compaction,
+                        "last_trigger_ts": last_trigger_ts,
+                        "msg_order": list(msg_order),
+                        "msg_map": {k: dict(v) for k, v in msg_map.items()},
+                        "fallback_idx": fallback_idx,
+                        "turn_mids": list(turn_mids),
+                        "turn_has_tool": turn_has_tool,
+                    }
+                )
 
     # Enrich with optional local loopback OTLP `claude_code.api_request` exact duration_ms (and future ttft_ms)
     if msg_order and otel_timings:

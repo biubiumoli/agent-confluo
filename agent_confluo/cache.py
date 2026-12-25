@@ -51,6 +51,7 @@ from .parsers.common import (
     clean_title,
     has_zstd_decoder,
     is_safe_regular_file,
+    jsonl_boundary_fingerprint,
     parse_ts,
     sqlite_header_change_counter,
 )
@@ -68,7 +69,12 @@ _META_PI_SIDECARS = "__meta__:pi_sidecars"
 _META_AUX_SIG = "__meta__:aux_sig"
 _META_DB_GEN = "__meta__:db_generation"
 _SIDECAR_HASH_WINDOW = 65_536
+_SIDECAR_METADATA_FASTPATH_MIN_BYTES = 262_144  # Skip full SHA-256 on unchanged sidecars > 256 KiB
 _SIDECAR_MAX_TRACKED_SIDS = 500
+_TAIL_PARSE_CACHE_MAX = 32
+_ORIG_PARSE_CODEX_FILE = parse_codex_file
+_ORIG_PARSE_CLAUDE_FILE = parse_claude_file
+_ORIG_PARSE_PI_FILE = parse_pi_file
 _DB_WRITE_SEQ_LOCK = threading.Lock()
 _DB_WRITE_SEQ: OrderedDict[str, int] = OrderedDict()
 _DB_WRITE_SEQ_MAX = 64
@@ -149,6 +155,7 @@ class TelemetryStore:
         self.revision: int = 0
         self.platform_revisions: dict[str, int] = {h["id"]: 0 for h in HARNESS_REGISTRY}
         self.meta_revision: int = 0
+        self.aux_revision: int = 0
         self.t3_detected: bool = False
         self._has_synced_once: bool = False
         self._known_installed_pfs: set[str] | None = None
@@ -174,12 +181,25 @@ class TelemetryStore:
         self._claude_otel_offset: int = 0
         self._pi_sc_offsets: dict[str, int] = {}
         self._bridge_clean_tail: dict[str, tuple[int, int, int]] = {}
+        self._tail_parse_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._last_db_gen: int = 0
         self._last_db_sig: tuple[bytes, int, int, int, int, bytes, int] | None = None
         self._init_db()
 
     def close(self) -> None:
-        """Release in-memory caches cleanly (all SQLite connections are already closed per operation)."""
+        """Release in-memory caches cleanly and run a best-effort passive WAL checkpoint."""
+        with self._sync_lock:
+            self._tail_parse_cache.clear()
+            try:
+                wal_path = self.db_path.with_name(f"{self.db_path.name}-wal")
+                if self.db_path.exists() and not self.db_path.is_symlink() and wal_path.exists() and wal_path.stat().st_size > 0:
+                    con = sqlite3.connect(str(self.db_path), timeout=1.0)
+                    try:
+                        con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    finally:
+                        con.close()
+            except Exception:
+                pass
         with self._mem_cache_lock:
             self._annual_activity_cache.clear()
             self._turns_ver_cache.clear()
@@ -192,6 +212,11 @@ class TelemetryStore:
         if self.db_path.is_symlink():
             raise RuntimeError(f"Refusing to open symlinked cache database: {self.db_path}")
         con = sqlite3.connect(str(self.db_path), timeout=15.0)
+        if hasattr(con, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE"):
+            try:
+                con.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            except Exception:
+                pass
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA busy_timeout=15000")
         con.execute("PRAGMA cache_size=-16000")
@@ -361,7 +386,12 @@ class TelemetryStore:
             return _DB_WRITE_SEQ.get(self._db_path_key, 0)
 
     def _db_external_sig(self) -> tuple[bytes, int, int, int, int, bytes, int]:
-        """Stat + SQLite header change-counter + WAL signature (zero persistent handles)."""
+        """Stat + SQLite header change-counter + WAL signature (zero persistent handles).
+
+        Empty 0-byte `-wal` files created transiently by read-only WAL transactions carry
+        zero WAL frames and are normalized identically to an absent `-wal` file so reader
+        timestamps never invalidate `turnsVer` or warm sync caches.
+        """
         chg = sqlite_header_change_counter(self.db_path)
         try:
             st = self.db_path.stat()
@@ -372,8 +402,8 @@ class TelemetryStore:
         wal_m, wal_s, wal_hdr = 0, 0, b""
         try:
             wst = wal_path.stat()
-            wal_m, wal_s = wst.st_mtime_ns, wst.st_size
-            if wal_s > 0:
+            if wst.st_size > 0:
+                wal_m, wal_s = wst.st_mtime_ns, wst.st_size
                 with wal_path.open("rb") as wf:
                     wal_hdr = wf.read(32)
         except OSError:
@@ -433,11 +463,42 @@ class TelemetryStore:
             return ""
 
     @staticmethod
+    def _hash_file_prefix_and_full(path: Path, prefix_offset: int, full_size: int) -> tuple[str, str]:
+        """Compute `(prefix_hash(prefix_offset), full_hash(full_size))` in ONE streaming read pass."""
+        if full_size <= 0:
+            return "empty", ""
+        h = hashlib.sha256()
+        prefix_hex: str | None = "empty" if prefix_offset <= 0 else None
+        got = 0
+        try:
+            with path.open("rb") as f:
+                rem = full_size
+                while rem > 0:
+                    want = min(_SIDECAR_HASH_WINDOW, rem)
+                    if prefix_hex is None and got < prefix_offset < got + want:
+                        want = prefix_offset - got
+                    chunk = f.read(want)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    got += len(chunk)
+                    rem -= len(chunk)
+                    if prefix_hex is None and got == prefix_offset:
+                        prefix_hex = f"pfull:{h.hexdigest()}"
+        except OSError:
+            return "", ""
+        if got != full_size:
+            h.update(f":short:{got}:{full_size}".encode("ascii"))
+        return (prefix_hex or ""), f"full:{h.hexdigest()}"
+
+    @staticmethod
     def _parse_otel_meta_row(row: tuple[int, int, str] | None) -> dict[str, Any]:
         if row is None:
             return {
                 "mtime_ns": 0,
                 "size": 0,
+                "ino": 0,
+                "ctime_ns": 0,
                 "hash": "",
                 "offset": 0,
                 "prefix_hash": "empty",
@@ -452,6 +513,8 @@ class TelemetryStore:
                     return {
                         "mtime_ns": int(mtime_ns),
                         "size": int(size_bytes),
+                        "ino": int(obj.get("ino") or 0),
+                        "ctime_ns": int(obj.get("ctime_ns") or 0),
                         "hash": str(obj.get("hash") or ""),
                         "offset": max(0, int(obj.get("offset") or 0)),
                         "prefix_hash": str(obj.get("prefix_hash") or ""),
@@ -463,6 +526,8 @@ class TelemetryStore:
         return {
             "mtime_ns": int(mtime_ns),
             "size": int(size_bytes),
+            "ino": 0,
+            "ctime_ns": 0,
             "hash": "",
             "offset": 0,
             "prefix_hash": "",
@@ -488,6 +553,8 @@ class TelemetryStore:
                     out[sp] = {
                         "mtime_ns": int(info.get("mtime_ns") or 0),
                         "size": int(info.get("size") or 0),
+                        "ino": int(info.get("ino") or 0),
+                        "ctime_ns": int(info.get("ctime_ns") or 0),
                         "hash": str(info.get("hash") or ""),
                         "offset": max(0, int(info.get("offset") or 0)),
                         "prefix_hash": str(info.get("prefix_hash") or ""),
@@ -504,6 +571,8 @@ class TelemetryStore:
                     out[sp] = {
                         "mtime_ns": int(item[1] or 0),
                         "size": sz,
+                        "ino": 0,
+                        "ctime_ns": 0,
                         "hash": "",
                         "offset": 0,
                         "prefix_hash": "",
@@ -849,36 +918,100 @@ class TelemetryStore:
                     else bridge_ledgers
                 )
 
-                # Track OTLP / Pi timing sidecars independently using (mtime_ns, size, sha256_fingerprint)
+                # Track OTLP / Pi timing sidecars independently using metadata fast-path for >256 KiB files
+                # and full SHA-256 verification whenever metadata changes or file <= 256 KiB.
                 prev_otel_info = self._parse_otel_meta_row(meta_rows.get(_META_CLAUDE_OTEL))
                 claude_otel_mtime_ns = 0
                 claude_otel_size = 0
+                claude_otel_ino = 0
+                claude_otel_ctime_ns = 0
                 claude_otel_hash = ""
+                claude_otel_pref_at_prev = ""
                 try:
                     if is_safe_regular_file(self.claude_otel_path, root=self.claude_otel_path.parent):
                         ost = self.claude_otel_path.stat()
                         claude_otel_mtime_ns = ost.st_mtime_ns
                         claude_otel_size = ost.st_size
-                        claude_otel_hash = self._hash_file_content(self.claude_otel_path, claude_otel_size)
+                        claude_otel_ino = int(ost.st_ino)
+                        claude_otel_ctime_ns = int(ost.st_ctime_ns)
+                        if (
+                            claude_otel_size > _SIDECAR_METADATA_FASTPATH_MIN_BYTES
+                            and prev_otel_info["hash"]
+                            and prev_otel_info["mtime_ns"] == claude_otel_mtime_ns
+                            and prev_otel_info["size"] == claude_otel_size
+                            and prev_otel_info["ino"] == claude_otel_ino
+                            and prev_otel_info["ctime_ns"] == claude_otel_ctime_ns
+                        ):
+                            claude_otel_hash = prev_otel_info["hash"]
+                        elif claude_otel_size > 0:
+                            prev_off_cand = (
+                                self._claude_otel_offset
+                                if (was_synced and not db_reloaded_this_sync)
+                                else prev_otel_info["offset"]
+                            )
+                            if (
+                                prev_off_cand > 0
+                                and claude_otel_size > prev_off_cand
+                                and bool(prev_otel_info["prefix_hash"])
+                            ):
+                                claude_otel_pref_at_prev, claude_otel_hash = self._hash_file_prefix_and_full(
+                                    self.claude_otel_path, prev_off_cand, claude_otel_size
+                                )
+                            else:
+                                claude_otel_hash = self._hash_file_content(self.claude_otel_path, claude_otel_size)
                 except OSError:
                     claude_otel_mtime_ns = 0
                     claude_otel_size = 0
+                    claude_otel_ino = 0
+                    claude_otel_ctime_ns = 0
                     claude_otel_hash = ""
+                    claude_otel_pref_at_prev = ""
                 cur_otel_sig = (claude_otel_mtime_ns, claude_otel_size, claude_otel_hash)
                 prev_otel_sig = (prev_otel_info["mtime_ns"], prev_otel_info["size"], prev_otel_info["hash"])
                 claude_otel_changed = cur_otel_sig != prev_otel_sig
 
                 prev_pi_files = self._parse_pi_meta_row(meta_rows.get(_META_PI_SIDECARS))
-                pi_sc_items: list[tuple[Path, int, int, str]] = []
+                pi_sc_items: list[tuple[Path, int, int, int, int, str, str]] = []
                 cur_pi_files: dict[str, tuple[Path, int, int, str]] = {}
                 pi_sc_mtime_ns = 0
                 pi_sc_size = 0
                 for psc in pi_sidecar_paths(self.pi_root):
                     try:
                         pst = psc.stat()
-                        phash = self._hash_file_content(psc, pst.st_size) if pst.st_size > 0 else ""
-                        pi_sc_items.append((psc, pst.st_mtime_ns, pst.st_size, phash))
-                        cur_pi_files[str(psc)] = (psc, pst.st_mtime_ns, pst.st_size, phash)
+                        sp_sc = str(psc)
+                        pinfo_sc = prev_pi_files.get(sp_sc)
+                        p_ino = int(pst.st_ino)
+                        p_ctime = int(pst.st_ctime_ns)
+                        p_pref_at_prev = ""
+                        if (
+                            pinfo_sc is not None
+                            and pst.st_size > _SIDECAR_METADATA_FASTPATH_MIN_BYTES
+                            and pinfo_sc["hash"]
+                            and pinfo_sc["mtime_ns"] == pst.st_mtime_ns
+                            and pinfo_sc["size"] == pst.st_size
+                            and pinfo_sc["ino"] == p_ino
+                            and pinfo_sc["ctime_ns"] == p_ctime
+                        ):
+                            phash = pinfo_sc["hash"]
+                        elif pst.st_size > 0:
+                            prev_off_pi = (
+                                self._pi_sc_offsets.get(sp_sc, pinfo_sc["offset"] if pinfo_sc else 0)
+                                if (was_synced and not db_reloaded_this_sync)
+                                else (pinfo_sc["offset"] if pinfo_sc else 0)
+                            )
+                            if (
+                                pinfo_sc is not None
+                                and prev_off_pi > 0
+                                and pst.st_size > prev_off_pi
+                                and bool(pinfo_sc["prefix_hash"])
+                            ):
+                                p_pref_at_prev, phash = self._hash_file_prefix_and_full(psc, prev_off_pi, pst.st_size)
+                            else:
+                                phash = self._hash_file_content(psc, pst.st_size)
+                        else:
+                            phash = ""
+                        pi_sc_items.append((psc, pst.st_mtime_ns, pst.st_size, p_ino, p_ctime, phash, p_pref_at_prev))
+                        cur_pi_files[sp_sc] = (psc, pst.st_mtime_ns, pst.st_size, phash)
                         if pst.st_mtime_ns > pi_sc_mtime_ns:
                             pi_sc_mtime_ns = pst.st_mtime_ns
                         pi_sc_size += pst.st_size
@@ -1061,11 +1194,20 @@ class TelemetryStore:
                             if (was_synced and not db_reloaded_this_sync)
                             else prev_otel_info["offset"]
                         )
+                        pref_check = (
+                            claude_otel_pref_at_prev
+                            if claude_otel_pref_at_prev
+                            else (
+                                self._hash_file_prefix(self.claude_otel_path, prev_off)
+                                if (prev_off > 0 and claude_otel_size > prev_off and bool(prev_otel_info["prefix_hash"]))
+                                else ""
+                            )
+                        )
                         is_monotonic = (
                             prev_off > 0
                             and claude_otel_size > prev_off
                             and bool(prev_otel_info["prefix_hash"])
-                            and self._hash_file_prefix(self.claude_otel_path, prev_off) == prev_otel_info["prefix_hash"]
+                            and pref_check == prev_otel_info["prefix_hash"]
                         )
                         scan_delta = (
                             self._scan_claude_otel_file(self.claude_otel_path, prev_off, claude_otel_size)
@@ -1077,7 +1219,11 @@ class TelemetryStore:
                             aff_sids.update(d_sids)
                             unscoped_ts.extend(d_unscoped_ts)
                             next_claude_otel_offset = new_off
-                            next_otel_prefix = self._hash_file_prefix(self.claude_otel_path, new_off)
+                            next_otel_prefix = (
+                                f"pfull:{claude_otel_hash[5:]}"
+                                if (new_off == claude_otel_size and claude_otel_hash.startswith("full:"))
+                                else self._hash_file_prefix(self.claude_otel_path, new_off)
+                            )
                             merged_sids = set(prev_otel_info["sids"]) | d_sids
                             if len(merged_sids) > _SIDECAR_MAX_TRACKED_SIDS:
                                 next_otel_sids = []
@@ -1098,7 +1244,11 @@ class TelemetryStore:
                             if prev_otel_info["size"] > 0 and prev_otel_info["unscoped"]:
                                 need_claude_db_fallback = True
                             next_claude_otel_offset = new_off
-                            next_otel_prefix = self._hash_file_prefix(self.claude_otel_path, new_off)
+                            next_otel_prefix = (
+                                f"pfull:{claude_otel_hash[5:]}"
+                                if (new_off == claude_otel_size and claude_otel_hash.startswith("full:"))
+                                else self._hash_file_prefix(self.claude_otel_path, new_off)
+                            )
                             if len(c_sids) > _SIDECAR_MAX_TRACKED_SIDS:
                                 next_otel_sids = []
                                 next_otel_unscoped = True
@@ -1107,6 +1257,8 @@ class TelemetryStore:
                                 next_otel_unscoped = bool(c_unscoped)
                     cur_otel_meta_json = json.dumps(
                         {
+                            "ino": claude_otel_ino,
+                            "ctime_ns": claude_otel_ctime_ns,
                             "hash": claude_otel_hash,
                             "offset": next_claude_otel_offset,
                             "prefix_hash": next_otel_prefix,
@@ -1154,7 +1306,7 @@ class TelemetryStore:
                                 if pinfo["unscoped"]:
                                     need_pi_native_fallback = True
                     # Handle existing, modified, truncated, or newly created Pi sidecars
-                    for psc, pm, ps, phash in pi_sc_items:
+                    for psc, pm, ps, pino, pctime, phash, p_pref_at_prev in pi_sc_items:
                         sp = str(psc)
                         pinfo = prev_pi_files.get(sp)
                         if (
@@ -1163,7 +1315,7 @@ class TelemetryStore:
                             and pinfo["size"] == ps
                             and pinfo["hash"] == phash
                         ):
-                            next_pi_files_meta[sp] = pinfo
+                            next_pi_files_meta[sp] = {**pinfo, "ino": pino, "ctime_ns": pctime}
                             continue
                         if ps <= 0:
                             if pinfo is not None and pinfo["size"] > 0:
@@ -1173,6 +1325,8 @@ class TelemetryStore:
                             next_pi_files_meta[sp] = {
                                 "mtime_ns": pm,
                                 "size": 0,
+                                "ino": pino,
+                                "ctime_ns": pctime,
                                 "hash": "",
                                 "offset": 0,
                                 "prefix_hash": "empty",
@@ -1186,12 +1340,21 @@ class TelemetryStore:
                             if (was_synced and not db_reloaded_this_sync)
                             else (pinfo["offset"] if pinfo else 0)
                         )
+                        pref_pi_check = (
+                            p_pref_at_prev
+                            if p_pref_at_prev
+                            else (
+                                self._hash_file_prefix(psc, prev_off)
+                                if (pinfo is not None and prev_off > 0 and ps > prev_off and bool(pinfo["prefix_hash"]))
+                                else ""
+                            )
+                        )
                         is_monotonic = (
                             pinfo is not None
                             and prev_off > 0
                             and ps > prev_off
                             and bool(pinfo["prefix_hash"])
-                            and self._hash_file_prefix(psc, prev_off) == pinfo["prefix_hash"]
+                            and pref_pi_check == pinfo["prefix_hash"]
                         )
                         scan_pi_delta = (
                             self._scan_pi_sidecar_file(
@@ -1217,9 +1380,15 @@ class TelemetryStore:
                             next_pi_files_meta[sp] = {
                                 "mtime_ns": pm,
                                 "size": ps,
+                                "ino": pino,
+                                "ctime_ns": pctime,
                                 "hash": phash,
                                 "offset": new_off,
-                                "prefix_hash": self._hash_file_prefix(psc, new_off),
+                                "prefix_hash": (
+                                    f"pfull:{phash[5:]}"
+                                    if (new_off == ps and phash.startswith("full:"))
+                                    else self._hash_file_prefix(psc, new_off)
+                                ),
                                 "file_sid": new_fsid,
                                 "sids": stored_sids,
                                 "unscoped": stored_unscoped,
@@ -1245,9 +1414,15 @@ class TelemetryStore:
                             next_pi_files_meta[sp] = {
                                 "mtime_ns": pm,
                                 "size": ps,
+                                "ino": pino,
+                                "ctime_ns": pctime,
                                 "hash": phash,
                                 "offset": new_off,
-                                "prefix_hash": self._hash_file_prefix(psc, new_off),
+                                "prefix_hash": (
+                                    f"pfull:{phash[5:]}"
+                                    if (new_off == ps and phash.startswith("full:"))
+                                    else self._hash_file_prefix(psc, new_off)
+                                ),
                                 "file_sid": new_fsid,
                                 "sids": stored_sids,
                                 "unscoped": stored_unscoped,
@@ -1277,16 +1452,8 @@ class TelemetryStore:
                                 to_parse.append(("Pi", p_obj, pm, ps))
                                 to_parse_paths.add(fp)
 
-                removed_bridge_clean: list[str] = []
-                if removed:
-                    _ensure_write_tx()
-                    for fp, pf_old in removed:
-                        con.execute("DELETE FROM calls WHERE file_path = ?", (fp,))
-                        con.execute("DELETE FROM sessions WHERE file_path = ?", (fp,))
-                        con.execute("DELETE FROM indexed_files WHERE file_path = ?", (fp,))
-                        removed_bridge_clean.append(fp)
-                        changed_platforms.add(pf_old)
-
+                # Phase 1: Perform ALL external metadata loading and file parsing I/O BEFORE acquiring
+                # SQLite's `BEGIN IMMEDIATE` write lock so concurrent readers & writers never stall!
                 agy_titles = (
                     load_agy_titles(self.agy_root)
                     if (aux_changed or any(pf == "Antigravity" for pf, _, _, _ in to_parse))
@@ -1321,62 +1488,109 @@ class TelemetryStore:
                     )
                 )
 
-                parsed_count = 0
-                touched_turn_keys: set[tuple[str, str]] = set()
-                t3_calls_mutated = False
-                succeeded_parse_paths: set[str] = set()
+                can_use_tail_cache = not db_reloaded_this_sync and not aux_changed
+                parsed_files: list[tuple[str, Path, ParsedFileResult, dict[str, Any] | None, dict[str, Any] | None]] = []
                 newly_found_bridge_orig = False
                 for pf, path, _eff_mtime_ns, _eff_size in to_parse:
+                    sp_p = str(path)
+                    resume_st: dict[str, Any] | None = None
+                    out_st: dict[str, Any] | None = None
                     try:
                         res: ParsedFileResult
                         if pf == "Antigravity":
                             res = parse_agy_file(path, titles_map=agy_titles, t3_sessions=t3_map)
                         elif pf == "Codex":
-                            res = parse_codex_file(
-                                path,
-                                titles_map=codex_titles,
-                                t3_sessions=t3_map,
-                                parent_edges=codex_parents,
-                            )
+                            if parse_codex_file is _ORIG_PARSE_CODEX_FILE and not path.name.endswith(".zst"):
+                                out_st = {}
+                                if can_use_tail_cache:
+                                    cand_st = self._tail_parse_cache.get(sp_p)
+                                    if cand_st is not None and cand_st.get("platform") == "Codex":
+                                        try:
+                                            cst_now = path.stat()
+                                            c_off = int(cand_st["offset"])
+                                            if (
+                                                cst_now.st_ino == cand_st["ino"]
+                                                and cst_now.st_size >= c_off
+                                                and jsonl_boundary_fingerprint(path, c_off) == cand_st["fp"]
+                                            ):
+                                                resume_st = cand_st
+                                        except OSError:
+                                            resume_st = None
+                                res = parse_codex_file(
+                                    path,
+                                    titles_map=codex_titles,
+                                    t3_sessions=t3_map,
+                                    parent_edges=codex_parents,
+                                    resume_state=resume_st,
+                                    out_state=out_st,
+                                )
+                            else:
+                                res = parse_codex_file(
+                                    path,
+                                    titles_map=codex_titles,
+                                    t3_sessions=t3_map,
+                                    parent_edges=codex_parents,
+                                )
                             if res.session is not None and "bridge" in (res.session.originator or "").lower():
                                 newly_found_bridge_orig = True
                         elif pf == "Claude Code":
-                            res = parse_claude_file(path, t3_sessions=t3_map, otel_timings=claude_otel)
+                            if parse_claude_file is _ORIG_PARSE_CLAUDE_FILE and not claude_otel and not claude_otel_changed:
+                                out_st = {}
+                                if can_use_tail_cache:
+                                    cand_st = self._tail_parse_cache.get(sp_p)
+                                    if cand_st is not None and cand_st.get("platform") == "Claude Code":
+                                        try:
+                                            cst_now = path.stat()
+                                            c_off = int(cand_st["offset"])
+                                            if (
+                                                cst_now.st_ino == cand_st["ino"]
+                                                and cst_now.st_size >= c_off
+                                                and jsonl_boundary_fingerprint(path, c_off) == cand_st["fp"]
+                                            ):
+                                                resume_st = cand_st
+                                        except OSError:
+                                            resume_st = None
+                                res = parse_claude_file(
+                                    path,
+                                    t3_sessions=t3_map,
+                                    otel_timings=claude_otel,
+                                    resume_state=resume_st,
+                                    out_state=out_st,
+                                )
+                            else:
+                                res = parse_claude_file(path, t3_sessions=t3_map, otel_timings=claude_otel)
                         else:
-                            res = parse_pi_file(path, t3_sessions=t3_map, sidecar_timings=pi_sidecars)
+                            if parse_pi_file is _ORIG_PARSE_PI_FILE and not pi_sidecars and not pi_sc_changed:
+                                out_st = {}
+                                if can_use_tail_cache:
+                                    cand_st = self._tail_parse_cache.get(sp_p)
+                                    if cand_st is not None and cand_st.get("platform") == "Pi":
+                                        try:
+                                            cst_now = path.stat()
+                                            c_off = int(cand_st["offset"])
+                                            if (
+                                                cst_now.st_ino == cand_st["ino"]
+                                                and cst_now.st_size >= c_off
+                                                and jsonl_boundary_fingerprint(path, c_off) == cand_st["fp"]
+                                            ):
+                                                resume_st = cand_st
+                                        except OSError:
+                                            resume_st = None
+                                res = parse_pi_file(
+                                    path,
+                                    t3_sessions=t3_map,
+                                    sidecar_timings=pi_sidecars,
+                                    resume_state=resume_st,
+                                    out_state=out_st,
+                                )
+                            else:
+                                res = parse_pi_file(path, t3_sessions=t3_map, sidecar_timings=pi_sidecars)
                     except Exception:
                         # Isolate single corrupt/rotated file so other harnesses still sync cleanly
                         continue
                     if res.io_error:
                         continue
-                    _ensure_write_tx()
-                    old_file_sids = [
-                        (str(r[0]), str(r[1]))
-                        for r in con.execute(
-                            "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
-                            (res.file_path,),
-                        ).fetchall()
-                    ]
-                    con.execute("SAVEPOINT sp_file")
-                    try:
-                        data_changed = self._upsert_file_result(con, res)
-                    except Exception:
-                        con.execute("ROLLBACK TO SAVEPOINT sp_file")
-                        con.execute("RELEASE SAVEPOINT sp_file")
-                        continue
-                    else:
-                        con.execute("RELEASE SAVEPOINT sp_file")
-                    parsed_count += 1
-                    succeeded_parse_paths.add(str(path))
-                    if data_changed:
-                        changed_platforms.add(pf)
-                        touched_turn_keys.update(old_file_sids)
-                        if res.session is not None:
-                            touched_turn_keys.add((res.session.platform, res.session.session_id))
-                        for xs in res.extra_sessions:
-                            touched_turn_keys.add((xs.platform, xs.session_id))
-                        for c in res.calls:
-                            touched_turn_keys.add((c.platform, c.session_id))
+                    parsed_files.append((pf, path, res, resume_st, out_st if (out_st and "offset" in out_st) else None))
 
                 if newly_found_bridge_orig and not has_bridge_traces:
                     for bkind, bpath in discover_codex_bridge_files(
@@ -1398,13 +1612,128 @@ class TelemetryStore:
                         if prev is None or prev[1] != bst.st_mtime_ns or prev[2] != bst.st_size:
                             bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size, bst.st_ino))
 
+                # Pre-parse ephemeral codex-bridge files BEFORE entering `BEGIN IMMEDIATE` write tx
+                # (compute authoritative real_codex_sids from DB minus removed files plus newly parsed Codex files).
+                parsed_bridge_files: list[tuple[str, str, int, int, int, ParsedFileResult]] = []
+                if bridge_to_parse:
+                    removed_fps = {fp for fp, _ in removed}
+                    reparsing_real_fps = {res.file_path for pf_i, _, res, _, _ in parsed_files if pf_i == "Codex"}
+                    covered_sids: set[str] = set()
+                    for row_r in con.execute(
+                        "SELECT session_id, file_path FROM sessions WHERE platform = 'Codex' AND file_path NOT LIKE 'codex-bridge:%'"
+                    ).fetchall():
+                        rfp = str(row_r["file_path"])
+                        if rfp not in removed_fps and rfp not in reparsing_real_fps:
+                            covered_sids.add(str(row_r["session_id"]).lower())
+                    for pf_i, _, res, _, _ in parsed_files:
+                        if pf_i == "Codex":
+                            if res.session is not None:
+                                covered_sids.add(res.session.session_id.lower())
+                            for xs in res.extra_sessions:
+                                covered_sids.add(xs.session_id.lower())
+                    reparsing_vpaths = {vp for _, _, vp, _, _, _ in bridge_to_parse}
+                    for row_b in con.execute(
+                        "SELECT session_id, file_path FROM sessions WHERE platform = 'Codex' AND file_path LIKE 'codex-bridge:%'"
+                    ).fetchall():
+                        bfp = str(row_b["file_path"])
+                        if bfp not in reparsing_vpaths and bfp not in removed_fps:
+                            covered_sids.add(str(row_b["session_id"]).lower())
+
+                    # Process ledger/usage files before transcripts so rich bridge labels win on ties
+                    kind_order = {"bridge_ledger": 0, "bridge_usage": 1, "agy_transcript": 2}
+                    bridge_to_parse.sort(key=lambda item: (kind_order.get(item[0], 9), item[2]))
+                    for bkind, bpath, vpath, bm, bs, bino in bridge_to_parse:
+                        try:
+                            bres = parse_codex_bridge_file(
+                                bkind,
+                                bpath,
+                                virtual_file_path=vpath,
+                                skip_session_ids=covered_sids,
+                            )
+                        except Exception:
+                            continue
+                        if bres.io_error:
+                            continue
+                        if bres.session is not None:
+                            covered_sids.add(bres.session.session_id.lower())
+                        for xs in bres.extra_sessions:
+                            covered_sids.add(xs.session_id.lower())
+                        parsed_bridge_files.append((bkind, vpath, bm, bs, bino, bres))
+
+                # Phase 2: Tight atomic SQLite write transaction (`BEGIN IMMEDIATE`) containing pure DB mutations!
+                removed_bridge_clean: list[str] = []
+                if removed:
+                    _ensure_write_tx()
+                    for fp, pf_old in removed:
+                        con.execute("DELETE FROM calls WHERE file_path = ?", (fp,))
+                        con.execute("DELETE FROM sessions WHERE file_path = ?", (fp,))
+                        con.execute("DELETE FROM indexed_files WHERE file_path = ?", (fp,))
+                        removed_bridge_clean.append(fp)
+                        changed_platforms.add(pf_old)
+
+                parsed_count = 0
+                touched_turn_keys: set[tuple[str, str]] = set()
+                t3_calls_mutated = False
+                succeeded_parse_paths: set[str] = set()
+                pending_tail_updates: dict[str, dict[str, Any]] = {}
+                failed_tail_paths: set[str] = set()
+                self._active_tail_hints: dict[str, dict[str, Any]] = {}
+                self._pending_tail_committed: dict[str, tuple[Any, Any, Any]] = {}
+                try:
+                    for pf, path, res, resume_st, out_st in parsed_files:
+                        _ensure_write_tx()
+                        if resume_st is not None and "_committed" in resume_st:
+                            self._active_tail_hints[res.file_path] = resume_st
+                        old_file_sids = (
+                            list(resume_st["_committed"][1].keys())
+                            if (resume_st is not None and "_committed" in resume_st)
+                            else [
+                                (str(r[0]), str(r[1]))
+                                for r in con.execute(
+                                    "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
+                                    (res.file_path,),
+                                ).fetchall()
+                            ]
+                        )
+                        con.execute("SAVEPOINT sp_file")
+                        try:
+                            data_changed = self._upsert_file_result(con, res)
+                        except Exception:
+                            con.execute("ROLLBACK TO SAVEPOINT sp_file")
+                            con.execute("RELEASE SAVEPOINT sp_file")
+                            failed_tail_paths.add(res.file_path)
+                            continue
+                        else:
+                            con.execute("RELEASE SAVEPOINT sp_file")
+                        parsed_count += 1
+                        succeeded_parse_paths.add(str(path))
+                        if out_st is not None:
+                            committed_snap = self._pending_tail_committed.get(res.file_path)
+                            if committed_snap is not None:
+                                out_st["_committed"] = committed_snap
+                            pending_tail_updates[res.file_path] = out_st
+                        else:
+                            failed_tail_paths.add(res.file_path)
+                        if data_changed:
+                            changed_platforms.add(pf)
+                            touched_turn_keys.update(old_file_sids)
+                            if res.session is not None:
+                                touched_turn_keys.add((res.session.platform, res.session.session_id))
+                            for xs in res.extra_sessions:
+                                touched_turn_keys.add((xs.platform, xs.session_id))
+                            for c in res.calls:
+                                touched_turn_keys.add((c.platform, c.session_id))
+                finally:
+                    self._active_tail_hints = {}
+                    self._pending_tail_committed = {}
+
                 # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
                 # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
                 # Skip the expensive UNION scan on warm no-op syncs when no real Codex files changed.
                 need_bridge_prune = (not was_synced) or ("Codex" in changed_platforms)
                 bridge_pruned = 0
                 real_codex_sids: set[str] = set()
-                if need_bridge_prune or bridge_to_parse:
+                if need_bridge_prune:
                     real_codex_sids = {
                         str(r[0]).lower()
                         for r in con.execute(
@@ -1442,30 +1771,8 @@ class TelemetryStore:
 
                 bridge_clean_set: dict[str, tuple[int, int, int]] = {}
                 bridge_clean_del: set[str] = set()
-                if bridge_to_parse:
-                    reparsing_vpaths = {vp for _, _, vp, _, _, _ in bridge_to_parse}
-                    covered_sids = set(real_codex_sids)
-                    for row_b in con.execute(
-                        "SELECT session_id, file_path FROM sessions WHERE platform = 'Codex' AND file_path LIKE 'codex-bridge:%'"
-                    ).fetchall():
-                        if str(row_b["file_path"]) not in reparsing_vpaths:
-                            covered_sids.add(str(row_b["session_id"]).lower())
-
-                    # Process ledger/usage files before transcripts so rich bridge labels win on ties
-                    kind_order = {"bridge_ledger": 0, "bridge_usage": 1, "agy_transcript": 2}
-                    bridge_to_parse.sort(key=lambda item: (kind_order.get(item[0], 9), item[2]))
-                    for bkind, bpath, vpath, bm, bs, bino in bridge_to_parse:
-                        try:
-                            bres = parse_codex_bridge_file(
-                                bkind,
-                                bpath,
-                                virtual_file_path=vpath,
-                                skip_session_ids=covered_sids,
-                            )
-                        except Exception:
-                            continue
-                        if bres.io_error:
-                            continue
+                if parsed_bridge_files:
+                    for bkind, vpath, bm, bs, bino, bres in parsed_bridge_files:
                         _ensure_write_tx()
                         old_bridge_sids = [
                             (str(r[0]), str(r[1]))
@@ -1489,10 +1796,6 @@ class TelemetryStore:
                         else:
                             bridge_clean_del.add(vpath)
                             bridge_clean_set.pop(vpath, None)
-                        if bres.session is not None:
-                            covered_sids.add(bres.session.session_id.lower())
-                        for xs in bres.extra_sessions:
-                            covered_sids.add(xs.session_id.lower())
                         parsed_count += 1
                         if bridge_data_changed:
                             changed_platforms.add("Codex")
@@ -1695,9 +1998,21 @@ class TelemetryStore:
 
                 for fp in removed_bridge_clean:
                     self._bridge_clean_tail.pop(fp, None)
+                    self._tail_parse_cache.pop(fp, None)
                 for vp in bridge_clean_del:
                     self._bridge_clean_tail.pop(vp, None)
                 self._bridge_clean_tail.update(bridge_clean_set)
+
+                if external_db_gen_advanced or aux_changed or claude_otel_changed or pi_sc_changed:
+                    self._tail_parse_cache.clear()
+                else:
+                    for fp_fail in failed_tail_paths:
+                        self._tail_parse_cache.pop(fp_fail, None)
+                    for fp_ok, st_ok in pending_tail_updates.items():
+                        self._tail_parse_cache[fp_ok] = st_ok
+                        self._tail_parse_cache.move_to_end(fp_ok)
+                    while len(self._tail_parse_cache) > _TAIL_PARSE_CACHE_MAX:
+                        self._tail_parse_cache.popitem(last=False)
 
                 cur_installed: set[str] | None = None
                 if (
@@ -1774,6 +2089,8 @@ class TelemetryStore:
                     if meta_global_changed or external_db_gen_advanced:
                         self.meta_revision += 1
                         self._source_summary_cache = None
+                    if aux_changed or meta_updated or external_db_gen_advanced:
+                        self.aux_revision += 1
                     if not was_synced:
                         self._annual_activity_cache.clear()
                         self._source_summary_cache = None
@@ -1805,6 +2122,7 @@ class TelemetryStore:
                         pass
                 self._existing_files = None
                 self._last_db_sig = None
+                self._tail_parse_cache.clear()
                 raise
             finally:
                 if con is not None:
@@ -1820,11 +2138,13 @@ class TelemetryStore:
             }
 
     def _upsert_file_result(self, con: sqlite3.Connection, res: ParsedFileResult) -> bool:
-        """Upsert parsed file data, returning True ONLY if semantic DB content actually changed."""
+        """Upsert parsed file data differentially, returning True ONLY if semantic DB content changed."""
         all_sessions = ([res.session] if res.session is not None else []) + list(res.extra_sessions)
         sess_by_pk: dict[tuple[str, str], tuple[Any, ...]] = {}
+        sess_obj_by_pk: dict[tuple[str, str], Any] = {}
         for s in all_sessions:
-            sess_by_pk[(s.platform, s.session_id)] = (
+            spk = (s.platform, s.session_id)
+            sess_by_pk[spk] = (
                 s.platform,
                 s.session_id,
                 s.title,
@@ -1836,9 +2156,9 @@ class TelemetryStore:
                 s.parent_session_id,
                 s.role_label,
             )
-        new_sess_cmp = [sess_by_pk[k] for k in sorted(sess_by_pk.keys())]
+            sess_obj_by_pk[spk] = s
 
-        insert_call_rows: list[tuple[Any, ...]] = []
+        insert_call_by_pk: dict[tuple[str, str], tuple[Any, ...]] = {}
         call_cmp_by_pk: dict[tuple[str, str], tuple[Any, ...]] = {}
         for c in res.calls:
             cost, saved = compute_cost_and_savings(
@@ -1861,44 +2181,43 @@ class TelemetryStore:
             rcnt_i = int(c.retry_count or 0)
             ek_s = str(c.error_kind or "")
             es_s = str(c.error_summary or "")
-            insert_call_rows.append(
-                (
-                    c.platform,
-                    c.session_id,
-                    c.call_id,
-                    res.file_path,
-                    float(c.ts),
-                    c.model_raw,
-                    c.model_display,
-                    c.model_sub,
-                    c.client,
-                    int(c.uncached_input),
-                    int(c.cache_read_tokens),
-                    int(c.cache_write_tokens),
-                    int(c.output_tokens),
-                    int(c.reasoning_tokens),
-                    int(c.total_input),
-                    int(c.total_tokens),
-                    float(cost),
-                    float(saved),
-                    dur_v,
-                    ttft_v,
-                    float(c.tool_sec),
-                    float(c.gap_sec),
-                    c.cmd,
-                    err_i,
-                    ret_i,
-                    cmp_i,
-                    nat_i,
-                    int(c.turn_index),
-                    rcnt_i,
-                    dec_v,
-                    thk_v,
-                    ek_s,
-                    es_s,
-                )
+            cpk = (c.platform, c.call_id)
+            insert_call_by_pk[cpk] = (
+                c.platform,
+                c.session_id,
+                c.call_id,
+                res.file_path,
+                float(c.ts),
+                c.model_raw,
+                c.model_display,
+                c.model_sub,
+                c.client,
+                int(c.uncached_input),
+                int(c.cache_read_tokens),
+                int(c.cache_write_tokens),
+                int(c.output_tokens),
+                int(c.reasoning_tokens),
+                int(c.total_input),
+                int(c.total_tokens),
+                float(cost),
+                float(saved),
+                dur_v,
+                ttft_v,
+                float(c.tool_sec),
+                float(c.gap_sec),
+                c.cmd,
+                err_i,
+                ret_i,
+                cmp_i,
+                nat_i,
+                int(c.turn_index),
+                rcnt_i,
+                dec_v,
+                thk_v,
+                ek_s,
+                es_s,
             )
-            call_cmp_by_pk[(c.platform, c.call_id)] = (
+            call_cmp_by_pk[cpk] = (
                 c.platform,
                 c.session_id,
                 c.call_id,
@@ -1932,19 +2251,47 @@ class TelemetryStore:
                 ek_s,
                 es_s,
             )
-        new_calls_cmp = [call_cmp_by_pk[k] for k in sorted(call_cmp_by_pk.keys())]
         new_meta = (
             int(res.error_count),
             int(res.checkpoint_count),
             res.rate_limit_json,
             float(res.rate_limit_ts),
         )
+        pending_map = getattr(self, "_pending_tail_committed", None)
+        if isinstance(pending_map, dict):
+            pending_map[res.file_path] = (new_meta, sess_by_pk, call_cmp_by_pk)
 
         old_meta_row = con.execute(
             "SELECT error_count, checkpoint_count, rate_limit_json, rate_limit_ts "
             "FROM indexed_files WHERE file_path = ?",
             (res.file_path,),
         ).fetchone()
+
+        _INSERT_CALL_SQL = """
+                INSERT OR REPLACE INTO calls (
+                    platform, session_id, call_id, file_path, ts,
+                    model_raw, model_display, model_sub, client,
+                    uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
+                    total_input, total_tokens, cost_usd, saved_usd,
+                    duration_sec, ttft_sec, tool_sec, gap_sec,
+                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
+                    retry_count, decode_sec, thinking_sec, error_kind, error_summary
+                ) VALUES (
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?
+                )
+                """
+        _INSERT_SESS_SQL = """
+                INSERT OR REPLACE INTO sessions
+                (platform, session_id, file_path, title, client, cwd, originator, updated_ts, extra_tag, parent_session_id, role_label)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """
+
         if old_meta_row is not None:
             old_meta = (
                 int(old_meta_row[0]),
@@ -1952,44 +2299,120 @@ class TelemetryStore:
                 old_meta_row[2],
                 float(old_meta_row[3]),
             )
-            if old_meta == new_meta:
-                old_sess_cmp = [
-                    tuple(r)
-                    for r in con.execute(
-                        """
-                        SELECT platform, session_id, title, client, cwd, originator,
-                               updated_ts, extra_tag, parent_session_id, role_label
-                        FROM sessions WHERE file_path = ?
-                        ORDER BY platform, session_id
-                        """,
-                        (res.file_path,),
-                    ).fetchall()
-                ]
-                if old_sess_cmp == new_sess_cmp:
-                    old_calls_cmp = [
-                        tuple(r)
-                        for r in con.execute(
-                            """
-                            SELECT platform, session_id, call_id, ts,
-                                   model_raw, model_display, model_sub, client,
-                                   uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
-                                   total_input, total_tokens, cost_usd, saved_usd,
-                                   duration_sec, ttft_sec, tool_sec, gap_sec,
-                                   cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                                   retry_count, decode_sec, thinking_sec, error_kind, error_summary
-                            FROM calls WHERE file_path = ?
-                            ORDER BY platform, call_id
-                            """,
-                            (res.file_path,),
-                        ).fetchall()
-                    ]
-                    if old_calls_cmp == new_calls_cmp:
-                        con.execute(
-                            "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ? WHERE file_path = ?",
-                            (res.mtime_ns, res.size_bytes, res.file_path),
-                        )
-                        return False
+            old_sess_by_pk: dict[tuple[str, str], tuple[Any, ...]] | None = None
+            old_calls_by_pk: dict[tuple[str, str], tuple[Any, ...]] | None = None
 
+            # Fast in-memory differential comparison for validated incremental tail appends
+            hints_map = getattr(self, "_active_tail_hints", None)
+            hint_st = hints_map.get(res.file_path) if isinstance(hints_map, dict) else None
+            if hint_st is not None and "_committed" in hint_st:
+                h_meta, h_sess_by_pk, h_calls_by_pk = hint_st["_committed"]
+                if old_meta == h_meta:
+                    db_cnt = int(
+                        con.execute(
+                            "SELECT COUNT(*) FROM calls WHERE file_path = ?",
+                            (res.file_path,),
+                        ).fetchone()[0]
+                    )
+                    if db_cnt == len(h_calls_by_pk):
+                        old_sess_by_pk = h_sess_by_pk
+                        old_calls_by_pk = h_calls_by_pk
+
+            if old_sess_by_pk is None or old_calls_by_pk is None:
+                old_sess_by_pk = {}
+                for r in con.execute(
+                    """
+                    SELECT platform, session_id, title, client, cwd, originator,
+                           updated_ts, extra_tag, parent_session_id, role_label
+                    FROM sessions WHERE file_path = ?
+                    """,
+                    (res.file_path,),
+                ).fetchall():
+                    t = tuple(r)
+                    old_sess_by_pk[(str(t[0]), str(t[1]))] = t
+                old_calls_by_pk = {}
+                for r in con.execute(
+                    """
+                    SELECT platform, session_id, call_id, ts,
+                           model_raw, model_display, model_sub, client,
+                           uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
+                           total_input, total_tokens, cost_usd, saved_usd,
+                           duration_sec, ttft_sec, tool_sec, gap_sec,
+                           cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
+                           retry_count, decode_sec, thinking_sec, error_kind, error_summary
+                    FROM calls WHERE file_path = ?
+                    """,
+                    (res.file_path,),
+                ).fetchall():
+                    t = tuple(r)
+                    old_calls_by_pk[(str(t[0]), str(t[2]))] = t
+
+            if old_meta == new_meta and old_sess_by_pk == sess_by_pk and old_calls_by_pk == call_cmp_by_pk:
+                con.execute(
+                    "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ? WHERE file_path = ?",
+                    (res.mtime_ns, res.size_bytes, res.file_path),
+                )
+                return False
+
+            # Apply minimal differential deletes & upserts (no full DELETE + re-INSERT of unchanged rows!)
+            del_call_pks = [pk for pk in old_calls_by_pk if pk not in call_cmp_by_pk]
+            if del_call_pks:
+                con.executemany(
+                    "DELETE FROM calls WHERE platform = ? AND call_id = ? AND file_path = ?",
+                    [(pk[0], pk[1], res.file_path) for pk in del_call_pks],
+                )
+            del_sess_pks = [pk for pk in old_sess_by_pk if pk not in sess_by_pk]
+            if del_sess_pks:
+                con.executemany(
+                    "DELETE FROM sessions WHERE platform = ? AND session_id = ? AND file_path = ?",
+                    [(pk[0], pk[1], res.file_path) for pk in del_sess_pks],
+                )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO indexed_files
+                (file_path, platform, mtime_ns, size_bytes, error_count, checkpoint_count, rate_limit_json, rate_limit_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    res.file_path,
+                    res.platform,
+                    res.mtime_ns,
+                    res.size_bytes,
+                    res.error_count,
+                    res.checkpoint_count,
+                    res.rate_limit_json,
+                    res.rate_limit_ts,
+                ),
+            )
+            for spk, sval in sess_by_pk.items():
+                if old_sess_by_pk.get(spk) != sval:
+                    s = sess_obj_by_pk[spk]
+                    con.execute(
+                        _INSERT_SESS_SQL,
+                        (
+                            s.platform,
+                            s.session_id,
+                            res.file_path,
+                            s.title,
+                            s.client,
+                            s.cwd,
+                            s.originator,
+                            s.updated_ts,
+                            s.extra_tag,
+                            s.parent_session_id,
+                            s.role_label,
+                        ),
+                    )
+            diff_call_rows = [
+                insert_call_by_pk[cpk]
+                for cpk, ccmp in call_cmp_by_pk.items()
+                if old_calls_by_pk.get(cpk) != ccmp
+            ]
+            if diff_call_rows:
+                con.executemany(_INSERT_CALL_SQL, diff_call_rows)
+            return True
+
+        # New file not yet in indexed_files
         con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
         con.execute("DELETE FROM sessions WHERE file_path = ?", (res.file_path,))
         con.execute(
@@ -2011,11 +2434,7 @@ class TelemetryStore:
         )
         for s in all_sessions:
             con.execute(
-                """
-                INSERT OR REPLACE INTO sessions
-                (platform, session_id, file_path, title, client, cwd, originator, updated_ts, extra_tag, parent_session_id, role_label)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                _INSERT_SESS_SQL,
                 (
                     s.platform,
                     s.session_id,
@@ -2031,30 +2450,9 @@ class TelemetryStore:
                 ),
             )
 
-        if insert_call_rows:
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO calls (
-                    platform, session_id, call_id, file_path, ts,
-                    model_raw, model_display, model_sub, client,
-                    uncached_input, cache_read, cache_write, output_tokens, reasoning_tokens,
-                    total_input, total_tokens, cost_usd, saved_usd,
-                    duration_sec, ttft_sec, tool_sec, gap_sec,
-                    cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                    retry_count, decode_sec, thinking_sec, error_kind, error_summary
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
-                )
-                """,
-                insert_call_rows,
-            )
-        if old_meta_row is None and res.file_path.startswith("codex-bridge:") and not new_calls_cmp and not new_sess_cmp:
+        if insert_call_by_pk:
+            con.executemany(_INSERT_CALL_SQL, list(insert_call_by_pk.values()))
+        if res.file_path.startswith("codex-bridge:") and not call_cmp_by_pk and not sess_by_pk:
             return False
         return True
 

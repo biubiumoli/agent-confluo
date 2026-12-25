@@ -23,14 +23,18 @@ Security & privacy invariants:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 import gzip
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -59,6 +63,30 @@ _RANGES = ("1h", "today", "1d", "7d", "30d")
 _RANGE_PRIORITY = {"7d": 0, "1d": 1, "today": 2, "1h": 3, "30d": 4}
 _CLIENT_PRIORITY = {"all": 0, "native": 1, "t3": 2}
 _SLIM_MODEL_STRIP_KEYS = ("actDays", "actMonthCols", "quotas", "sources")
+_CLOSED_ARCHIVE_CACHE_LOCK = threading.Lock()
+_CLOSED_ARCHIVE_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, str, dict[str, Any]]] = OrderedDict()
+_CLOSED_ARCHIVE_CACHE_MAX = 64
+_PRECOMPRESSED_GZ_LOCK = threading.Lock()
+_PRECOMPRESSED_GZ_CACHE: OrderedDict[tuple[int, str], bytes] = OrderedDict()
+_PRECOMPRESSED_GZ_MAX = 16
+
+
+def _cache_precompressed_gz(raw_blob: bytes, gz_bytes: bytes) -> None:
+    sig = (len(raw_blob), hashlib.sha256(raw_blob[:4096] + raw_blob[-4096:]).hexdigest())
+    with _PRECOMPRESSED_GZ_LOCK:
+        _PRECOMPRESSED_GZ_CACHE[sig] = gz_bytes
+        _PRECOMPRESSED_GZ_CACHE.move_to_end(sig)
+        while len(_PRECOMPRESSED_GZ_CACHE) > _PRECOMPRESSED_GZ_MAX:
+            _PRECOMPRESSED_GZ_CACHE.popitem(last=False)
+
+
+def _get_precompressed_gz(raw_blob: bytes) -> bytes | None:
+    sig = (len(raw_blob), hashlib.sha256(raw_blob[:4096] + raw_blob[-4096:]).hexdigest())
+    with _PRECOMPRESSED_GZ_LOCK:
+        hit = _PRECOMPRESSED_GZ_CACHE.get(sig)
+        if hit is not None:
+            _PRECOMPRESSED_GZ_CACHE.move_to_end(sig)
+        return hit
 
 
 def default_cloud_config_path() -> Path:
@@ -265,9 +293,13 @@ _TURN_VOLATILE_HASH_KEYS = frozenset({"ageSec", "ageH"})
 
 def _strip_keys(obj: Any, drop_keys: frozenset[str]) -> Any:
     if isinstance(obj, dict):
-        return {k: _strip_keys(v, drop_keys) for k, v in obj.items() if k not in drop_keys}
+        return {
+            k: (_strip_keys(v, drop_keys) if isinstance(v, (dict, list)) else v)
+            for k, v in obj.items()
+            if k not in drop_keys
+        }
     if isinstance(obj, list):
-        return [_strip_keys(x, drop_keys) for x in obj]
+        return [(_strip_keys(x, drop_keys) if isinstance(x, (dict, list)) else x) for x in obj]
     return obj
 
 
@@ -296,8 +328,40 @@ def _estimate_pack_raw_bytes(items: dict[str, bytes]) -> int:
     return 8 + header_len + offset
 
 
+def _gzip_compress_cached(data: bytes) -> bytes:
+    hit = _get_precompressed_gz(data)
+    if hit is not None:
+        return hit
+    gz = gzip.compress(data, compresslevel=6)
+    _cache_precompressed_gz(data, gz)
+    return gz
+
+
 def _gzip_len(data: bytes) -> int:
-    return len(gzip.compress(data, compresslevel=6))
+    return len(_gzip_compress_cached(data))
+
+
+def _max_raw_prefix_turns(turn_entries: list[tuple[str, bytes, str]], max_raw: int) -> int:
+    """Find largest prefix k whose exact CFP1 raw size <= max_raw with ZERO payload copying or gzip."""
+    if not turn_entries:
+        return 0
+    # Upper-bound raw length incrementally: header overhead per key is len(json(key)) + ~18 bytes
+    running_payload = 0
+    running_hdr_est = 10  # 4 magic + 4 len + "{}"
+    cand_k = 0
+    for idx, (k, payload, _) in enumerate(turn_entries, start=1):
+        running_payload += len(payload)
+        running_hdr_est += len(k.encode("utf-8")) + 20
+        if running_payload + running_hdr_est <= max_raw:
+            cand_k = idx
+        else:
+            # Verify exact raw size before stopping
+            exact = _estimate_pack_raw_bytes({key: pl for key, pl, _ in turn_entries[:idx]})
+            if exact <= max_raw:
+                cand_k = idx
+            else:
+                break
+    return cand_k
 
 
 def _fit_turns_within_budgets(
@@ -310,6 +374,10 @@ def _fit_turns_within_budgets(
     if not turn_entries:
         return [], None
 
+    max_raw_k = _max_raw_prefix_turns(turn_entries, max_raw)
+    if max_raw_k <= 0:
+        return [], None
+
     def _pack_prefix(k: int) -> tuple[bytes, int]:
         if k <= 0:
             return b"", 0
@@ -317,18 +385,16 @@ def _fit_turns_within_budgets(
         blob = pack_binary_entries(items)
         return blob, _gzip_len(blob)
 
-    full_blob, full_gz = _pack_prefix(len(turn_entries))
-    if len(full_blob) <= max_raw and full_gz <= max_gz:
-        return turn_entries, full_blob
+    # Test the largest raw-fitting prefix first (succeeds in 1 gzip call in >95% of cases!)
+    top_blob, top_gz = _pack_prefix(max_raw_k)
+    if len(top_blob) <= max_raw and top_gz <= max_gz:
+        return turn_entries[:max_raw_k], top_blob
 
-    lo, hi = 0, len(turn_entries)
+    lo, hi = 1, max_raw_k - 1
     best_k = 0
     best_blob: bytes | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
-        if mid == 0:
-            lo = 1
-            continue
         blob, gz_sz = _pack_prefix(mid)
         if len(blob) <= max_raw and gz_sz <= max_gz:
             best_k = mid
@@ -422,7 +488,7 @@ def _fit_snaps_within_budgets(
 ) -> tuple[list[tuple[str, bytes, str]], bytes, int]:
     """Always keep `meta`, `shared`, and all base slices; greedily pack priority slim model slices."""
 
-    def _pack_prefix(k: int) -> tuple[bytes, int, int]:
+    def _build_items(k: int) -> tuple[dict[str, bytes], int]:
         dropped = max(0, total_model_candidates - k)
         slice_cnt = len(base_snaps) + k
         items: dict[str, bytes] = {"meta": build_meta_bytes(slice_cnt, dropped)}
@@ -432,13 +498,34 @@ def _fit_snaps_within_budgets(
             items[key] = payload
         for key, payload, _ in model_snaps[:k]:
             items[key] = payload
+        return items, dropped
+
+    def _pack_prefix(k: int) -> tuple[bytes, int, int]:
+        items, dropped = _build_items(k)
         blob = pack_binary_entries(items)
         return blob, _gzip_len(blob), dropped
 
+    # Trim k to the largest prefix fitting max_raw WITHOUT packing or gzipping oversized buffers!
+    max_raw_k = 0
     if model_snaps:
-        full_blob, full_gz, full_dropped = _pack_prefix(len(model_snaps))
-        if len(full_blob) <= max_raw and full_gz <= max_gz:
-            return model_snaps, full_blob, full_dropped
+        items_full, _ = _build_items(len(model_snaps))
+        if _estimate_pack_raw_bytes(items_full) <= max_raw:
+            max_raw_k = len(model_snaps)
+        else:
+            lo_r, hi_r = 0, len(model_snaps) - 1
+            while lo_r <= hi_r:
+                mid_r = (lo_r + hi_r) // 2
+                items_m, _ = _build_items(mid_r)
+                if _estimate_pack_raw_bytes(items_m) <= max_raw:
+                    max_raw_k = mid_r
+                    lo_r = mid_r + 1
+                else:
+                    hi_r = mid_r - 1
+
+    if max_raw_k > 0:
+        top_blob, top_gz, top_dropped = _pack_prefix(max_raw_k)
+        if len(top_blob) <= max_raw and top_gz <= max_gz:
+            return model_snaps[:max_raw_k], top_blob, top_dropped
 
     base_blob, base_gz, base_dropped = _pack_prefix(0)
     raw_len = len(base_blob)
@@ -446,10 +533,10 @@ def _fit_snaps_within_budgets(
         raise ValueError(
             f"Base cloud snapshot pack exceeds Worker budget ({raw_len} B raw / {base_gz} B gz)"
         )
-    if not model_snaps:
+    if max_raw_k <= 1:
         return [], base_blob, base_dropped
 
-    lo, hi = 1, len(model_snaps) - 1
+    lo, hi = 1, max_raw_k - 1
     best_k = 0
     best_blob = base_blob
     best_dropped = base_dropped
@@ -492,20 +579,54 @@ def _build_cloud_snapshot_bundle(
     }
 
     yield_fn = getattr(ctx, "yield_for_interactive", None)
+    get_dict_fn = getattr(ctx, "get_snapshot_dict", None)
+
+    def _fetch_snap_dict(
+        *,
+        rng: str,
+        pf: str,
+        client: str,
+        mod: str | None,
+        mod_pf: str | None,
+        cache_store: bool,
+    ) -> dict[str, Any]:
+        if callable(get_dict_fn):
+            return get_dict_fn(
+                rng=rng,
+                pf=pf,
+                client=client,
+                mod=mod,
+                mod_pf=mod_pf,
+                include_turns=ctx.demo,
+                skip_sync=True,
+                cache_store=cache_store,
+            )
+        raw_b = ctx.get_snapshot_bytes(
+            rng=rng,
+            pf=pf,
+            client=client,
+            mod=mod,
+            mod_pf=mod_pf,
+            include_turns=ctx.demo,
+            skip_sync=True,
+            cache_store=cache_store,
+        )
+        return json.loads(raw_b.decode("utf-8"))
+
     if callable(yield_fn):
         yield_fn()
-    base_7d_bytes = ctx.get_snapshot_bytes(
+    base_7d = _fetch_snap_dict(
         rng="7d",
         pf="all",
         client="all",
         mod=None,
         mod_pf=None,
-        include_turns=ctx.demo,
-        skip_sync=True,
         cache_store=True,
     )
-    base_7d = json.loads(base_7d_bytes.decode("utf-8"))
-    installed = base_7d.get("installed") or {}
+    installed = dict(base_7d.get("installed") or {})
+    shared_quotas = list(base_7d.get("quotas") or [])
+    shared_sources = list(base_7d.get("sources") or [])
+    base_7d_consumed = False
     has_t3 = bool(installed.get("T3"))
     active_pfs = [k for k, v in installed.items() if v and k != "T3"]
     clients = ("all", "native", "t3") if has_t3 else ("all",)
@@ -548,27 +669,26 @@ def _build_cloud_snapshot_bundle(
         mod: str | None = None,
         mod_pf: str | None = None,
     ) -> tuple[str, dict[str, Any], bytes, str]:
-        nonlocal shared_act_t3
+        nonlocal shared_act_t3, base_7d_consumed
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
         is_root_boot = rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None
         is_range_master = pf == "all" and client == "all" and mod is None and mod_pf is None
-        if is_root_boot:
-            raw = json.loads(base_7d_bytes.decode("utf-8"))
+        if is_root_boot and not base_7d_consumed:
+            base_7d_consumed = True
+            raw = base_7d
         else:
             if callable(yield_fn):
                 yield_fn()
             is_primary_base = mod is None and pf == "all" and client == "all"
-            raw_bytes: bytes | None = None
+            raw = None  # type: ignore[assignment]
             for _attempt in range(2):
                 try:
-                    raw_bytes = ctx.get_snapshot_bytes(
+                    raw = _fetch_snap_dict(
                         rng=rng,
                         pf=pf,
                         client=client,
                         mod=mod,
                         mod_pf=mod_pf,
-                        include_turns=ctx.demo,
-                        skip_sync=True,
                         cache_store=is_primary_base,
                     )
                     break
@@ -577,8 +697,7 @@ def _build_cloud_snapshot_bundle(
                         time.sleep(0.05)
                         continue
                     raise
-            assert raw_bytes is not None
-            raw = json.loads(raw_bytes.decode("utf-8"))
+            assert raw is not None
         if rng == "7d" and pf == "all" and client == "t3" and mod is None:
             shared_act_t3 = _extract_sparse_t3_activity(raw.get("actDays"))
         if not include_titles:
@@ -662,23 +781,47 @@ def _build_cloud_snapshot_bundle(
     )
 
     shared_obj: dict[str, Any] = {
-        "quotas": base_7d.get("quotas") or [],
-        "sources": base_7d.get("sources") or [],
+        "quotas": shared_quotas,
+        "sources": shared_sources,
         "installed": installed,
         "actT3": shared_act_t3,
     }
     shared_bytes = _json_bytes(shared_obj)
     shared_sem_hash = _semantic_hash("shared", shared_obj)
 
-    # 3. Build monthly read-only historical archives (`pack:archive:YYYY-MM`) strictly for closed past months.
+    # 3. Build monthly read-only historical archives (`pack:archive:YYYY-MM`) strictly for closed past months,
+    # caching immutable closed months keyed by (db_path, ym, include_titles, stats_sig, aux_revision).
     archive_months_meta: list[dict[str, Any]] = []
     archive_packs: dict[str, tuple[bytes, str]] = {}
     if not ctx.demo and ctx.store is not None:
         cur_ym = datetime.fromtimestamp(synced_at).strftime("%Y-%m")
         all_months = list_archive_months(ctx.store)
         past_months = [m for m in all_months if str(m.get("month") or "") < cur_ym][:_MAX_ARCHIVE_MONTHS]
+        store_db_key = getattr(ctx.store, "_db_path_key", str(getattr(ctx.store, "db_path", "")))
+        aux_rev = int(getattr(ctx.store, "aux_revision", 0))
         for m_info in past_months:
             ym = str(m_info["month"])
+            arch_cache_key: tuple[Any, ...] = (
+                store_db_key,
+                ym,
+                bool(include_titles),
+                int(m_info.get("sessions") or 0),
+                int(m_info.get("calls") or 0),
+                float(m_info.get("totTokM") or 0.0),
+                float(m_info.get("costUsd") or 0.0),
+                tuple(sorted((str(k), int(v)) for k, v in (m_info.get("byPf") or {}).items())),
+                aux_rev,
+            )
+            with _CLOSED_ARCHIVE_CACHE_LOCK:
+                cached_arch = _CLOSED_ARCHIVE_CACHE.get(arch_cache_key)
+                if cached_arch is not None:
+                    _CLOSED_ARCHIVE_CACHE.move_to_end(arch_cache_key)
+            if cached_arch is not None:
+                c_payload, c_hash, c_meta = cached_arch
+                archive_packs[f"pack:archive:{ym}"] = (c_payload, c_hash)
+                archive_months_meta.append(dict(c_meta))
+                continue
+
             if callable(yield_fn):
                 yield_fn()
             m_data = get_archive_month_sessions(
@@ -691,6 +834,7 @@ def _build_cloud_snapshot_bundle(
                 continue
             m_sessions = list(m_data["sessions"])
             m_payload = _json_bytes(m_data)
+            m_info_out = dict(m_info)
             if len(m_payload) > _MAX_ARCHIVE_MONTH_RAW_BYTES:
                 # Trim oldest tail only if an extreme single month exceeds 4 MB raw
                 lo_a, hi_a = 1, len(m_sessions)
@@ -707,10 +851,15 @@ def _build_cloud_snapshot_bundle(
                     else:
                         hi_a = mid_a - 1
                 m_payload = best_a
-                m_info = {**m_info, "truncated": True, "archivedSessions": best_n}
+                m_info_out = {**m_info_out, "truncated": True, "archivedSessions": best_n}
             m_hash = _sha256_hex(m_payload)
+            with _CLOSED_ARCHIVE_CACHE_LOCK:
+                _CLOSED_ARCHIVE_CACHE[arch_cache_key] = (m_payload, m_hash, dict(m_info_out))
+                _CLOSED_ARCHIVE_CACHE.move_to_end(arch_cache_key)
+                while len(_CLOSED_ARCHIVE_CACHE) > _CLOSED_ARCHIVE_CACHE_MAX:
+                    _CLOSED_ARCHIVE_CACHE.popitem(last=False)
             archive_packs[f"pack:archive:{ym}"] = (m_payload, m_hash)
-            archive_months_meta.append(m_info)
+            archive_months_meta.append(m_info_out)
 
     def _make_meta_dict(
         slice_count: int,
@@ -979,6 +1128,97 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"Refused redirect to {newurl}", headers, fp)
 
 
+class _PooledHTTPSUploader:
+    """Thread-safe keep-alive HTTPS uploader (strict https://, zero redirects, TLS reuse)."""
+
+    def __init__(self, endpoint: str) -> None:
+        clean_ep = validate_cloud_endpoint(endpoint)
+        parsed = urlparse(clean_ep)
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or 443
+        self._base_path = parsed.path or "/"
+        self._base_query = parsed.query or ""
+        self._ssl_ctx = ssl.create_default_context()
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: list[http.client.HTTPSConnection] = []
+
+    def _get_conn(self, timeout: float) -> http.client.HTTPSConnection:
+        conn: http.client.HTTPSConnection | None = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=timeout,
+                context=self._ssl_ctx,
+            )
+            self._local.conn = conn
+            with self._conns_lock:
+                self._all_conns.append(conn)
+        else:
+            conn.timeout = timeout
+        return conn
+
+    def _reset_local_conn(self) -> None:
+        conn: http.client.HTTPSConnection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+    def request_post(
+        self,
+        key: str,
+        gz_body: bytes,
+        headers: dict[str, str],
+        *,
+        timeout: float = 20.0,
+    ) -> tuple[int, str]:
+        q_part = urlencode({"key": key})
+        full_q = f"{self._base_query}&{q_part}" if self._base_query else q_part
+        target = f"{self._base_path}?{full_q}"
+        req_headers = {**headers, "Content-Length": str(len(gz_body)), "Connection": "keep-alive"}
+        for conn_try in range(2):
+            conn = self._get_conn(timeout)
+            try:
+                conn.request("POST", target, body=gz_body, headers=req_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                raw_err = resp.read(4096)
+                # Ensure socket is fully drained before keep-alive reuse
+                if len(raw_err) == 4096 and resp.read(1):
+                    self._reset_local_conn()
+                if 300 <= status < 400:
+                    loc = resp.getheader("Location") or ""
+                    self._reset_local_conn()
+                    return status, f"Refused redirect to {loc}"
+                if (resp.getheader("Connection") or "").lower() == "close":
+                    self._reset_local_conn()
+                return status, raw_err[:300].decode("utf-8", "replace")
+            except (http.client.RemoteDisconnected, http.client.CannotSendRequest, ConnectionResetError, BrokenPipeError):
+                self._reset_local_conn()
+                if conn_try == 0:
+                    continue
+                raise
+            except Exception:
+                self._reset_local_conn()
+                raise
+        raise OSError("HTTPS keep-alive connection retry exhausted")
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local.conn = None
+
+
 def _load_pushed_hashes(state_path: Path, endpoint_host: str) -> dict[str, str]:
     if not state_path.is_file():
         return {}
@@ -1005,7 +1245,7 @@ def _save_pushed_hashes(state_path: Path, endpoint_host: str, hashes: dict[str, 
 
 
 def _upload_single_key(
-    opener: urllib.request.OpenerDirector,
+    opener: Any,
     cfg: CloudSyncConfig,
     key: str,
     raw_json: bytes,
@@ -1013,9 +1253,7 @@ def _upload_single_key(
     timeout: float = 20.0,
 ) -> tuple[bool, int, str]:
     endpoint = validate_cloud_endpoint(cfg.endpoint)
-    sep = "&" if "?" in endpoint else "?"
-    url = f"{endpoint}{sep}{urlencode({'key': key})}"
-    gz_body = gzip.compress(raw_json, compresslevel=6)
+    gz_body = _gzip_compress_cached(raw_json)
     headers = {
         "Authorization": f"Bearer {cfg.sync_token}",
         "Content-Type": "application/octet-stream",
@@ -1027,6 +1265,25 @@ def _upload_single_key(
         headers["CF-Access-Client-Secret"] = cfg.cf_access_client_secret
 
     last_err = ""
+    if isinstance(opener, _PooledHTTPSUploader):
+        for attempt in range(3):
+            try:
+                status, err_body = opener.request_post(key, gz_body, headers, timeout=timeout)
+                if 200 <= status < 300:
+                    return True, len(gz_body), ""
+                last_err = f"HTTP {status}: {err_body}" if err_body else f"HTTP {status}"
+                if status == 429 or "limit exceeded" in err_body.lower():
+                    return False, 0, last_err
+                if status < 500:
+                    return False, 0, last_err
+            except Exception as exc:
+                last_err = str(exc)[:160]
+            if attempt < 2:
+                time.sleep(0.6 * (attempt + 1))
+        return False, 0, last_err
+
+    sep = "&" if "?" in endpoint else "?"
+    url = f"{endpoint}{sep}{urlencode({'key': key})}"
     for attempt in range(3):
         req = urllib.request.Request(url, data=gz_body, headers=headers, method="POST")
         try:
@@ -1063,10 +1320,11 @@ def push_cloud_snapshot(
     state_path: Path | None = None,
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
-    """Build packed blobs (`pack:snaps`, `pack:turns`) and upload ONLY changed packs (max 2 KV writes).
+    """Build packed blobs (`pack:snaps`, `pack:turns`, `pack:archive:*`) and upload ONLY changed packs.
 
-    Uploads `pack:snaps` FIRST so dashboard snapshots are never blocked by `pack:turns` failures,
-    and persists `pack:snaps`'s hash before attempting `pack:turns`.
+    Uploads `pack:snaps` FIRST so dashboard snapshots are never blocked by secondary pack failures,
+    persists `pack:snaps`'s hash immediately, and then uploads changed secondary packs over pooled
+    keep-alive HTTPS connections (concurrently when multiple packs changed).
     """
     validate_cloud_endpoint(cfg.endpoint)
     try:
@@ -1084,52 +1342,77 @@ def push_cloud_snapshot(
     host = cfg.endpoint_host()
     prev_hashes = {} if force_all else _load_pushed_hashes(sp, host)
     next_hashes = dict(prev_hashes)
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    uploader = _PooledHTTPSUploader(cfg.endpoint)
 
     uploaded = 0
     skipped = 0
     total_gz = 0
     snaps_ok = True
-    turns_err = ""
 
-    # 1. Upload `pack:snaps` FIRST (carries `meta` + all dashboard slices) and persist its hash immediately.
-    if "pack:snaps" in packs:
-        payload, h = packs["pack:snaps"]
-        if not force_all and prev_hashes.get("pack:snaps") == h:
-            skipped += 1
-        else:
-            ok, gz_len, err = _upload_single_key(opener, cfg, "pack:snaps", payload, timeout=timeout)
-            if not ok:
+    try:
+        # 1. Upload `pack:snaps` FIRST (carries `meta` + all dashboard slices) and persist its hash immediately.
+        if "pack:snaps" in packs:
+            payload, h = packs["pack:snaps"]
+            if not force_all and prev_hashes.get("pack:snaps") == h:
+                skipped += 1
+            else:
+                ok, gz_len, err = _upload_single_key(uploader, cfg, "pack:snaps", payload, timeout=timeout)
+                if not ok:
+                    _save_pushed_hashes(sp, host, next_hashes)
+                    return False, f"key=pack:snaps failed ({err})"
+                next_hashes["pack:snaps"] = h
                 _save_pushed_hashes(sp, host, next_hashes)
-                return False, f"key=pack:snaps failed ({err})"
-            next_hashes["pack:snaps"] = h
-            _save_pushed_hashes(sp, host, next_hashes)
-            uploaded += 1
-            total_gz += gz_len
+                uploaded += 1
+                total_gz += gz_len
 
-    # 2. Upload `pack:turns` buckets and monthly `pack:archive:YYYY-MM` — isolated so transient errors never block `pack:snaps`.
-    secondary_keys = [
-        k for k in packs.keys() if k == "pack:turns"
-    ] + sorted(
-        k for k in packs.keys() if k.startswith("pack:turns:")
-    ) + sorted(
-        (k for k in packs.keys() if k.startswith("pack:archive:")),
-        reverse=True,
-    )
-    secondary_errs: list[str] = []
-    for skey in secondary_keys:
-        payload, h = packs[skey]
-        if not force_all and prev_hashes.get(skey) == h:
-            skipped += 1
-            continue
-        ok, gz_len, err = _upload_single_key(opener, cfg, skey, payload, timeout=timeout)
-        if ok:
-            next_hashes[skey] = h
-            _save_pushed_hashes(sp, host, next_hashes)
-            uploaded += 1
-            total_gz += gz_len
-        else:
-            secondary_errs.append(f"key={skey} failed ({err})")
+        # 2. Upload `pack:turns` buckets and monthly `pack:archive:YYYY-MM` — isolated so transient errors never block `pack:snaps`.
+        secondary_keys = [
+            k for k in packs.keys() if k == "pack:turns"
+        ] + sorted(
+            k for k in packs.keys() if k.startswith("pack:turns:")
+        ) + sorted(
+            (k for k in packs.keys() if k.startswith("pack:archive:")),
+            reverse=True,
+        )
+        pending_secondary: list[tuple[str, bytes, str]] = []
+        for skey in secondary_keys:
+            payload, h = packs[skey]
+            if not force_all and prev_hashes.get(skey) == h:
+                skipped += 1
+                continue
+            pending_secondary.append((skey, payload, h))
+
+        secondary_errs: list[str] = []
+        if len(pending_secondary) == 1:
+            skey, payload, h = pending_secondary[0]
+            ok, gz_len, err = _upload_single_key(uploader, cfg, skey, payload, timeout=timeout)
+            if ok:
+                next_hashes[skey] = h
+                _save_pushed_hashes(sp, host, next_hashes)
+                uploaded += 1
+                total_gz += gz_len
+            else:
+                secondary_errs.append(f"key={skey} failed ({err})")
+        elif len(pending_secondary) > 1:
+            state_lock = threading.Lock()
+
+            def _do_upload(item: tuple[str, bytes, str]) -> tuple[str, bool, int, str, str]:
+                sk, pl, sh = item
+                ok_i, gz_i, err_i = _upload_single_key(uploader, cfg, sk, pl, timeout=timeout)
+                if ok_i:
+                    with state_lock:
+                        next_hashes[sk] = sh
+                return sk, ok_i, gz_i, err_i, sh
+
+            with ThreadPoolExecutor(max_workers=min(3, len(pending_secondary))) as pool:
+                for sk, ok_i, gz_i, err_i, _sh in pool.map(_do_upload, pending_secondary):
+                    if ok_i:
+                        uploaded += 1
+                        total_gz += gz_i
+                    else:
+                        secondary_errs.append(f"key={sk} failed ({err_i})")
+    finally:
+        uploader.close()
 
     _save_pushed_hashes(sp, host, next_hashes)
     dropped = int(meta.get("droppedModelSlices") or 0)

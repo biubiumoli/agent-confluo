@@ -1114,24 +1114,31 @@ def _build_quotas(
 
 
 def _build_session_gap_bins(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Compute per-session 9-bucket turn-interval vs cache-hit curve up to >1h (excluding compactions)."""
-    out = []
-    for bname, lo, hi in GAP_BUCKETS:
-        grows = [
-            r
-            for r in rows
-            if int(r["turn_index"]) > 1
-            and not int(r.get("is_compaction") or 0)
-            and lo <= float(r["gap_sec"]) < hi
-            and int(r["total_input"]) > 0
-        ]
-        if grows:
-            gin = sum(int(r["total_input"]) for r in grows)
-            gcr = sum(int(r["cache_read"]) for r in grows)
-            val = round((gcr / gin) * 100.0, 1) if gin > 0 else None
-        else:
-            val = None
-        out.append({"b": bname, "val": val, "n": len(grows)})
+    """Single-pass 9-bucket turn-interval vs cache-hit curve up to >1h (excluding compactions)."""
+    n_b = len(GAP_BUCKETS)
+    acc = [[0, 0, 0] for _ in range(n_b)]  # [cnt, gin, gcr]
+    hi_bounds = [hi for _, _, hi in GAP_BUCKETS]
+    _br = bisect_right
+    for r in rows:
+        if int(r["turn_index"]) <= 1 or int(r.get("is_compaction") or 0):
+            continue
+        in_t = int(r["total_input"])
+        if in_t <= 0:
+            continue
+        gs = float(r["gap_sec"])
+        gi = _br(hi_bounds, gs)
+        if 0 <= gi < n_b:
+            _, lo_b, hi_b = GAP_BUCKETS[gi]
+            if lo_b <= gs < hi_b:
+                cell = acc[gi]
+                cell[0] += 1
+                cell[1] += in_t
+                cell[2] += int(r["cache_read"])
+    out: list[dict[str, Any]] = []
+    for gi, (bname, _, _) in enumerate(GAP_BUCKETS):
+        cnt, gin, gcr = acc[gi]
+        val = round((gcr / gin) * 100.0, 1) if (cnt > 0 and gin > 0) else None
+        out.append({"b": bname, "val": val, "n": cnt})
     return out
 
 
@@ -1674,12 +1681,19 @@ def get_session_all_turns(
             (platform, session_id),
         ).fetchall()
         rows = [dict(r) for r in rows_raw]
-        models_in_sess = {str(r["model_display"]) for r in rows}
+        rows_by_mod: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        needs_fit_mods: set[str] = set()
+        for r in rows:
+            md = str(r["model_display"])
+            rows_by_mod[md].append(r)
+            # Only fit/query 30d fallback for models that actually have calls lacking native TTFT/decode timing
+            if not r.get("has_native_timing") and r.get("ttft_sec") is None and r.get("decode_sec") is None:
+                needs_fit_mods.add(md)
         ref_end_ts = float(rows[-1]["ts"]) + 60.0 if rows else now
         cut30 = ref_end_ts - 30 * 86400
         fit_bucket = int(ref_end_ts // 300)
-        for md in models_in_sess:
-            m_sess_rows = [r for r in rows if r["model_display"] == md]
+        for md in needs_fit_mods:
+            m_sess_rows = rows_by_mod[md]
             mfit = estimate_ttft_otps(m_sess_rows)
             if mfit is None:
                 fk = (platform, md, fit_bucket)
@@ -1691,19 +1705,28 @@ def get_session_all_turns(
                         mfit = cached_mfit
                         hit = True
                 if not hit:
-                    ref_raw = con.execute(
-                        "SELECT ts, output_tokens, duration_sec FROM calls "
-                        "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
-                        "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
-                        "ORDER BY ts ASC",
-                        (platform, md, cut30, ref_end_ts),
-                    ).fetchall()
-                    ref_list = [dict(x) for x in ref_raw]
+                    prev_rf = con.row_factory
+                    con.row_factory = None
+                    try:
+                        ref_raw = con.execute(
+                            "SELECT ts, output_tokens, duration_sec FROM calls "
+                            "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
+                            "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
+                            "ORDER BY ts ASC",
+                            (platform, md, cut30, ref_end_ts),
+                        ).fetchall()
+                    finally:
+                        con.row_factory = prev_rf
+                    ref_ts: list[float] = []
+                    ref_pts: list[tuple[int, float]] = []
+                    for r_ts, o_x, d_x in ref_raw:
+                        if d_x is not None and 1.0 <= d_x <= 180.0 and o_x >= 20 and (o_x / d_x) <= 800.0:
+                            ref_ts.append(float(r_ts))
+                            ref_pts.append((int(o_x), float(d_x)))
                     # Dynamic recency cascade relative to session end: 24h -> 7d -> 30d
                     for horizon_sec, h_lbl in ((86400.0, "24h"), (7 * 86400.0, "7d"), (30 * 86400.0, "30d")):
-                        h_cut = ref_end_ts - horizon_sec
-                        sub = [x for x in ref_list if float(x["ts"]) >= h_cut]
-                        cand = estimate_ttft_otps(sub)
+                        lo_h = bisect_left(ref_ts, ref_end_ts - horizon_sec)
+                        cand = _estimate_ttft_otps_pts(ref_pts[lo_h:])
                         if cand is not None:
                             cand["horizon"] = h_lbl
                             mfit = cand
@@ -1994,8 +2017,10 @@ def _compute_rollup_otps_from_bm(
     return otps_val, is_est
 
 
-def _compute_bucket_otps_t(
-    brows: list[tuple[Any, ...]],
+def _compute_bucket_otps_from_bm(
+    bm: dict[tuple[str, str], list[Any]],
+    tot_e2e_tok: int,
+    tot_e2e_dur: float,
     fit_map: dict[tuple[str, str], dict[str, Any] | None],
     *,
     allow_local_fit: bool = True,
@@ -2008,41 +2033,13 @@ def _compute_bucket_otps_t(
     neighbor_pts_by_key: dict[tuple[str, str], list[tuple[int, float]]] | None = None,
     fallback_fit_keys: set[tuple[str, str]] | None = None,
 ) -> tuple[float | None, bool]:
-    """Fast tuple-row bucket OTPS with quantized rolling windows and cross-series local-fit memoization."""
-    if not brows:
-        return None, False
-    # key -> [nat_tok, nat_dec, non_nat_tok, non_nat_rows_or_none, non_nat_cnt]
-    bm: dict[tuple[str, str], list[Any]] = {}
-    tot_e2e_tok = 0
-    tot_e2e_dur = 0.0
-    check_lfm = allow_local_fit and local_fit_memo is not None and bucket_id is not None
-    bm_get = bm.get
-    for r in brows:
-        d = r[_I_MEAS_DUR]
-        if d <= 0.0:
-            continue
-        to = r[_I_TOT_OUT]
-        tot_e2e_tok += to
-        tot_e2e_dur += d
-        key = (r[_I_PF], r[_I_MODEL])
-        slot = bm_get(key)
-        if slot is None:
-            need_rows = allow_local_fit and (not check_lfm or (key, bucket_id) not in local_fit_memo)  # type: ignore[operator]
-            slot = [0, 0.0, 0, [] if need_rows else None, 0]
-            bm[key] = slot
-        rd = r[_I_RAW_DEC]
-        if rd is not None and rd > 0.0:
-            slot[0] += to
-            slot[1] += rd
-        elif not r[_I_NATIVE]:
-            slot[2] += to
-            slot[4] += 1
-            nn = slot[3]
-            if nn is not None:
-                nn.append(r)
+    """Compute bucket OTPS directly from pre-accumulated `(pf, model) -> slot` stats (zero row rescanning).
+
+    Each slot layout: `[nat_tok, nat_dec, non_nat_tok, non_nat_fit_pts_or_none, non_nat_cnt, ...]`
+    """
     if not bm:
         return None, False
-
+    check_lfm = allow_local_fit and local_fit_memo is not None and bucket_id is not None
     tot_tok = 0.0
     tot_dec = 0.0
     est_tok = 0.0
@@ -2063,7 +2060,7 @@ def _compute_bucket_otps_t(
                 tot_dec += m_tok / float(wfit["otps"])
             continue
 
-        non_nat = slot[3]
+        non_nat_pts = slot[3]
         nn_cnt = slot[4]
         bfit: dict[str, Any] | None = None
         if nn_cnt >= 20:
@@ -2071,11 +2068,11 @@ def _compute_bucket_otps_t(
                 lkey = (key, bucket_id)
                 if lkey in local_fit_memo:  # type: ignore[operator]
                     bfit = local_fit_memo[lkey]  # type: ignore[index]
-                elif non_nat is not None:
-                    bfit = _estimate_ttft_otps_pts(_extract_fit_pts_t(non_nat))
+                elif non_nat_pts is not None:
+                    bfit = _estimate_ttft_otps_pts(non_nat_pts)
                     local_fit_memo[lkey] = bfit  # type: ignore[index]
-            elif non_nat is not None:
-                bfit = _estimate_ttft_otps_pts(_extract_fit_pts_t(non_nat))
+            elif non_nat_pts is not None:
+                bfit = _estimate_ttft_otps_pts(non_nat_pts)
         if bfit is not None:
             tot_tok += m_tok
             est_tok += m_tok
@@ -2110,6 +2107,71 @@ def _compute_bucket_otps_t(
             otps_val = e2e_val
     is_est = est_tok > 0.0 and (tot_tok <= 0.0 or (est_tok / tot_tok) >= 0.10)
     return otps_val, is_est
+
+
+def _compute_bucket_otps_t(
+    brows: list[tuple[Any, ...]],
+    fit_map: dict[tuple[str, str], dict[str, Any] | None],
+    *,
+    allow_local_fit: bool = True,
+    rolling_pool: dict[tuple[str, str], tuple[list[float], list[tuple[int, float]]]] | None = None,
+    center_ts: float | None = None,
+    half_window_sec: float = 0.0,
+    rolling_memo: dict[tuple[tuple[str, str], int, int], dict[str, Any] | None] | None = None,
+    local_fit_memo: dict[tuple[tuple[str, str], int], dict[str, Any] | None] | None = None,
+    bucket_id: int | None = None,
+    neighbor_pts_by_key: dict[tuple[str, str], list[tuple[int, float]]] | None = None,
+    fallback_fit_keys: set[tuple[str, str]] | None = None,
+) -> tuple[float | None, bool]:
+    """Fast tuple-row bucket OTPS with quantized rolling windows and cross-series local-fit memoization."""
+    if not brows:
+        return None, False
+    bm: dict[tuple[str, str], list[Any]] = {}
+    tot_e2e_tok = 0
+    tot_e2e_dur = 0.0
+    check_lfm = allow_local_fit and local_fit_memo is not None and bucket_id is not None
+    bm_get = bm.get
+    for r in brows:
+        d = r[_I_MEAS_DUR]
+        if d <= 0.0:
+            continue
+        to = r[_I_TOT_OUT]
+        tot_e2e_tok += to
+        tot_e2e_dur += d
+        key = (r[_I_PF], r[_I_MODEL])
+        slot = bm_get(key)
+        if slot is None:
+            need_pts = allow_local_fit and (not check_lfm or (key, bucket_id) not in local_fit_memo)  # type: ignore[operator]
+            slot = [0, 0.0, 0, [] if need_pts else None, 0]
+            bm[key] = slot
+        rd = r[_I_RAW_DEC]
+        if rd is not None and rd > 0.0:
+            slot[0] += to
+            slot[1] += rd
+        elif not r[_I_NATIVE]:
+            slot[2] += to
+            slot[4] += 1
+            pts = slot[3]
+            if pts is not None and not r[_I_IS_RETRY_EFF]:
+                raw_d = r[_I_DUR]
+                ot_v = r[_I_OUT]
+                if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot_v >= 20 and (ot_v / raw_d) <= 800.0:
+                    pts.append((ot_v, float(raw_d)))
+    return _compute_bucket_otps_from_bm(
+        bm,
+        tot_e2e_tok,
+        tot_e2e_dur,
+        fit_map,
+        allow_local_fit=allow_local_fit,
+        rolling_pool=rolling_pool,
+        center_ts=center_ts,
+        half_window_sec=half_window_sec,
+        rolling_memo=rolling_memo,
+        local_fit_memo=local_fit_memo,
+        bucket_id=bucket_id,
+        neighbor_pts_by_key=neighbor_pts_by_key,
+        fallback_fit_keys=fallback_fit_keys,
+    )
 
 
 def _compute_group_metrics_t(
@@ -2424,6 +2486,422 @@ def _compute_group_metrics_t(
             "cacheSpeedup": cache_speedup,
         },
     }
+
+
+def _accumulate_model_group_t(
+    rows: list[tuple[Any, ...]],
+    *,
+    model_key: tuple[str, str],
+    root_sid_map: dict[tuple[str, str], str],
+    has_parents: bool = True,
+    collect_sub: bool = False,
+    collect_t3: bool = False,
+    collect_err_break: bool = False,
+) -> dict[str, Any]:
+    """Single-pass per-model raw accumulator mergeable upward into harnesses & KPI (eliminates 3x scans)."""
+    n = len(rows)
+    mpf = model_key[0]
+    tot_tok = 0
+    in_tot = 0
+    uncached = 0
+    c_read = 0
+    c_write = 0
+    out_tot = 0
+    reas_tot = 0
+    cost_sum = 0.0
+    saved_sum = 0.0
+    retry_cnt = 0
+    compaction_cnt = 0
+    warm_in = 0
+    warm_cr = 0
+    vis_tok_sum = 0
+    e2e_tok_sum = 0
+    dur_sum = 0.0
+    raw_tok_sum = 0
+    raw_dur_sum = 0.0
+    has_non_native = False
+    t3_out_tok = 0
+    t3_cost = 0.0
+
+    min_acc: dict[int, list[int]] = {}
+    min_acc_get = min_acc.get
+    durs: list[float] = []
+    ttfts: list[float] = []
+    hi_durs: list[float] = []
+    lo_durs: list[float] = []
+    hi_ttfts: list[float] = []
+    lo_ttfts: list[float] = []
+    single_bm = [0, 0.0, 0]
+    root_sids_str: set[str] = set()
+    sub_counts: dict[str, int] = defaultdict(int)
+    err_acc: dict[str, list[Any]] = {}
+
+    durs_append = durs.append
+    ttfts_append = ttfts.append
+    rsm_get = root_sid_map.get if has_parents else None
+    rs_str_add = root_sids_str.add
+
+    for r in rows:
+        ti = r[_I_TIN]
+        cr = r[_I_CR]
+        ttok = r[_I_TTOK]
+        ot = r[_I_OUT]
+        cost_v = r[_I_COST]
+        tot_tok += ttok
+        in_tot += ti
+        uncached += r[_I_UNC]
+        c_read += cr
+        c_write += r[_I_CW]
+        out_tot += ot
+        reas_tot += r[_I_REAS]
+        cost_sum += cost_v
+        saved_sum += r[_I_SAVED]
+        if r[_I_IS_RETRY_EFF]:
+            retry_cnt += 1
+            if collect_err_break:
+                ek = r[_I_ERR_KIND]
+                es = r[_I_ERR_SUM]
+                if not ek:
+                    is_ret_only = (r[_I_RETRY] or int(r[_I_RCNT] or 0) > 0) and not r[_I_ERR]
+                    ek = "retry_recovered" if is_ret_only else "other_error"
+                eb_slot = err_acc.get(ek)
+                if eb_slot is None:
+                    err_acc[ek] = [1, es]
+                else:
+                    eb_slot[0] += 1
+                    if not eb_slot[1] and es:
+                        eb_slot[1] = es
+        if r[_I_COMP]:
+            compaction_cnt += 1
+        elif r[_I_TIDX] > 1:
+            warm_in += ti
+            warm_cr += cr
+
+        sid_v = r[_I_SID]
+        rs_str_add(rsm_get((mpf, sid_v), sid_v) if rsm_get is not None else sid_v)
+
+        if collect_sub:
+            sub_counts[r[_I_MSUB] or "std"] += 1
+        if collect_t3 and r[_I_CLIENT] == "t3":
+            t3_out_tok += ot
+            t3_cost += cost_v
+
+        is_nat = bool(r[_I_NATIVE])
+        if not is_nat:
+            has_non_native = True
+
+        mb = int(r[_I_TS] // 60.0)
+        mc = min_acc_get(mb)
+        if mc is None:
+            min_acc[mb] = [1, ttok]
+        else:
+            mc[0] += 1
+            mc[1] += ttok
+
+        ttft_raw = r[_I_TTFT]
+        t_val: float | None = float(ttft_raw) if (ttft_raw is not None and not r[_I_IS_RETRY_EFF]) else None
+        if t_val is not None:
+            ttfts_append(t_val)
+
+        d = r[_I_MEAS_DUR]
+        if d > 0.0:
+            to = r[_I_TOT_OUT]
+            vis_tok_sum += r[_I_VIS_OUT]
+            e2e_tok_sum += to
+            dur_sum += d
+            durs_append(d)
+            rd = r[_I_RAW_DEC]
+            if rd is not None and rd > 0.0:
+                raw_tok_sum += to
+                raw_dur_sum += rd
+                single_bm[0] += to
+                single_bm[1] += rd
+            elif not is_nat:
+                single_bm[2] += to
+            if ti >= 10_000:
+                cr_ratio = cr / ti
+                if cr_ratio >= 0.80:
+                    hi_durs.append(d)
+                    if t_val is not None:
+                        hi_ttfts.append(t_val)
+                elif cr_ratio < 0.50:
+                    lo_durs.append(d)
+                    if t_val is not None:
+                        lo_ttfts.append(t_val)
+
+    bm_rollup = {model_key: single_bm} if (single_bm[1] > 0.0 or single_bm[2] > 0) else {}
+    dom_sub = max(sub_counts.items(), key=lambda kv: kv[1])[0] if sub_counts else "std"
+    err_break = (
+        [[k, v[0], v[1]] for k, v in sorted(err_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:4]]
+        if (collect_err_break and err_acc)
+        else []
+    )
+    return {
+        "pf": mpf,
+        "model_key": model_key,
+        "n": n,
+        "tot_tok": tot_tok,
+        "in_tot": in_tot,
+        "uncached": uncached,
+        "c_read": c_read,
+        "c_write": c_write,
+        "out_tot": out_tot,
+        "reas_tot": reas_tot,
+        "cost_sum": cost_sum,
+        "saved_sum": saved_sum,
+        "retry_cnt": retry_cnt,
+        "compaction_cnt": compaction_cnt,
+        "warm_in": warm_in,
+        "warm_cr": warm_cr,
+        "vis_tok_sum": vis_tok_sum,
+        "e2e_tok_sum": e2e_tok_sum,
+        "dur_sum": dur_sum,
+        "raw_tok_sum": raw_tok_sum,
+        "raw_dur_sum": raw_dur_sum,
+        "has_non_native": has_non_native,
+        "t3_out_tok": t3_out_tok,
+        "t3_cost": t3_cost,
+        "min_acc": min_acc,
+        "durs": durs,
+        "ttfts": ttfts,
+        "hi_durs_by_mod": {model_key: hi_durs} if hi_durs else {},
+        "lo_durs_by_mod": {model_key: lo_durs} if lo_durs else {},
+        "hi_ttfts_by_mod": {model_key: hi_ttfts} if hi_ttfts else {},
+        "lo_ttfts_by_mod": {model_key: lo_ttfts} if lo_ttfts else {},
+        "bm_rollup": bm_rollup,
+        "mod_call_cnts": {model_key: n},
+        "root_sids_str": root_sids_str,
+        "dom_sub": dom_sub,
+        "err_break": err_break,
+    }
+
+
+def _finalize_group_accum(acc: dict[str, Any], *, root_sess_cnt: int | None = None) -> dict[str, Any]:
+    """Finalize a raw single-model or merged group accumulator into the exact `_compute_group_metrics_t` shape."""
+    n = acc["n"]
+    if n == 0:
+        return _compute_group_metrics_t([])
+    min_acc = acc["min_acc"]
+    active_mins = len(min_acc)
+    rpm_avg = round(n / active_mins, 1) if active_mins > 0 else 0.0
+    rpm_peak = 0
+    max_min_tok = 0
+    for mc_v in min_acc.values():
+        if mc_v[0] > rpm_peak:
+            rpm_peak = mc_v[0]
+        if mc_v[1] > max_min_tok:
+            max_min_tok = mc_v[1]
+    tot_tok = acc["tot_tok"]
+    tpm_avg_k = round((tot_tok / active_mins) / 1000.0, 1) if active_mins > 0 else 0.0
+    tpm_peak_k = round(max_min_tok / 1000.0, 1) if active_mins > 0 else 0.0
+
+    cache_speedup = _compute_stratified_cache_speedup(acc["hi_ttfts_by_mod"], acc["lo_ttfts_by_mod"], "ttft")
+    if cache_speedup is None:
+        cache_speedup = _compute_stratified_cache_speedup(acc["hi_durs_by_mod"], acc["lo_durs_by_mod"], "dur")
+
+    durs_src = acc["durs"]
+    if durs_src:
+        durs_s = sorted(durs_src)
+        dur_p50: float | None = round(_percentile_sorted(durs_s, 0.5), 2)
+        dur_p95: float | None = round(_percentile_sorted(durs_s, 0.95), 2)
+    else:
+        dur_p50 = None
+        dur_p95 = None
+
+    ttfts_src = acc["ttfts"]
+    if ttfts_src:
+        ttfts_s = sorted(ttfts_src)
+        ttft_p50: float | None = round(_percentile_sorted(ttfts_s, 0.5), 2)
+        ttft_p95: float | None = round(_percentile_sorted(ttfts_s, 0.95), 2)
+    else:
+        ttft_p50 = None
+        ttft_p95 = None
+
+    dur_sum = acc["dur_sum"]
+    raw_dur_sum = acc["raw_dur_sum"]
+    vis_tps = round(acc["vis_tok_sum"] / dur_sum, 1) if dur_sum > 0.0 else 0.0
+    e2e_tps = round(acc["e2e_tok_sum"] / dur_sum, 1) if dur_sum > 0.0 else 0.0
+    raw_tps = round(acc["raw_tok_sum"] / raw_dur_sum, 1) if raw_dur_sum > 0.0 else None
+    rs_cnt = root_sess_cnt if root_sess_cnt is not None else len(acc["root_sids_str"])
+
+    return {
+        "tot_tok": tot_tok,
+        "in_tot": acc["in_tot"],
+        "uncached": acc["uncached"],
+        "c_read": acc["c_read"],
+        "c_write": acc["c_write"],
+        "out_tot": acc["out_tot"],
+        "reas_tot": acc["reas_tot"],
+        "cost_sum": acc["cost_sum"],
+        "saved_sum": acc["saved_sum"],
+        "retry_cnt": acc["retry_cnt"],
+        "compaction_cnt": acc["compaction_cnt"],
+        "warm_in": acc["warm_in"],
+        "warm_cr": acc["warm_cr"],
+        "vis_tps": vis_tps,
+        "e2e_tps": e2e_tps,
+        "raw_tps": raw_tps,
+        "e2e_tok_sum": acc["e2e_tok_sum"],
+        "dur_sum": dur_sum,
+        "bm_rollup": acc["bm_rollup"],
+        "has_non_native": acc["has_non_native"],
+        "mod_call_cnts": acc["mod_call_cnts"],
+        "root_sess_cnt": rs_cnt,
+        "dom_sub": acc["dom_sub"],
+        "t3_out_tok": acc["t3_out_tok"],
+        "t3_cost": acc["t3_cost"],
+        "err_break": acc["err_break"],
+        "stats": {
+            "activeMins": active_mins,
+            "rpmAvg": rpm_avg,
+            "rpmPeak": rpm_peak,
+            "tpmAvgK": tpm_avg_k,
+            "tpmPeakK": tpm_peak_k,
+            "durP50": dur_p50,
+            "durP95": dur_p95,
+            "durN": len(durs_src),
+            "ttftP50": ttft_p50,
+            "ttftP95": ttft_p95,
+            "ttftN": len(ttfts_src),
+            "cacheSpeedup": cache_speedup,
+        },
+    }
+
+
+def _merge_group_accums(accums: list[dict[str, Any]], *, single_pf: bool) -> dict[str, Any]:
+    """Merge disjoint per-model raw accumulators into harness/KPI metrics with zero extra row scans."""
+    if not accums:
+        return _compute_group_metrics_t([])
+    if len(accums) == 1:
+        return _finalize_group_accum(accums[0])
+
+    n = 0
+    tot_tok = 0
+    in_tot = 0
+    uncached = 0
+    c_read = 0
+    c_write = 0
+    out_tot = 0
+    reas_tot = 0
+    cost_sum = 0.0
+    saved_sum = 0.0
+    retry_cnt = 0
+    compaction_cnt = 0
+    warm_in = 0
+    warm_cr = 0
+    vis_tok_sum = 0
+    e2e_tok_sum = 0
+    dur_sum = 0.0
+    raw_tok_sum = 0
+    raw_dur_sum = 0.0
+    has_non_native = False
+    t3_out_tok = 0
+    t3_cost = 0.0
+
+    min_acc: dict[int, list[int]] = {}
+    min_acc_get = min_acc.get
+    durs: list[float] = []
+    ttfts: list[float] = []
+    hi_durs_by_mod: dict[tuple[str, str], list[float]] = {}
+    lo_durs_by_mod: dict[tuple[str, str], list[float]] = {}
+    hi_ttfts_by_mod: dict[tuple[str, str], list[float]] = {}
+    lo_ttfts_by_mod: dict[tuple[str, str], list[float]] = {}
+    bm_rollup: dict[tuple[str, str], list[Any]] = {}
+    mod_call_cnts: dict[tuple[str, str], int] = {}
+    root_sids_str: set[str] = set()
+    root_sids_pair: set[tuple[str, str]] = set()
+
+    for a in accums:
+        n += a["n"]
+        tot_tok += a["tot_tok"]
+        in_tot += a["in_tot"]
+        uncached += a["uncached"]
+        c_read += a["c_read"]
+        c_write += a["c_write"]
+        out_tot += a["out_tot"]
+        reas_tot += a["reas_tot"]
+        cost_sum += a["cost_sum"]
+        saved_sum += a["saved_sum"]
+        retry_cnt += a["retry_cnt"]
+        compaction_cnt += a["compaction_cnt"]
+        warm_in += a["warm_in"]
+        warm_cr += a["warm_cr"]
+        vis_tok_sum += a["vis_tok_sum"]
+        e2e_tok_sum += a["e2e_tok_sum"]
+        dur_sum += a["dur_sum"]
+        raw_tok_sum += a["raw_tok_sum"]
+        raw_dur_sum += a["raw_dur_sum"]
+        if a["has_non_native"]:
+            has_non_native = True
+        t3_out_tok += a["t3_out_tok"]
+        t3_cost += a["t3_cost"]
+
+        for mb, mc in a["min_acc"].items():
+            cur = min_acc_get(mb)
+            if cur is None:
+                min_acc[mb] = [mc[0], mc[1]]
+            else:
+                cur[0] += mc[0]
+                cur[1] += mc[1]
+        if a["durs"]:
+            durs.extend(a["durs"])
+        if a["ttfts"]:
+            ttfts.extend(a["ttfts"])
+        if a["hi_durs_by_mod"]:
+            hi_durs_by_mod.update(a["hi_durs_by_mod"])
+        if a["lo_durs_by_mod"]:
+            lo_durs_by_mod.update(a["lo_durs_by_mod"])
+        if a["hi_ttfts_by_mod"]:
+            hi_ttfts_by_mod.update(a["hi_ttfts_by_mod"])
+        if a["lo_ttfts_by_mod"]:
+            lo_ttfts_by_mod.update(a["lo_ttfts_by_mod"])
+        if a["bm_rollup"]:
+            bm_rollup.update(a["bm_rollup"])
+        mod_call_cnts.update(a["mod_call_cnts"])
+        if single_pf:
+            root_sids_str.update(a["root_sids_str"])
+        else:
+            apf = a["pf"]
+            for sid in a["root_sids_str"]:
+                root_sids_pair.add((apf, sid))
+
+    merged = {
+        "n": n,
+        "tot_tok": tot_tok,
+        "in_tot": in_tot,
+        "uncached": uncached,
+        "c_read": c_read,
+        "c_write": c_write,
+        "out_tot": out_tot,
+        "reas_tot": reas_tot,
+        "cost_sum": cost_sum,
+        "saved_sum": saved_sum,
+        "retry_cnt": retry_cnt,
+        "compaction_cnt": compaction_cnt,
+        "warm_in": warm_in,
+        "warm_cr": warm_cr,
+        "vis_tok_sum": vis_tok_sum,
+        "e2e_tok_sum": e2e_tok_sum,
+        "dur_sum": dur_sum,
+        "raw_tok_sum": raw_tok_sum,
+        "raw_dur_sum": raw_dur_sum,
+        "has_non_native": has_non_native,
+        "t3_out_tok": t3_out_tok,
+        "t3_cost": t3_cost,
+        "min_acc": min_acc,
+        "durs": durs,
+        "ttfts": ttfts,
+        "hi_durs_by_mod": hi_durs_by_mod,
+        "lo_durs_by_mod": lo_durs_by_mod,
+        "hi_ttfts_by_mod": hi_ttfts_by_mod,
+        "lo_ttfts_by_mod": lo_ttfts_by_mod,
+        "bm_rollup": bm_rollup,
+        "mod_call_cnts": mod_call_cnts,
+        "root_sids_str": root_sids_str,
+        "dom_sub": "std",
+        "err_break": [],
+    }
+    return _finalize_group_accum(merged, root_sess_cnt=len(root_sids_str) if single_pf else len(root_sids_pair))
 
 
 def _compute_session_metrics_t(rows: list[tuple[Any, ...]]) -> dict[str, Any]:
@@ -3093,13 +3571,43 @@ def _build_live_snapshot_attempt(
                     if mod_fit_cache is not None:
                         pending_fit_writes[fb_key] = (ref_ts, ref_pts, casc_fit)
 
-            # 1. KPI Summary (strictly from scoped_rows in ONE fused pass!)
-            km = _compute_group_metrics_t(
-                scoped_rows,
-                root_sid_map=root_sid_map,
-                has_parents=has_parents,
-                single_pf=(pf != "all"),
-            )
+            # 1 & 2. Single-pass per-model accumulation merged upward into Harnesses & KPI (1 scan instead of 3!)
+            active_harnesses = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
+            want_t3_share = bool(installed.get("T3")) and client == "all"
+            mod_accums: dict[tuple[str, str], dict[str, Any]] = {}
+            mod_accums_by_pf: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for mk_a, mrows_a in all_mod_groups_for_fit.items():
+                in_model_table = pf == "all" or mk_a[0] == pf
+                acc_m = _accumulate_model_group_t(
+                    mrows_a,
+                    model_key=mk_a,
+                    root_sid_map=root_sid_map,
+                    has_parents=has_parents,
+                    collect_sub=in_model_table,
+                    collect_t3=want_t3_share,
+                    collect_err_break=in_model_table,
+                )
+                mod_accums[mk_a] = acc_m
+                mod_accums_by_pf[mk_a[0]].append(acc_m)
+
+            hm_by_pf: dict[str, dict[str, Any]] = {}
+            for h in active_harnesses:
+                pid = h["id"]
+                hm_by_pf[pid] = _merge_group_accums(mod_accums_by_pf.get(pid, []), single_pf=True)
+
+            if mod or mod_pf:
+                kpi_accums = [
+                    acc_m
+                    for (mpf_k, mdisp_k), acc_m in mod_accums.items()
+                    if (pf == "all" or mpf_k == pf)
+                    and (not mod or mdisp_k == mod)
+                    and (not mod_pf or mpf_k == mod_pf)
+                ]
+                km = _merge_group_accums(kpi_accums, single_pf=(pf != "all"))
+            elif pf != "all":
+                km = hm_by_pf[pf] if pf in hm_by_pf else _merge_group_accums(mod_accums_by_pf.get(pf, []), single_pf=True)
+            else:
+                km = _merge_group_accums(list(mod_accums.values()), single_pf=False)
             tot_tok = km["tot_tok"]
             in_tot = km["in_tot"]
             uncached = km["uncached"]
@@ -3206,24 +3714,12 @@ def _build_live_snapshot_attempt(
                 "barSummary": f"续轮命中 {warm_cache_pct:.1f}% · 压缩 {compress_cnt} 次",
             }
 
-            # 2. Platform Panorama Cards
-            active_harnesses = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
-            cli_rows_by_pf: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
-            for r in cli_rows:
-                cli_rows_by_pf[r[_I_PF]].append(r)
-
-            want_t3_share = bool(installed.get("T3")) and client == "all"
+            # 2. Platform Panorama Cards (reusing merged per-model accumulators with 0 extra row scans!)
             harnesses_out: list[dict[str, Any]] = []
             for h in active_harnesses:
                 pid = h["id"]
-                h_rows = cli_rows_by_pf.get(pid, [])
-                hm = _compute_group_metrics_t(
-                    h_rows,
-                    root_sid_map=root_sid_map,
-                    has_parents=has_parents,
-                    single_pf=True,
-                    collect_t3=want_t3_share,
-                )
+                hm = hm_by_pf[pid]
+                h_calls = sum(hm["mod_call_cnts"].values()) if hm["mod_call_cnts"] else 0
                 h_tot = hm["tot_tok"]
                 h_in = hm["in_tot"]
                 h_unc = hm["uncached"]
@@ -3236,7 +3732,6 @@ def _build_live_snapshot_attempt(
                 h_retry = hm["retry_cnt"]
                 hw_in = hm["warm_in"]
                 hw_cr = hm["warm_cr"]
-                h_calls = len(h_rows)
                 h_sess = hm["root_sess_cnt"]
                 h_stats = hm["stats"]
 
@@ -3349,7 +3844,7 @@ def _build_live_snapshot_attempt(
                     }
                 )
 
-            # 3. Exact DST-aware Bucketed Time Series (single-pass fused when series_rows is scoped_rows!)
+            # 3. Exact DST-aware Bucketed Time Series (single-pass direct bm accumulation — zero bucket row rescans!)
             _br = bisect_right
             nb_m1 = nb - 1
             series_rows = scoped_rows if mod else cli_rows
@@ -3359,8 +3854,9 @@ def _build_live_snapshot_attempt(
                 key: [[0, 0, 0.0, 0, 0, 0, 0, 0, 0.0, 0] for _ in range(nb)]
                 for key in target_series_keys
             }
-            pf_bucket_rows: dict[str, list[list[tuple[Any, ...]]]] = {
-                key: [[] for _ in range(nb)] for key in target_series_keys
+            # Per-bucket bm layout: key=(pf, model) -> [0:nat_tok, 1:nat_dec, 2:non_nat_tok, 3:non_nat_pts, 4:non_nat_cnt, 5:e2e_tok, 6:e2e_dur]
+            pf_bm_buckets: dict[str, list[dict[tuple[str, str], list[Any]]]] = {
+                key: [{} for _ in range(nb)] for key in target_series_keys
             }
             pf_err_buckets: dict[str, list[dict[str, list[Any]] | None]] = {
                 key: [None] * nb for key in target_series_keys
@@ -3370,9 +3866,9 @@ def _build_live_snapshot_attempt(
             }
             # Per-bucket agg list layout: [0:calls, 1:retry, 2:vis_tok, 3:e2e_tok, 4:dur]
             agg_buckets: list[list[Any]] = [[0, 0, 0, 0, 0.0] for _ in range(nb)]
-            agg_bucket_rows: list[list[tuple[Any, ...]]] = [[] for _ in range(nb)]
             agg_err_buckets: list[dict[str, list[Any]] | None] = [None] * nb
             agg_cm_buckets: list[list[Any] | None] = [None] * nb
+            agg_bm_extra: list[dict[tuple[str, str], list[Any]] | None] = [None] * nb
 
             same_series_scoped = series_rows is scoped_rows
             skey_idx = _I_MODEL if mod else _I_PF
@@ -3404,7 +3900,26 @@ def _build_live_snapshot_attempt(
                         b[6] += vo
                         b[7] += to
                         b[8] += d
-                        pf_bucket_rows[skey][bi].append(r)
+                        bm_b = pf_bm_buckets[skey][bi]
+                        mkey_b = (r[_I_PF], r[_I_MODEL])
+                        slot = bm_b.get(mkey_b)
+                        if slot is None:
+                            slot = [0, 0.0, 0, [], 0, 0, 0.0]
+                            bm_b[mkey_b] = slot
+                        slot[5] += to
+                        slot[6] += d
+                        rd = r[_I_RAW_DEC]
+                        if rd is not None and rd > 0.0:
+                            slot[0] += to
+                            slot[1] += rd
+                        elif not r[_I_NATIVE]:
+                            slot[2] += to
+                            slot[4] += 1
+                            if not is_ret:
+                                raw_d = r[_I_DUR]
+                                ot_v = r[_I_OUT]
+                                if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot_v >= 20 and (ot_v / raw_d) <= 800.0:
+                                    slot[3].append((ot_v, float(raw_d)))
                 if same_series_scoped:
                     ab = agg_buckets[bi]
                     ab[0] += 1
@@ -3417,15 +3932,38 @@ def _build_live_snapshot_attempt(
                         ab[2] += vo
                         ab[3] += to
                         ab[4] += d
-                        agg_bucket_rows[bi].append(r)
+                        if bl is None:
+                            ex_bm = agg_bm_extra[bi]
+                            if ex_bm is None:
+                                ex_bm = {}
+                                agg_bm_extra[bi] = ex_bm
+                            mkey_b = (r[_I_PF], r[_I_MODEL])
+                            slot = ex_bm.get(mkey_b)
+                            if slot is None:
+                                slot = [0, 0.0, 0, [], 0]
+                                ex_bm[mkey_b] = slot
+                            rd = r[_I_RAW_DEC]
+                            if rd is not None and rd > 0.0:
+                                slot[0] += to
+                                slot[1] += rd
+                            elif not r[_I_NATIVE]:
+                                slot[2] += to
+                                slot[4] += 1
+                                if not is_ret:
+                                    raw_d = r[_I_DUR]
+                                    ot_v = r[_I_OUT]
+                                    if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot_v >= 20 and (ot_v / raw_d) <= 800.0:
+                                        slot[3].append((ot_v, float(raw_d)))
 
             if not same_series_scoped:
+                need_agg_extra = pf not in pf_bm_buckets
                 for r in scoped_rows:
                     idx = _br(b_starts, r[_I_TS]) - 1
                     bi = 0 if idx < 0 else (nb_m1 if idx > nb_m1 else idx)
                     ab = agg_buckets[bi]
                     ab[0] += 1
-                    if r[_I_IS_RETRY_EFF]:
+                    is_ret = bool(r[_I_IS_RETRY_EFF])
+                    if is_ret:
                         ab[1] += 1
                         _record_err_break_bucket(agg_err_buckets, bi, r)
                     if r[_I_CR] == 0 and r[_I_TIN] > 0:
@@ -3434,10 +3972,32 @@ def _build_live_snapshot_attempt(
                             _record_cm_bucket(agg_cm_buckets, bi, cm_info[0], cm_info[1])
                     d = r[_I_MEAS_DUR]
                     if d > 0.0:
+                        to = r[_I_TOT_OUT]
                         ab[2] += r[_I_VIS_OUT]
-                        ab[3] += r[_I_TOT_OUT]
+                        ab[3] += to
                         ab[4] += d
-                        agg_bucket_rows[bi].append(r)
+                        if need_agg_extra:
+                            ex_bm = agg_bm_extra[bi]
+                            if ex_bm is None:
+                                ex_bm = {}
+                                agg_bm_extra[bi] = ex_bm
+                            mkey_b = (r[_I_PF], r[_I_MODEL])
+                            slot = ex_bm.get(mkey_b)
+                            if slot is None:
+                                slot = [0, 0.0, 0, [], 0]
+                                ex_bm[mkey_b] = slot
+                            rd = r[_I_RAW_DEC]
+                            if rd is not None and rd > 0.0:
+                                slot[0] += to
+                                slot[1] += rd
+                            elif not r[_I_NATIVE]:
+                                slot[2] += to
+                                slot[4] += 1
+                                if not is_ret:
+                                    raw_d = r[_I_DUR]
+                                    ot_v = r[_I_OUT]
+                                    if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot_v >= 20 and (ot_v / raw_d) <= 800.0:
+                                        slot[3].append((ot_v, float(raw_d)))
 
             roll_half_sec = {
                 "1h": 1800.0,
@@ -3462,10 +4022,12 @@ def _build_live_snapshot_attempt(
             for skey, blist in pf_buckets.items():
                 pf_otps_arr: list[float | None] = []
                 pf_otps_est_any = False
-                pbr = pf_bucket_rows[skey]
+                pbm_list = pf_bm_buckets[skey]
                 for bi in range(nb):
-                    ov, o_est = _compute_bucket_otps_t(
-                        pbr[bi],
+                    ov, o_est = _compute_bucket_otps_from_bm(
+                        pbm_list[bi],
+                        blist[bi][7],
+                        blist[bi][8],
                         local_fit_map,
                         allow_local_fit=True,
                         rolling_pool=rolling_fit_pool,
@@ -3495,24 +4057,49 @@ def _build_live_snapshot_attempt(
                     "cacheMissBreak": [_format_cm_bucket(cb) for cb in pf_cm_buckets[skey]],
                 }
 
-            agg_raw_arr: list[float | None] = []
-            agg_raw_est_any = False
-            for bi in range(nb):
-                ov, o_est = _compute_bucket_otps_t(
-                    agg_bucket_rows[bi],
-                    local_fit_map,
-                    allow_local_fit=True,
-                    rolling_pool=rolling_fit_pool,
-                    center_ts=b_q_centers[bi],
-                    half_window_sec=roll_half_sec,
-                    rolling_memo=rolling_memo,
-                    local_fit_memo=local_fit_memo,
-                    bucket_id=bi,
-                    fallback_fit_keys=fallback_fit_keys,
-                )
-                agg_raw_arr.append(ov)
-                if o_est:
-                    agg_raw_est_any = True
+            if mod and mod in by_pf_series:
+                agg_raw_arr = list(by_pf_series[mod]["otps"])
+                agg_raw_est_any = bool(by_pf_series[mod]["otpsEst"])
+            elif not mod and pf != "all" and pf in by_pf_series:
+                agg_raw_arr = list(by_pf_series[pf]["otps"])
+                agg_raw_est_any = bool(by_pf_series[pf]["otpsEst"])
+            else:
+                agg_raw_arr = []
+                agg_raw_est_any = False
+                pbm_lists = list(pf_bm_buckets.values())
+                for bi in range(nb):
+                    ab_i = agg_buckets[bi]
+                    if ab_i[4] <= 0.0:
+                        agg_raw_arr.append(None)
+                        continue
+                    if not same_series_scoped:
+                        merged_bm = agg_bm_extra[bi] or {}
+                    else:
+                        merged_bm = {}
+                        for pbm in pbm_lists:
+                            b_dict = pbm[bi]
+                            if b_dict:
+                                merged_bm.update(b_dict)
+                        ex_b = agg_bm_extra[bi]
+                        if ex_b:
+                            merged_bm.update(ex_b)
+                    ov, o_est = _compute_bucket_otps_from_bm(
+                        merged_bm,
+                        ab_i[3],
+                        ab_i[4],
+                        local_fit_map,
+                        allow_local_fit=True,
+                        rolling_pool=rolling_fit_pool,
+                        center_ts=b_q_centers[bi],
+                        half_window_sec=roll_half_sec,
+                        rolling_memo=rolling_memo,
+                        local_fit_memo=local_fit_memo,
+                        bucket_id=bi,
+                        fallback_fit_keys=fallback_fit_keys,
+                    )
+                    agg_raw_arr.append(ov)
+                    if o_est:
+                        agg_raw_est_any = True
             has_any_raw_series = any(v is not None for v in agg_raw_arr)
             if rng == "today":
                 eff_step = 1 if nb <= 6 else (3 if nb <= 18 else (6 if nb <= 48 else (12 if nb <= 96 else 24)))
@@ -3556,13 +4143,11 @@ def _build_live_snapshot_attempt(
                 "callTimeline": call_timeline,
             }
 
-            # 4. Model Table
+            # 4. Model Table (reusing already-computed per-model accumulators & direct sparkline bm!)
             if pf == "all":
                 mod_groups = all_mod_groups_for_fit
             else:
-                mod_groups = defaultdict(list)
-                for r in pf_cli_rows:
-                    mod_groups[(r[_I_PF], r[_I_MODEL])].append(r)
+                mod_groups = {k: v for k, v in all_mod_groups_for_fit.items() if k[0] == pf}
 
             sp_nb = eff_sp_nb
             sp_sec = max(1.0, (end_ts - start_ts) / sp_nb)
@@ -3574,15 +4159,7 @@ def _build_live_snapshot_attempt(
             )
             models_out: list[dict[str, Any]] = []
             for (mpf, mdisp), mrows in mod_groups.items():
-                mm = _compute_group_metrics_t(
-                    mrows,
-                    root_sid_map=root_sid_map,
-                    has_parents=has_parents,
-                    single_pf=True,
-                    single_model_key=(mpf, mdisp),
-                    collect_sub=True,
-                    collect_err_break=True,
-                )
+                mm = _finalize_group_accum(mod_accums[(mpf, mdisp)])
                 m_tot = mm["tot_tok"]
                 m_in = mm["in_tot"]
                 m_unc = mm["uncached"]
@@ -3621,42 +4198,94 @@ def _build_live_snapshot_attempt(
                 if m_raw_val is not None and m_e2e > 0 and m_raw_val < m_e2e:
                     m_raw_val = m_e2e
 
-                sp_row_bins: list[list[tuple[Any, ...]]] = [[] for _ in range(sp_nb)]
-                sp_e2e_bins = [[0, 0.0] for _ in range(sp_nb)]
-                sp_nb_m1 = sp_nb - 1
-                for r in mrows:
-                    d = r[_I_MEAS_DUR]
-                    if d > 0.0:
-                        if sp_same_grid:
-                            idx = _br(b_starts, r[_I_TS]) - 1
-                            si = 0 if idx < 0 else (nb_m1 if idx > nb_m1 else idx)
-                        else:
-                            si_raw = int((r[_I_TS] - start_ts) // sp_sec)
-                            si = 0 if si_raw < 0 else (sp_nb_m1 if si_raw > sp_nb_m1 else si_raw)
-                        sp_row_bins[si].append(r)
-                        sb = sp_e2e_bins[si]
-                        sb[0] += r[_I_TOT_OUT]
-                        sb[1] += d
-
+                mkey_sp = (mpf, mdisp)
                 sp_otps_arr: list[float | None] = []
                 sp_otps_est_any = False
-                for si in range(sp_nb):
-                    ov, o_est = _compute_bucket_otps_t(
-                        sp_row_bins[si],
-                        local_fit_map,
-                        allow_local_fit=True,
-                        rolling_pool=rolling_fit_pool,
-                        center_ts=sp_q_centers[si],
-                        half_window_sec=roll_half_sec,
-                        rolling_memo=rolling_memo,
-                        local_fit_memo=local_fit_memo if sp_same_grid else None,
-                        bucket_id=si if sp_same_grid else None,
-                        fallback_fit_keys=fallback_fit_keys,
-                    )
-                    sp_otps_arr.append(ov)
-                    if o_est:
-                        sp_otps_est_any = True
-                sp_e2e_arr = [round(tok / dur, 1) if dur > 0.0 else None for tok, dur in sp_e2e_bins]
+                if sp_same_grid and not mod and mpf in pf_bm_buckets:
+                    pbm_pf = pf_bm_buckets[mpf]
+                    sp_e2e_arr: list[float | None] = []
+                    for si in range(sp_nb):
+                        slot_m = pbm_pf[si].get(mkey_sp)
+                        if slot_m is None:
+                            sp_otps_arr.append(None)
+                            sp_e2e_arr.append(None)
+                            continue
+                        e2e_t_s = slot_m[5]
+                        e2e_d_s = slot_m[6]
+                        sp_e2e_arr.append(round(e2e_t_s / e2e_d_s, 1) if e2e_d_s > 0.0 else None)
+                        ov, o_est = _compute_bucket_otps_from_bm(
+                            {mkey_sp: slot_m},
+                            e2e_t_s,
+                            e2e_d_s,
+                            local_fit_map,
+                            allow_local_fit=True,
+                            rolling_pool=rolling_fit_pool,
+                            center_ts=sp_q_centers[si],
+                            half_window_sec=roll_half_sec,
+                            rolling_memo=rolling_memo,
+                            local_fit_memo=local_fit_memo,
+                            bucket_id=si,
+                            fallback_fit_keys=fallback_fit_keys,
+                        )
+                        sp_otps_arr.append(ov)
+                        if o_est:
+                            sp_otps_est_any = True
+                else:
+                    sp_slots: list[list[Any] | None] = [None] * sp_nb
+                    sp_e2e_bins = [[0, 0.0] for _ in range(sp_nb)]
+                    sp_nb_m1 = sp_nb - 1
+                    for r in mrows:
+                        d = r[_I_MEAS_DUR]
+                        if d > 0.0:
+                            if sp_same_grid:
+                                idx = _br(b_starts, r[_I_TS]) - 1
+                                si = 0 if idx < 0 else (nb_m1 if idx > nb_m1 else idx)
+                            else:
+                                si_raw = int((r[_I_TS] - start_ts) // sp_sec)
+                                si = 0 if si_raw < 0 else (sp_nb_m1 if si_raw > sp_nb_m1 else si_raw)
+                            to = r[_I_TOT_OUT]
+                            sb = sp_e2e_bins[si]
+                            sb[0] += to
+                            sb[1] += d
+                            slot_m = sp_slots[si]
+                            if slot_m is None:
+                                slot_m = [0, 0.0, 0, [], 0]
+                                sp_slots[si] = slot_m
+                            rd = r[_I_RAW_DEC]
+                            if rd is not None and rd > 0.0:
+                                slot_m[0] += to
+                                slot_m[1] += rd
+                            elif not r[_I_NATIVE]:
+                                slot_m[2] += to
+                                slot_m[4] += 1
+                                if not r[_I_IS_RETRY_EFF]:
+                                    raw_d = r[_I_DUR]
+                                    ot_v = r[_I_OUT]
+                                    if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot_v >= 20 and (ot_v / raw_d) <= 800.0:
+                                        slot_m[3].append((ot_v, float(raw_d)))
+                    for si in range(sp_nb):
+                        slot_m = sp_slots[si]
+                        if slot_m is None:
+                            sp_otps_arr.append(None)
+                            continue
+                        ov, o_est = _compute_bucket_otps_from_bm(
+                            {mkey_sp: slot_m},
+                            sp_e2e_bins[si][0],
+                            sp_e2e_bins[si][1],
+                            local_fit_map,
+                            allow_local_fit=True,
+                            rolling_pool=rolling_fit_pool,
+                            center_ts=sp_q_centers[si],
+                            half_window_sec=roll_half_sec,
+                            rolling_memo=rolling_memo,
+                            local_fit_memo=local_fit_memo if sp_same_grid else None,
+                            bucket_id=si if sp_same_grid else None,
+                            fallback_fit_keys=fallback_fit_keys,
+                        )
+                        sp_otps_arr.append(ov)
+                        if o_est:
+                            sp_otps_est_any = True
+                    sp_e2e_arr = [round(tok / dur, 1) if dur > 0.0 else None for tok, dur in sp_e2e_bins]
                 models_out.append(
                     {
                         "id": mdisp,
@@ -3703,8 +4332,8 @@ def _build_live_snapshot_attempt(
                 )
             models_out.sort(key=lambda m: (m["pf"].lower(), -m["totTok"]))
 
-            # 5. Diagnostics: Length vs TPS, Pause Gap vs Cache, 24h TPS Heatmap (fused single pass!)
-            len_groups: list[list[tuple[Any, ...]]] = [[] for _ in range(6)]
+            # 5. Diagnostics: Length vs TPS, Pause Gap vs Cache, 24h TPS Heatmap (fused single pass, direct bm!)
+            len_bm: list[dict[tuple[str, str], list[Any]]] = [{} for _ in range(6)]
             len_vis_tok = [0] * 6
             len_e2e_tok = [0] * 6
             len_dur = [0.0] * 6
@@ -3719,7 +4348,7 @@ def _build_live_snapshot_attempt(
             gap_hi_bounds = [hi for _, _, hi in GAP_BUCKETS]
             fuse_gap = gap_source_rows is scoped_rows
 
-            hr_rows: list[list[tuple[Any, ...]]] = [[] for _ in range(12)]
+            hr_bm: list[dict[tuple[str, str], list[Any]]] = [{} for _ in range(12)]
             hr_non_nat_pts: list[dict[tuple[str, str], list[tuple[int, float]]]] = [
                 defaultdict(list) for _ in range(12)
             ]
@@ -3733,7 +4362,12 @@ def _build_live_snapshot_attempt(
             for r in scoped_rows:
                 d = r[_I_MEAS_DUR]
                 ot = r[_I_OUT]
-                if ot >= 1:
+                fit_pt: tuple[int, float] | None = None
+                if d > 0.0 and not r[_I_NATIVE] and not r[_I_IS_RETRY_EFF]:
+                    raw_d = r[_I_DUR]
+                    if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot >= 20 and (ot / raw_d) <= 800.0:
+                        fit_pt = (ot, float(raw_d))
+                if ot >= 1 and d > 0.0:
                     if ot < 120:
                         li = 0
                     elif ot < 300:
@@ -3749,11 +4383,25 @@ def _build_live_snapshot_attempt(
                     else:
                         li = -1
                     if li >= 0:
-                        if d > 0.0:
-                            len_groups[li].append(r)
-                            len_vis_tok[li] += r[_I_VIS_OUT]
-                            len_e2e_tok[li] += r[_I_TOT_OUT]
-                            len_dur[li] += d
+                        to = r[_I_TOT_OUT]
+                        len_vis_tok[li] += r[_I_VIS_OUT]
+                        len_e2e_tok[li] += to
+                        len_dur[li] += d
+                        lkey = (r[_I_PF], r[_I_MODEL])
+                        lbm = len_bm[li]
+                        lslot = lbm.get(lkey)
+                        if lslot is None:
+                            lslot = [0, 0.0, 0, [], 0]
+                            lbm[lkey] = lslot
+                        rd = r[_I_RAW_DEC]
+                        if rd is not None and rd > 0.0:
+                            lslot[0] += to
+                            lslot[1] += rd
+                        elif not r[_I_NATIVE]:
+                            lslot[2] += to
+                            lslot[4] += 1
+                            if fit_pt is not None:
+                                lslot[3].append(fit_pt)
 
                 if fuse_gap:
                     pid = r[_I_PF]
@@ -3772,17 +4420,30 @@ def _build_live_snapshot_attempt(
 
                 if d > 0.0:
                     slot = _localtime(r[_I_TS]).tm_hour >> 1
-                    hr_rows[slot].append(r)
+                    to = r[_I_TOT_OUT]
                     hr_e2e_vals[slot].append(r[_I_E2E_TPS])
                     hr_vis_tok[slot] += r[_I_VIS_OUT]
-                    hr_e2e_tok[slot] += r[_I_TOT_OUT]
+                    hr_e2e_tok[slot] += to
                     hr_dur[slot] += d
+                    hkey = (r[_I_PF], r[_I_MODEL])
+                    hbm = hr_bm[slot]
+                    hslot = hbm.get(hkey)
+                    if hslot is None:
+                        hslot = [0, 0.0, 0, [], 0]
+                        hbm[hkey] = hslot
+                    rd = r[_I_RAW_DEC]
+                    if rd is not None and rd > 0.0:
+                        hslot[0] += to
+                        hslot[1] += rd
+                    elif not r[_I_NATIVE]:
+                        hslot[2] += to
+                        hslot[4] += 1
+                        if fit_pt is not None:
+                            hslot[3].append(fit_pt)
                     if not r[_I_NATIVE]:
                         hr_has_non_nat[slot] = True
-                        if not r[_I_IS_RETRY_EFF]:
-                            raw_d = r[_I_DUR]
-                            if raw_d is not None and 1.0 <= raw_d <= 180.0 and ot >= 20 and (ot / raw_d) <= 800.0:
-                                hr_non_nat_pts[slot][(r[_I_PF], r[_I_MODEL])].append((ot, float(raw_d)))
+                        if fit_pt is not None:
+                            hr_non_nat_pts[slot][hkey].append(fit_pt)
 
             if not fuse_gap:
                 for r in gap_source_rows:
@@ -3811,7 +4472,9 @@ def _build_live_snapshot_attempt(
                 ld = len_dur[li]
                 lv = round(len_vis_tok[li] / ld, 1) if ld > 0.0 else 0.0
                 le = round(len_e2e_tok[li] / ld, 1) if ld > 0.0 else 0.0
-                lr, lr_est = _compute_bucket_otps_t(len_groups[li], local_fit_map, allow_local_fit=True)
+                lr, lr_est = _compute_bucket_otps_from_bm(
+                    len_bm[li], len_e2e_tok[li], ld, local_fit_map, allow_local_fit=True
+                )
                 if lr is not None:
                     len_has_raw = True
                     if lr_est:
@@ -3863,8 +4526,10 @@ def _build_live_snapshot_attempt(
                         for nslot in ((slot - 1) % 12, slot, (slot + 1) % 12):
                             for k_m, pts_m in hr_non_nat_pts[nslot].items():
                                 nbr_pts[k_m].extend(pts_m)
-                    slot_otps, slot_otps_est = _compute_bucket_otps_t(
-                        hr_rows[slot],
+                    slot_otps, slot_otps_est = _compute_bucket_otps_from_bm(
+                        hr_bm[slot],
+                        hr_e2e_tok[slot],
+                        hr_dur[slot],
                         local_fit_map,
                         allow_local_fit=True,
                         neighbor_pts_by_key=nbr_pts,

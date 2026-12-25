@@ -14,6 +14,7 @@ Respects:
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import json
 import math
 import os
@@ -29,6 +30,7 @@ from .common import (
     extract_json_object_after_key,
     is_safe_regular_file,
     iter_jsonl_bounded,
+    jsonl_boundary_fingerprint,
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
@@ -290,6 +292,9 @@ def parse_pi_file(
     file_path: Path,
     t3_sessions: dict[str, str] | None = None,
     sidecar_timings: dict[str, Any] | None = None,
+    *,
+    resume_state: dict[str, Any] | None = None,
+    out_state: dict[str, Any] | None = None,
 ) -> ParsedFileResult:
     """Parse one Pi / Oh My Pi session JSONL file (zero synthetic durations, scoped call_id)."""
     try:
@@ -298,25 +303,47 @@ def parse_pi_file(
         return ParsedFileResult(platform="Pi", file_path=str(file_path), mtime_ns=0, size_bytes=0, io_error=True)
 
     stem_low = file_path.stem.lower()
-    if stem_low in _GENERIC_STEMS and file_path.parent.name:
-        session_id = f"{file_path.parent.name}-{file_path.stem}"
-    else:
-        session_id = file_path.stem
-
     is_omp = ".omp" in file_path.parts
     t3_map = t3_sessions or {}
-    cwd = ""
-    session_name = ""
-    first_user_prompt = ""
-    current_model = ""
-    calls: list[CallEvent] = []
-    call_entry_ids: list[str] = []
-    entry_id_to_call: dict[str, CallEvent] = {}
-    prev_ts = 0.0
-    last_trigger_ts = 0.0
-    error_count = 0
-    checkpoint_count = 0
-    pending_compaction = False
+    start_offset = 0
+    start_line_idx = 1
+    if resume_state is not None and not sidecar_timings:
+        start_offset = int(resume_state["offset"])
+        start_line_idx = int(resume_state["last_line_idx"]) + 1
+        session_id = str(resume_state["session_id"])
+        cwd = str(resume_state["cwd"])
+        session_name = str(resume_state["session_name"])
+        first_user_prompt = str(resume_state["first_user_prompt"])
+        current_model = str(resume_state["current_model"])
+        calls: list[CallEvent] = [dc_replace(c) for c in resume_state["calls"]]
+        call_entry_ids: list[str] = list(resume_state["call_entry_ids"])
+        entry_id_to_call: dict[str, CallEvent] = {
+            eid: ev for eid, ev in zip(call_entry_ids, calls) if eid
+        }
+        prev_ts = float(resume_state["prev_ts"])
+        last_trigger_ts = float(resume_state["last_trigger_ts"])
+        error_count = int(resume_state["error_count"])
+        checkpoint_count = int(resume_state["checkpoint_count"])
+        pending_compaction = bool(resume_state["pending_compaction"])
+        last_line_idx = int(resume_state["last_line_idx"])
+    else:
+        if stem_low in _GENERIC_STEMS and file_path.parent.name:
+            session_id = f"{file_path.parent.name}-{file_path.stem}"
+        else:
+            session_id = file_path.stem
+        cwd = ""
+        session_name = ""
+        first_user_prompt = ""
+        current_model = ""
+        calls = []
+        call_entry_ids = []
+        entry_id_to_call = {}
+        prev_ts = 0.0
+        last_trigger_ts = 0.0
+        error_count = 0
+        checkpoint_count = 0
+        pending_compaction = False
+        last_line_idx = 0
 
     def _append_call(
         *,
@@ -430,6 +457,7 @@ def parse_pi_file(
             entry_id_to_call[raw_cid] = ev
         prev_ts = ts
 
+    offset_tracker: list[int] | None = [] if (out_state is not None and not sidecar_timings) else None
     try:
         for line_idx, (raw_line, tail_bytes, is_oversized) in enumerate(
             iter_jsonl_bounded(
@@ -437,9 +465,12 @@ def parse_pi_file(
                 max_line_bytes=_PI_LARGE_LINE,
                 head_keep=_PI_KEEP_BYTES,
                 tail_keep=_PI_KEEP_BYTES,
+                start_offset=start_offset,
+                offset_out=offset_tracker,
             ),
-            start=1,
+            start=start_line_idx,
         ):
+            last_line_idx = line_idx
             if not raw_line.strip():
                 continue
             # Fast-path oversized lines (>256 KB, e.g. giant toolResult stdout, base64 images, or huge write toolCall)
@@ -760,6 +791,34 @@ def parse_pi_file(
             size_bytes=st.st_size,
             io_error=True,
         )
+
+    if out_state is not None and not sidecar_timings and offset_tracker and len(offset_tracker) == 2 and offset_tracker[1] == 0:
+        end_off = offset_tracker[0]
+        if end_off > 0:
+            fp = jsonl_boundary_fingerprint(file_path, end_off)
+            if fp is not None:
+                out_state.clear()
+                out_state.update(
+                    {
+                        "platform": "Pi",
+                        "ino": st.st_ino,
+                        "offset": end_off,
+                        "fp": fp,
+                        "last_line_idx": last_line_idx,
+                        "session_id": session_id,
+                        "cwd": cwd,
+                        "session_name": session_name,
+                        "first_user_prompt": first_user_prompt,
+                        "current_model": current_model,
+                        "calls": [dc_replace(c) for c in calls],
+                        "call_entry_ids": list(call_entry_ids),
+                        "prev_ts": prev_ts,
+                        "last_trigger_ts": last_trigger_ts,
+                        "error_count": error_count,
+                        "checkpoint_count": checkpoint_count,
+                        "pending_compaction": pending_compaction,
+                    }
+                )
 
     # Enrich non-native Pi calls with optional sidecar timings (confluo-timing.jsonl / pi-tps exports)
     if calls and sidecar_timings:
