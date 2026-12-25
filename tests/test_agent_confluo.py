@@ -4239,7 +4239,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
             lookup_rate,
         )
 
-        self.assertGreaterEqual(SCHEMA_VERSION, 17)
+        self.assertGreaterEqual(SCHEMA_VERSION, 18)
 
         # 1. Audited model rate fixes & additions
         r_ds_pro = lookup_rate("deepseek/deepseek-v4-pro")
@@ -4272,7 +4272,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         self.assertEqual(long_context_multipliers("gpt-5.6-sol", 300_000), (2.0, 1.5))
         self.assertEqual(long_context_multipliers("gpt-5.4", 300_000), (2.0, 1.5))
         self.assertEqual(long_context_multipliers("gpt-5.4-mini", 300_000), (1.0, 1.0))
-        self.assertEqual(long_context_multipliers("gpt-6-luna", 300_000), (1.0, 1.0))
+        self.assertEqual(long_context_multipliers("gpt-6-luna", 300_000), (2.0, 1.5))
         self.assertEqual(long_context_multipliers("codex-auto-review", 300_000), (1.0, 1.0))
         self.assertEqual(long_context_multipliers("gemini-2.5-pro", 200_000), (1.0, 1.0))
         self.assertEqual(long_context_multipliers("gemini-2.5-pro", 200_001), (2.0, 1.5))
@@ -4388,7 +4388,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
                                         "cacheWrite": 0.0,
                                         "output": 0.012,
                                         "total": 0.048,
-                                        "totalFromProvider": False,
+                                        "totalFromProvider": True,
                                     },
                                 },
                             },
@@ -4413,7 +4413,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
                                         "cacheWrite": 0.0,
                                         "output": 0.006,
                                         "total": 0.024,
-                                        "totalFromProvider": False,
+                                        "totalFromProvider": True,
                                     },
                                 },
                             },
@@ -4438,6 +4438,31 @@ class TestParsersAndReconciliation(unittest.TestCase):
                                         "cacheWrite": 0.0,
                                         "output": 0.0198,
                                         "total": 0.0418,
+                                        "totalFromProvider": True,
+                                    },
+                                },
+                            },
+                        },
+                        {
+                            "type": "message",
+                            "id": "e4",
+                            "timestamp": _iso(now - 2),
+                            "message": {
+                                "role": "assistant",
+                                "provider": "antigravity",
+                                "model": "claude-opus-5-5",
+                                "content": [{"type": "text", "text": "stale-local-pi-catalog"}],
+                                "usage": {
+                                    "input": 100_000,
+                                    "cacheRead": 1_000_000,
+                                    "cacheWrite": 0,
+                                    "output": 10_000,
+                                    "cost": {
+                                        "input": 0.50,
+                                        "cacheRead": 0.50,
+                                        "cacheWrite": 0.0,
+                                        "output": 0.25,
+                                        "total": 1.25,
                                         "totalFromProvider": False,
                                     },
                                 },
@@ -4449,7 +4474,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 encoding="utf-8",
             )
             pi_res = parse_pi_file(pi_file)
-            self.assertEqual(len(pi_res.calls), 3)
+            self.assertEqual(len(pi_res.calls), 4)
             self.assertAlmostEqual(pi_res.calls[0].native_input_cost_usd or 0.0, 0.030, places=6)
             self.assertAlmostEqual(pi_res.calls[1].native_cache_read_cost_usd or 0.0, 0.003, places=6)
 
@@ -4497,6 +4522,263 @@ class TestParsersAndReconciliation(unittest.TestCase):
             p3_c, p3_s = rows[("Pi", "sess-ds:e3:3")]
             self.assertAlmostEqual(p3_c, 0.0418, places=6)
             self.assertAlmostEqual(p3_s, 0.638, places=6)
+
+            # Pi stale local estimate (totalFromProvider=False) on claude-opus-5-5 -> uses official $4/$0.20/$20!
+            # cost = 0.1*4 + 1.0*0.20 + 0.01*20 = $0.80, saved = 1.0*(4 - 0.20) = $3.80
+            p4_c, p4_s = rows[("Pi", "sess-ds:e4:4")]
+            self.assertAlmostEqual(p4_c, 0.80, places=6)
+            self.assertAlmostEqual(p4_s, 3.80, places=6)
+
+    def test_agy_checkpoint_tokens_fork_global_dedup_codex_samples_and_tier_refinements(self) -> None:
+        """Verify AGY CHECKPOINT capture, cross-session fork dedup, Codex sample dedup, and Gemini 1.8x priority."""
+        from agent_confluo.cache import TelemetryStore
+        from agent_confluo.parsers.codex import parse_codex_file
+        from agent_confluo.pricing import (
+            format_model_label,
+            has_explicit_rate,
+            lookup_rate,
+            service_tier_multiplier,
+        )
+
+        # 1. Pricing & service_tier refinements from T3 cross-audit
+        self.assertEqual(lookup_rate("gemini-4-helium").input_per_1m, 1.50)
+        self.assertEqual(format_model_label("gemini-4-helium", "Antigravity"), ("Gemini Helium", "std"))
+        self.assertEqual(lookup_rate("gpt-6-astra").input_per_1m, 10.00)
+        self.assertEqual(lookup_rate("gpt-6.3-astra").input_per_1m, 8.00)
+        self.assertEqual(lookup_rate("o3-pro").input_per_1m, 20.00)
+        self.assertEqual(service_tier_multiplier("priority", "gemini-4-neon"), 1.8)
+        self.assertEqual(service_tier_multiplier("priority", "gpt-6.3-astra"), 2.0)
+        self.assertTrue(has_explicit_rate("deepseek/deepseek-v4-pro"))
+        self.assertFalse(has_explicit_rate("custom/unmapped-local-llm-xyz"))
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _fv(fn: int, v: int) -> bytes:
+            return _varint((fn << 3) | 0) + _varint(v)
+
+        def _fb(fn: int, b: bytes) -> bytes:
+            return _varint((fn << 3) | 2) + _varint(len(b)) + b
+
+        def _mk_step_meta(
+            t1_s: int,
+            t8_s: int,
+            enum_id: int,
+            unc: int,
+            cr: int,
+            out_t: int,
+            thk: int,
+            rid: str,
+            orig_cid: str,
+        ) -> bytes:
+            usage = (
+                _fv(1, enum_id)
+                + _fv(2, unc)
+                + _fv(3, out_t)
+                + _fv(5, cr)
+                + _fv(9, thk)
+                + _fv(10, max(0, out_t - thk))
+                + _fb(11, rid.encode())
+            )
+            f1 = _fb(1, _fv(1, t1_s))
+            f8 = _fb(8, _fv(1, t8_s))
+            f20 = _fb(20, _fb(4, orig_cid.encode()))
+            return f1 + f8 + _fb(9, usage) + f20
+
+        now = int(time.time())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent_cid = "11111111-aaaa-4bbb-8ccc-000000000001"
+            fork_cid = "00000000-aaaa-4bbb-8ccc-000000000002"  # sorts BEFORE parent to test displacement!
+
+            # Parent conversation: 1 PLANNER_RESPONSE + 1 CHECKPOINT (with tokens) + 1 post-CHECKPOINT PLANNER_RESPONSE
+            for cid, is_fork in ((parent_cid, False), (fork_cid, True)):
+                tr = root / "agy" / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                tr.parent.mkdir(parents=True)
+                lines = [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(now - 200),
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 5000,
+                        "cache_read_tokens": 100_000,
+                        "output_tokens": 1000,
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "CHECKPOINT",
+                        "created_at": _iso(now - 150),
+                        "input_tokens": 8000,
+                        "cache_read_tokens": 500_000,
+                        "output_tokens": 12_000,
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(now - 100),
+                        "model": "gemini-4-neon-xhigh",
+                        "input_tokens": 20_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 500,
+                    },
+                ]
+                if is_fork:
+                    lines.append(
+                        {
+                            "step_index": 4,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": _iso(now - 50),
+                            "model": "gemini-4-neon-xhigh",
+                            "input_tokens": 2000,
+                            "cache_read_tokens": 22_000,
+                            "output_tokens": 400,
+                        }
+                    )
+                tr.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+                dbp = root / "agy" / "conversations" / f"{cid}.db"
+                dbp.parent.mkdir(parents=True, exist_ok=True)
+                dcon = sqlite3.connect(str(dbp))
+                dcon.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+                dcon.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB)")
+                # Shared pre-fork steps always carry origin_cid = parent_cid and identical response_ids!
+                dcon.execute(
+                    "INSERT INTO steps VALUES (1, 15, ?, NULL)",
+                    (_mk_step_meta(now - 200, now - 195, 1535, 5000, 100_000, 1000, 300, "resp_shared_1", parent_cid),),
+                )
+                dcon.execute(
+                    "INSERT INTO steps VALUES (2, 23, ?, NULL)",
+                    (_mk_step_meta(now - 150, now - 120, 1528, 8000, 500_000, 12_000, 4000, "resp_shared_cp", parent_cid),),
+                )
+                dcon.execute(
+                    "INSERT INTO steps VALUES (3, 15, ?, NULL)",
+                    (_mk_step_meta(now - 100, now - 96, 1535, 20_000, 0, 500, 100, "resp_shared_3", parent_cid),),
+                )
+                if is_fork:
+                    dcon.execute(
+                        "INSERT INTO steps VALUES (4, 15, ?, NULL)",
+                        (_mk_step_meta(now - 50, now - 47, 1535, 2000, 22_000, 400, 80, "resp_fork_own_4", fork_cid),),
+                    )
+                dcon.commit()
+                dcon.close()
+
+            # Codex primary rollout + auxiliary codex-samples file (1 overlapping resp_id + 1 unique sample resp_id)
+            cdx_sid = "01a2a9ba-e5a3-7b33-a33e-3fc5fa5c7f36"
+            rollout_p = root / "codex" / "sessions" / "2026" / "12" / f"rollout-{cdx_sid}.jsonl"
+            rollout_p.parent.mkdir(parents=True)
+            rollout_p.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "session_meta", "timestamp": _iso(now - 40), "payload": {"id": cdx_sid, "cwd": "/repo/demo"}},
+                        {"type": "turn_context", "timestamp": _iso(now - 39), "payload": {"model": "gpt-6.3-astra"}},
+                        {
+                            "type": "token_usage_record",
+                            "timestamp": _iso(now - 35),
+                            "payload": {
+                                "response_id": "resp_cdx_main_1",
+                                "usage": {"input_tokens": 50_000, "cached_input_tokens": 40_000, "output_tokens": 500},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sample_p = root / "codex" / "sessions" / "codex-samples" / "636f646578" / f"{cdx_sid}.jsonl"
+            sample_p.parent.mkdir(parents=True)
+            sample_p.write_text(
+                "\n".join(
+                    json.dumps(x)
+                    for x in [
+                        {"type": "session_meta", "payload": {"id": cdx_sid}},
+                        {"type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                        {
+                            "type": "token_usage_record",
+                            "timestamp": _iso(now - 35),
+                            "payload": {
+                                "response_id": "resp_cdx_main_1",
+                                "usage": {"input_tokens": 50_000, "cached_input_tokens": 40_000, "output_tokens": 500},
+                            },
+                        },
+                        {
+                            "type": "token_usage_record",
+                            "timestamp": _iso(now - 28),
+                            "payload": {
+                                "response_id": "resp_cdx_sample_only",
+                                "usage": {"input_tokens": 52_000, "cached_input_tokens": 50_000, "output_tokens": 60},
+                            },
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_samp = parse_codex_file(sample_p)
+            self.assertIsNone(res_samp.session)
+            self.assertEqual(len(res_samp.calls), 2)
+            self.assertEqual(res_samp.calls[0].dedup_rank, 1)
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "agy",
+                codex_root=root / "codex",
+                claude_root=root / "empty_cl",
+                pi_root=root / "empty_pi",
+                t3_db_paths=[],
+            )
+            try:
+                store.sync()
+                con = sqlite3.connect(str(store.db_path))
+                try:
+                    ag_rows = con.execute(
+                        "SELECT session_id, cmd, model_raw, uncached_input, cache_read, output_tokens, reasoning_tokens, duration_sec, is_compaction, dedup_key "
+                        "FROM calls WHERE platform = 'Antigravity' ORDER BY ts ASC"
+                    ).fetchall()
+                    cdx_rows = con.execute(
+                        "SELECT session_id, cmd, output_tokens, dedup_key, dedup_rank "
+                        "FROM calls WHERE platform = 'Codex' ORDER BY ts ASC"
+                    ).fetchall()
+                    cdx_sess = con.execute(
+                        "SELECT cwd FROM sessions WHERE platform = 'Codex' AND session_id = ?",
+                        (cdx_sid,),
+                    ).fetchone()
+                finally:
+                    con.close()
+            finally:
+                store.close()
+
+            # Antigravity: 3 shared calls belong strictly to parent_cid (ZERO fork double-count!) + 1 own call in fork_cid = 4 total!
+            self.assertEqual(len(ag_rows), 4)
+            self.assertEqual([r[0] for r in ag_rows], [parent_cid, parent_cid, parent_cid, fork_cid])
+            # Row 1 is CHECKPOINT: enriched with enum 1528 -> gemini-4-hydrogen-xhigh, thinking=4000, duration=30.0s!
+            cp_r = ag_rows[1]
+            self.assertEqual(cp_r[1], "checkpoint")
+            self.assertEqual(cp_r[2], "gemini-4-hydrogen-xhigh")
+            self.assertEqual((cp_r[3], cp_r[4], cp_r[5], cp_r[6]), (8000, 500_000, 12_000, 4000))
+            self.assertAlmostEqual(cp_r[7], 30.0, places=2)
+            self.assertEqual(cp_r[8], 0)
+            # Row 2 is post-CHECKPOINT cold-cache PLANNER_RESPONSE -> MUST retain is_compaction=1!
+            self.assertEqual(ag_rows[2][8], 1)
+
+            # Codex: overlapping resp_cdx_main_1 kept once (rank=0 from rollout), unique sample call added (rank=1)!
+            self.assertEqual(len(cdx_rows), 2)
+            self.assertEqual(cdx_rows[0][3], "cdx:resp_cdx_main_1")
+            self.assertEqual(cdx_rows[0][4], 0)
+            self.assertEqual(cdx_rows[1][1], "prompt_suggestion")
+            self.assertEqual(cdx_rows[1][3], "cdx:resp_cdx_sample_only")
+            self.assertEqual(cdx_rows[1][4], 1)
+            self.assertEqual(cdx_sess[0], "/repo/demo")
 
 
 if __name__ == "__main__":

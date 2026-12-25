@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import CallEvent, ParsedFileResult, SessionMeta
-from ..pricing import format_model_label
+from ..pricing import format_model_label, has_explicit_rate
 from .common import (
     classify_and_sanitize_error,
     clean_title,
@@ -127,6 +127,7 @@ def _parse_cost_field(cost_obj: dict[str, Any], key: str) -> float | None:
 
 def _parse_native_cost_parts(
     usage: dict[str, Any],
+    model_raw: str = "",
 ) -> tuple[float | None, float | None, float | None, float | None]:
     """Return `(total, input_cost, cache_read_cost, cache_write_cost)` from Pi `usage.cost`."""
     cost_obj = usage.get("cost")
@@ -135,10 +136,13 @@ def _parse_native_cost_parts(
     nc = _parse_cost_field(cost_obj, "total")
     if nc is None:
         return None, None, None, None
-    # Self-hosted / unpriced custom providers emit `total: 0, totalFromProvider: false`;
-    # return None so pricing.py computes transparent API-equivalent reference cost & cache savings.
-    if nc == 0.0 and cost_obj.get("totalFromProvider") is False:
-        return None, None, None, None
+    # When `totalFromProvider` is explicitly False, Pi did NOT receive a real provider bill —
+    # it multiplied tokens by its local static `models.json` catalog (which may be zero or stale,
+    # e.g. $5 Opus 4/5.0 rates on Opus 5.5). Fall back to Confluo's up-to-date 2026 pricing table
+    # whenever `total == 0` OR Confluo has an explicit pricing rule for this model.
+    if cost_obj.get("totalFromProvider") is False:
+        if nc == 0.0 or (model_raw and has_explicit_rate(model_raw)):
+            return None, None, None, None
     return (
         nc,
         _parse_cost_field(cost_obj, "input"),
@@ -396,7 +400,7 @@ def parse_pi_file(
         ts = ev_ts if ev_ts > 0 else st.st_mtime
         eff_model = model_raw or current_model or "unknown"
         mdisp, msub = format_model_label(eff_model, "Pi")
-        native_cost, native_in_cost, native_cr_cost, native_cw_cost = _parse_native_cost_parts(usage)
+        native_cost, native_in_cost, native_cr_cost, native_cw_cost = _parse_native_cost_parts(usage, eff_model)
 
         gap_sec = 0.0
         if prev_ts > 0 and ts > prev_ts:

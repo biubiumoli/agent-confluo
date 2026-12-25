@@ -33,6 +33,7 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("gemini-4-carbon", ModelRate(4.00, 0.20, 4.00, 20.00)),
     ("gemini-4-neon", ModelRate(3.00, 0.15, 3.00, 15.00)),
     ("gemini-4-hydrogen", ModelRate(1.50, 0.075, 1.50, 7.50)),
+    ("gemini-4-helium", ModelRate(1.50, 0.075, 1.50, 7.50)),
     ("gemini-helium", ModelRate(1.50, 0.075, 1.50, 7.50)),
     # Gemini 4 Argon is deprecated and routed to Carbon tier ($4 / $0.20 / $20)
     ("gemini-4-argon", ModelRate(4.00, 0.20, 4.00, 20.00)),
@@ -48,7 +49,7 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     # OpenAI / Codex family (Official OpenAI API Standard tier; most-specific mini/nano tiers first!)
     ("gpt-6.3-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
     ("gpt-6.2-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
-    ("gpt-6-astra", ModelRate(8.00, 0.40, 8.00, 40.00)),
+    ("gpt-6-astra", ModelRate(10.00, 1.00, 10.00, 50.00)),
     ("gpt-6.2-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
     ("gpt-6.1-sol", ModelRate(2.00, 0.10, 2.00, 10.00)),
     ("gpt-6.1-terra", ModelRate(1.00, 0.05, 1.00, 5.00)),
@@ -64,7 +65,7 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("gpt-5", ModelRate(1.50, 0.075, 1.50, 10.00)),
     ("codex-auto-review", ModelRate(0.60, 0.03, 0.60, 3.00)),
     ("codex-mini", ModelRate(0.50, 0.025, 0.50, 2.00)),
-    ("o3-pro", ModelRate(10.00, 2.50, 10.00, 40.00)),
+    ("o3-pro", ModelRate(20.00, 5.00, 20.00, 80.00)),
     ("o3-mini", ModelRate(1.10, 0.275, 1.10, 4.40)),
     ("o3", ModelRate(2.00, 0.50, 2.00, 8.00)),
     ("o4-mini", ModelRate(1.10, 0.275, 1.10, 4.40)),
@@ -160,10 +161,36 @@ def lookup_rate(model_raw: str) -> ModelRate:
     return _DEFAULT_RATE
 
 
-def service_tier_multiplier(service_tier: str) -> float:
-    """Return official API billing multiplier for a provider service tier (`priority`/`fast` = 2x, `flex` = 0.5x)."""
+@lru_cache(maxsize=4096)
+def has_explicit_rate(model_raw: str) -> bool:
+    """Return True when `model_raw` matches an explicit entry in `_PRICING_RULES` (not `_DEFAULT_RATE`)."""
+    m = (model_raw or "").strip().lower()
+    if "/" in m:
+        m = m.rsplit("/", 1)[-1]
+    if not m:
+        return False
+    for prefix, pat, _rate in _COMPILED_PRICING_RULES:
+        if m.startswith(prefix):
+            return True
+        if pat is not None and pat.search(m):
+            return True
+    return False
+
+
+def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
+    """Return official API billing multiplier for a provider service tier.
+
+    - OpenAI / Codex `priority`/`fast` = `2.0x`
+    - Google Gemini `priority`/`fast` = `1.8x`
+    - `flex` = `0.5x`
+    """
     st = (service_tier or "").strip().lower()
     if st in ("priority", "fast"):
+        m = (model_raw or "").strip().lower()
+        if "/" in m:
+            m = m.rsplit("/", 1)[-1]
+        if m.startswith("gemini"):
+            return 1.8
         return 2.0
     if st == "flex":
         return 0.5
@@ -173,7 +200,7 @@ def service_tier_multiplier(service_tier: str) -> float:
 def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, float]:
     """Return `(input_mult, output_mult)` for published long-context pricing tiers.
 
-    - OpenAI flagship models (`gpt-6` Astra/Sol/Terra, `gpt-5.6`, `gpt-5.4` non-mini/nano):
+    - OpenAI flagship/GPT-6 models (`gpt-6*`, `gpt-5.6*`, `gpt-5.4` non-mini/nano):
       requests with `total_input > 272_000` bill 2.0x input/cached-input and 1.5x output.
     - Google `gemini-2.5-pro`: requests with `total_input > 200_000` bill 2.0x input/cached-input and 1.5x output.
     - Gemini 4 and Claude 4/5 have flat context pricing (no >200K surcharge).
@@ -187,7 +214,7 @@ def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, f
         return 2.0, 1.5
     if total_input > 272_000:
         if (
-            (m.startswith("gpt-6") and "luna" not in m)
+            m.startswith("gpt-6")
             or m.startswith("gpt-5.6")
             or (m.startswith("gpt-5.4") and "mini" not in m and "nano" not in m)
         ):
@@ -236,7 +263,7 @@ def compute_cost_and_savings(
     ):
         rate = _GEMINI_38_FLASH_STD_RATE
 
-    tier_mult = service_tier_multiplier(service_tier)
+    tier_mult = service_tier_multiplier(service_tier, model_raw)
     total_in = max(0, uncached_input) + max(0, cache_read) + max(0, cache_write)
     lc_in_mult, lc_out_mult = long_context_multipliers(model_raw, total_in)
     in_mult = tier_mult * lc_in_mult
@@ -328,7 +355,7 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return _finish("Gemini 4 Carbon", "high" if "high" in low else "std")
     if low.startswith("gemini-4-argon"):
         return _finish("Gemini 4 Argon", "fast")
-    if low.startswith("gemini-helium"):
+    if low.startswith(("gemini-helium", "gemini-4-helium")):
         return _finish("Gemini Helium", "high" if "high" in low else "std")
     if low.startswith("gemini-3"):
         return _finish(raw.replace("-", " ").title(), "std")

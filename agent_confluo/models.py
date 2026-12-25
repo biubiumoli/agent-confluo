@@ -88,6 +88,8 @@ class CallEvent:
     native_input_cost_usd: float | None = None
     native_cache_read_cost_usd: float | None = None
     native_cache_write_cost_usd: float | None = None
+    dedup_key: str = ""
+    dedup_rank: int = 0
 
     @property
     def total_input(self) -> int:

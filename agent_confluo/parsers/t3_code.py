@@ -148,6 +148,20 @@ def default_t3_antigravity_conv_dirs() -> list[Path]:
     return out
 
 
+def default_t3_codex_sample_dirs() -> list[Path]:
+    """Discover T3-captured Codex out-of-band usage sample dirs (`<T3_HOME>/userdata/usage/codex-samples`)."""
+    out: list[Path] = []
+    seen: set[str] = set()
+    for d in _candidate_t3_dirs():
+        sdir = d / "usage" / "codex-samples"
+        if sdir.is_dir() and not sdir.is_symlink():
+            key = str(sdir)
+            if key not in seen:
+                seen.add(key)
+                out.append(sdir)
+    return out
+
+
 def _is_imported_t3_thread_id(val: Any) -> bool:
     return isinstance(val, str) and val.strip().lower().startswith("import:")
 

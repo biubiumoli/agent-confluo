@@ -133,6 +133,18 @@ def discover_codex_files_with_meta(
             else:
                 zst_cands.append((p, st))
 
+    # Optional read-only T3 out-of-band Codex usage samples (e.g. post-turn prompt suggestion calls
+    # captured on app-server that Codex CLI does not write to rollout.jsonl); isolated when `root` is passed.
+    if root is None:
+        from .t3_code import default_t3_codex_sample_dirs
+
+        for sdir in default_t3_codex_sample_dirs():
+            for p, st in scandir_safe_regular_files(sdir, (".jsonl",), recursive=True):
+                sp = str(p)
+                if sp not in plain_paths:
+                    files.append((p, st))
+                    plain_paths.add(sp)
+
     unindexed_recent_zst: list[Path] = []
     for p, st in zst_cands:
         # Prefer uncompressed sibling if both exist simultaneously during rotation
@@ -990,16 +1002,21 @@ def parse_codex_file(
                     is_retry=pending_retry or tur_is_err,
                     platform="Codex",
                 )
+                is_t3_sample_file = "codex-samples" in file_path.parts
                 tur_calls.append(
                     CallEvent(
                         platform="Codex",
                         session_id=session_id,
-                        call_id=f"{session_id}:{resp_id}" if resp_id else f"{session_id}:tur:{turn_idx}",
+                        call_id=(
+                            f"{session_id}:sample:{resp_id or turn_idx}"
+                            if is_t3_sample_file
+                            else (f"{session_id}:{resp_id}" if resp_id else f"{session_id}:tur:{turn_idx}")
+                        ),
                         ts=call_ts,
                         model_raw=cur_model,
                         model_display=mdisp,
                         model_sub=msub,
-                        client="native",
+                        client="t3" if is_t3_sample_file else "native",
                         uncached_input=uncached,
                         cache_read_tokens=c_read,
                         cache_write_tokens=c_write,
@@ -1009,7 +1026,7 @@ def parse_codex_file(
                         ttft_sec=ttft_sec,
                         tool_sec=round(pending_tool_sec, 2),
                         gap_sec=round(gap_sec, 1),
-                        cmd=pending_cmd,
+                        cmd="prompt_suggestion" if is_t3_sample_file else pending_cmd,
                         is_error=tur_is_err,
                         is_retry=pending_retry or tur_is_err,
                         is_compaction=is_compaction,
@@ -1018,6 +1035,8 @@ def parse_codex_file(
                         error_kind=tur_err_kind,
                         error_summary=tur_err_sum,
                         service_tier=cur_service_tier,
+                        dedup_key=f"cdx:{resp_id}" if resp_id else "",
+                        dedup_rank=1 if is_t3_sample_file else 0,
                     )
                 )
                 pending_tool_sec = 0.0
@@ -1100,11 +1119,24 @@ def parse_codex_file(
         if pe and pe != session_id:
             parent_session_id = pe
 
-    client = "t3" if (session_id.lower() in t3_map or "t3" in originator.lower()) else "native"
+    is_t3_sample_file = "codex-samples" in file_path.parts
+    client = "t3" if (is_t3_sample_file or session_id.lower() in t3_map or "t3" in originator.lower()) else "native"
     calls = [
         dc_replace(c, session_id=session_id, client=client) if (c.session_id != session_id or c.client != client) else c
         for c in calls
     ]
+    if is_t3_sample_file:
+        # Auxiliary T3 sample files attach calls to the parent Codex session without overwriting its SessionMeta
+        return ParsedFileResult(
+            platform="Codex",
+            file_path=str(file_path),
+            mtime_ns=st.st_mtime_ns,
+            size_bytes=st.st_size,
+            session=None,
+            calls=calls,
+            error_count=error_count,
+            checkpoint_count=checkpoint_count,
+        )
     if calls and calls[-1].cmd == "exec" and not calls[-1].is_retry:
         calls[-1] = dc_replace(calls[-1], cmd="final")
 

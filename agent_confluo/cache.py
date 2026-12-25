@@ -63,7 +63,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -330,6 +330,8 @@ class TelemetryStore:
                         thinking_sec REAL,
                         error_kind TEXT NOT NULL DEFAULT '',
                         error_summary TEXT NOT NULL DEFAULT '',
+                        dedup_key TEXT NOT NULL DEFAULT '',
+                        dedup_rank INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (platform, call_id)
                     );
 
@@ -339,6 +341,7 @@ class TelemetryStore:
                     CREATE INDEX IF NOT EXISTS idx_calls_sess ON calls(platform, session_id, turn_index);
                     CREATE INDEX IF NOT EXISTS idx_calls_client ON calls(client);
                     CREATE INDEX IF NOT EXISTS idx_calls_pf_sess_ts ON calls(platform, session_id, ts);
+                    CREATE INDEX IF NOT EXISTS idx_calls_dedup ON calls(platform, dedup_key) WHERE dedup_key != '';
                     CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_mtime ON indexed_files(platform, mtime_ns);
                     CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_rl ON indexed_files(platform, rate_limit_ts DESC) WHERE rate_limit_json IS NOT NULL;
                     """
@@ -2379,9 +2382,64 @@ class TelemetryStore:
             )
             sess_obj_by_pk[spk] = s
 
+        # Cross-session & cross-file global deduplication by provider response_id/request_id (`dedup_key`):
+        # - Intra-file: keep the best-ranked (lowest `(dedup_rank, ts, turn_index)`) event per `dedup_key`.
+        # - Cross-file: canonical origin (`dedup_rank=0`, e.g. parent AGY session or primary Codex rollout)
+        #   always beats secondary copies (`dedup_rank=1`, e.g. forked AGY history or T3 codex-samples).
+        deduped_calls = list(res.calls)
+        intra_best: dict[str, tuple[tuple[int, float, int], int]] = {}
+        for idx_c, c in enumerate(deduped_calls):
+            dk = str(c.dedup_key or "")
+            if not dk:
+                continue
+            rk = (int(c.dedup_rank or 0), float(c.ts), int(c.turn_index))
+            prev = intra_best.get(dk)
+            if prev is None or rk < prev[0]:
+                intra_best[dk] = (rk, idx_c)
+        if intra_best:
+            keep_idxs = {v[1] for v in intra_best.values()}
+            deduped_calls = [
+                c for idx_c, c in enumerate(deduped_calls)
+                if not c.dedup_key or idx_c in keep_idxs
+            ]
+
+        displaced_other_rows: list[tuple[str, str, str]] = []
+        cand_dkeys = sorted({str(c.dedup_key) for c in deduped_calls if c.dedup_key})
+        if cand_dkeys:
+            other_by_dk: dict[str, list[tuple[str, str, int, float, str]]] = {}
+            for off in range(0, len(cand_dkeys), 500):
+                chunk = cand_dkeys[off : off + 500]
+                ph = ",".join("?" for _ in chunk)
+                for dk_r, fp_r, cid_r, rk_r, ts_r, sid_r in con.execute(
+                    f"SELECT dedup_key, file_path, call_id, dedup_rank, ts, session_id "
+                    f"FROM calls WHERE platform = ? AND dedup_key IN ({ph}) AND file_path != ?",
+                    (res.platform, *chunk, res.file_path),
+                ).fetchall():
+                    other_by_dk.setdefault(str(dk_r), []).append(
+                        (str(fp_r), str(cid_r), int(rk_r), float(ts_r), str(sid_r))
+                    )
+            if other_by_dk:
+                kept_after_global = []
+                for c in deduped_calls:
+                    dk = str(c.dedup_key or "")
+                    others = other_by_dk.get(dk) if dk else None
+                    if not others:
+                        kept_after_global.append(c)
+                        continue
+                    cand_ord = (int(c.dedup_rank or 0), float(c.ts), str(c.session_id))
+                    best_other_ord = min((o[2], o[3], o[4]) for o in others)
+                    if best_other_ord <= cand_ord:
+                        # Another file already owns the canonical record for this provider call ID
+                        continue
+                    # This file holds the higher-priority canonical record -> displace stale copies
+                    for o_fp, o_cid, _, _, _ in others:
+                        displaced_other_rows.append((res.platform, o_cid, o_fp))
+                    kept_after_global.append(c)
+                deduped_calls = kept_after_global
+
         insert_call_by_pk: dict[tuple[str, str], tuple[Any, ...]] = {}
         call_cmp_by_pk: dict[tuple[str, str], tuple[Any, ...]] = {}
-        for c in res.calls:
+        for c in deduped_calls:
             cost, saved = compute_cost_and_savings(
                 c.model_raw,
                 c.uncached_input,
@@ -2407,6 +2465,8 @@ class TelemetryStore:
             rcnt_i = int(c.retry_count or 0)
             ek_s = str(c.error_kind or "")
             es_s = str(c.error_summary or "")
+            dk_s = str(c.dedup_key or "")
+            dr_i = int(c.dedup_rank or 0)
             cpk = (c.platform, c.call_id)
             insert_call_by_pk[cpk] = (
                 c.platform,
@@ -2442,6 +2502,8 @@ class TelemetryStore:
                 thk_v,
                 ek_s,
                 es_s,
+                dk_s,
+                dr_i,
             )
             call_cmp_by_pk[cpk] = (
                 c.platform,
@@ -2476,6 +2538,13 @@ class TelemetryStore:
                 thk_v,
                 ek_s,
                 es_s,
+                dk_s,
+                dr_i,
+            )
+        if displaced_other_rows:
+            con.executemany(
+                "DELETE FROM calls WHERE platform = ? AND call_id = ? AND file_path = ?",
+                displaced_other_rows,
             )
         new_meta = (
             int(res.error_count),
@@ -2501,7 +2570,8 @@ class TelemetryStore:
                     total_input, total_tokens, cost_usd, saved_usd,
                     duration_sec, ttft_sec, tool_sec, gap_sec,
                     cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                    retry_count, decode_sec, thinking_sec, error_kind, error_summary
+                    retry_count, decode_sec, thinking_sec, error_kind, error_summary,
+                    dedup_key, dedup_rank
                 ) VALUES (
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?,
@@ -2509,7 +2579,8 @@ class TelemetryStore:
                     ?, ?, ?, ?,
                     ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?,
+                    ?, ?
                 )
                 """
         _INSERT_SESS_SQL = """
@@ -2565,7 +2636,8 @@ class TelemetryStore:
                            total_input, total_tokens, cost_usd, saved_usd,
                            duration_sec, ttft_sec, tool_sec, gap_sec,
                            cmd, is_error, is_retry, is_compaction, has_native_timing, turn_index,
-                           retry_count, decode_sec, thinking_sec, error_kind, error_summary
+                           retry_count, decode_sec, thinking_sec, error_kind, error_summary,
+                           dedup_key, dedup_rank
                     FROM calls WHERE file_path = ?
                     """,
                     (res.file_path,),
@@ -2573,7 +2645,7 @@ class TelemetryStore:
                     t = tuple(r)
                     old_calls_by_pk[(str(t[0]), str(t[2]))] = t
 
-            if old_meta == new_meta and old_sess_by_pk == sess_by_pk and old_calls_by_pk == call_cmp_by_pk:
+            if not displaced_other_rows and old_meta == new_meta and old_sess_by_pk == sess_by_pk and old_calls_by_pk == call_cmp_by_pk:
                 con.execute(
                     "UPDATE indexed_files SET mtime_ns = ?, size_bytes = ? WHERE file_path = ?",
                     (res.mtime_ns, res.size_bytes, res.file_path),
