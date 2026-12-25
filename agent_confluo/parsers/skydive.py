@@ -35,6 +35,8 @@ _RUN_GAP_SEC = 60.0
 _CACHE_LOCK = threading.Lock()
 _PARSED_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
 _ACT_CACHE: dict[str, tuple[tuple[int, int, int, int], dict[str, dict[str, float]]]] = {}
+_ACT_INFLIGHT: dict[str, tuple[threading.Event, float, list[dict[str, dict[str, float]] | None]]] = {}
+_ACT_LOAD_TIMEOUT_SEC = 0.5
 
 # Published / baseline weekly Skydive full-quota hours by OpenAI plan_type (used only when
 # no pure-Skydive empty window is available in the current 7d cycle for dynamic calibration).
@@ -68,25 +70,36 @@ def default_skydive_root() -> Path:
 
 
 def default_skydive_activity_db(root: Path | None = None) -> Path | None:
-    """Resolve Skydive's `LocalInputStatistics/activity.sqlite3` (isolated when `root` is custom)."""
+    """Resolve Skydive's `LocalInputStatistics/activity.sqlite3` (isolated when `root` is custom).
+
+    On macOS 14+, `~/Library/Group Containers/<TeamID>.*` is MACL-protected by
+    `kTCCServiceSystemPolicyAppData`, so opening it from a background LaunchAgent or
+    ad-hoc binary pops a modal OS prompt and blocks kernel `open()` indefinitely until
+    clicked. We therefore skip the macOS Group Container by default unless explicitly
+    opted in via `AGENT_CONFLUO_SKYDIVE_GROUP_CONTAINER=1`.
+    """
     if root is not None:
         local_cand = root / "LocalInputStatistics" / "activity.sqlite3"
         return local_cand if (local_cand.is_file() and not local_cand.is_symlink()) else None
-    if sys.platform == "darwin":
-        gc = (
-            Path.home()
-            / "Library"
-            / "Group Containers"
-            / "2DC432GLL2.com.openai.sky.Skydive"
-            / "Library"
-            / "Application Support"
-            / "LocalInputStatistics"
-            / "activity.sqlite3"
-        )
-        if gc.is_file() and not gc.is_symlink():
-            return gc
     cand = default_skydive_root() / "LocalInputStatistics" / "activity.sqlite3"
-    return cand if (cand.is_file() and not cand.is_symlink()) else None
+    if cand.is_file() and not cand.is_symlink():
+        return cand
+    if sys.platform == "darwin":
+        allow_gc = os.environ.get("AGENT_CONFLUO_SKYDIVE_GROUP_CONTAINER", "").strip().lower()
+        if allow_gc in ("1", "true", "yes", "on"):
+            gc = (
+                Path.home()
+                / "Library"
+                / "Group Containers"
+                / "2DC432GLL2.com.openai.sky.Skydive"
+                / "Library"
+                / "Application Support"
+                / "LocalInputStatistics"
+                / "activity.sqlite3"
+            )
+            if gc.is_file() and not gc.is_symlink():
+                return gc
+    return None
 
 
 def discover_skydive_dbs(root: Path | None = None) -> list[Path]:
@@ -141,18 +154,8 @@ def _percentile_sorted(vals: list[float], p: float) -> float | None:
     return round(vals[idx], 2)
 
 
-def _load_skydive_activity_hours(root: Path | None = None) -> dict[str, dict[str, float]]:
-    """Load per-hour Skydive desktop input counters from `activity.sqlite3` strictly read-only."""
-    adb = default_skydive_activity_db(root)
-    if adb is None:
-        return {}
-    sig = _db_stat_sig(adb)
-    key = str(adb)
-    if sig is not None:
-        with _CACHE_LOCK:
-            cached = _ACT_CACHE.get(key)
-            if cached is not None and cached[0] == sig:
-                return cached[1]
+def _read_activity_sqlite_ro(adb: Path) -> dict[str, dict[str, float]] | None:
+    """Read `activity.sqlite3` in strict read-only URI mode; return None on SQLite/OS error."""
     by_hour: dict[str, dict[str, float]] = {}
     con: sqlite3.Connection | None = None
     try:
@@ -167,18 +170,81 @@ def _load_skydive_activity_hours(root: Path | None = None) -> dict[str, dict[str
                 except (TypeError, ValueError):
                     continue
                 by_hour.setdefault(str(hr), {})[str(metric)] = val
-    except sqlite3.Error:
-        return {}
+        return by_hour
+    except (sqlite3.Error, OSError):
+        return None
     finally:
         if con is not None:
             try:
                 con.close()
             except Exception:
                 pass
+
+
+def _load_skydive_activity_hours(
+    root: Path | None = None,
+    *,
+    timeout_sec: float = _ACT_LOAD_TIMEOUT_SEC,
+) -> dict[str, dict[str, float]]:
+    """Load per-hour Skydive desktop input counters strictly read-only with bounded non-blocking probe.
+
+    Single-flight isolation prevents a stalled OS open() (e.g., macOS TCC AppData prompt or
+    locked volume) from ever freezing HTTP snapshot handlers or leaking blocked threads.
+    """
+    adb = default_skydive_activity_db(root)
+    if adb is None:
+        return {}
+    sig = _db_stat_sig(adb)
+    key = str(adb)
     if sig is not None:
         with _CACHE_LOCK:
-            _ACT_CACHE[key] = (sig, by_hour)
-    return by_hour
+            cached = _ACT_CACHE.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
+
+    now_mono = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _ACT_CACHE.get(key)
+        if sig is not None and cached is not None and cached[0] == sig:
+            return cached[1]
+        existing = _ACT_INFLIGHT.get(key)
+        if existing is not None:
+            ev, started_mono, result_box = existing
+            spawn_worker = False
+        else:
+            ev = threading.Event()
+            started_mono = now_mono
+            result_box = [None]
+            _ACT_INFLIGHT[key] = (ev, started_mono, result_box)
+            spawn_worker = True
+
+    if spawn_worker:
+        def _worker() -> None:
+            try:
+                res = _read_activity_sqlite_ro(adb)
+                result_box[0] = res
+                if res is not None and sig is not None:
+                    with _CACHE_LOCK:
+                        _ACT_CACHE[key] = (sig, res)
+            finally:
+                with _CACHE_LOCK:
+                    cur = _ACT_INFLIGHT.get(key)
+                    if cur is not None and cur[0] is ev:
+                        _ACT_INFLIGHT.pop(key, None)
+                ev.set()
+
+        t = threading.Thread(target=_worker, name="confluo-skydive-act", daemon=True)
+        t.start()
+
+    rem = max(0.0, float(timeout_sec) - (time.monotonic() - started_mono))
+    if rem > 0.0:
+        ev.wait(timeout=rem)
+    if ev.is_set():
+        res = result_box[0]
+        return res if res is not None else {}
+    with _CACHE_LOCK:
+        prev = _ACT_CACHE.get(key)
+        return prev[1] if prev is not None else {}
 
 
 def _empty_input_stats() -> dict[str, Any]:

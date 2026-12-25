@@ -3735,6 +3735,87 @@ class TestParsersAndReconciliation(unittest.TestCase):
             self.assertAlmostEqual(tot_t_sec, r1["activeSec"], delta=0.5)
             self.assertAlmostEqual(tot_t_pct, r1["quotaEstPct"], delta=0.2)
 
+    def test_skydive_activity_db_macos_group_container_opt_in_and_nonblocking_timeout(self) -> None:
+        """macOS Group Container activity DB must be opt-in and never deadlock snapshot threads on stalled open()."""
+        import os as _os
+        import threading as _threading
+        from unittest import mock as _mock
+
+        from agent_confluo.parsers import skydive as _sky
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            gc_db = (
+                fake_home
+                / "Library"
+                / "Group Containers"
+                / "2DC432GLL2.com.openai.sky.Skydive"
+                / "Library"
+                / "Application Support"
+                / "LocalInputStatistics"
+                / "activity.sqlite3"
+            )
+            gc_db.parent.mkdir(parents=True)
+            gc_db.write_bytes(b"")
+
+            # 1. Default on macOS must NOT touch Group Containers (avoids TCC AppData modal hang)
+            with (
+                _mock.patch.object(_sky.sys, "platform", "darwin"),
+                _mock.patch.object(_sky.Path, "home", return_value=fake_home),
+                _mock.patch.dict(_os.environ, {"AGENT_CONFLUO_SKYDIVE_GROUP_CONTAINER": ""}, clear=False),
+            ):
+                self.assertIsNone(_sky.default_skydive_activity_db(root=None))
+
+            # 2. Explicit opt-in enables Group Container lookup on macOS
+            with (
+                _mock.patch.object(_sky.sys, "platform", "darwin"),
+                _mock.patch.object(_sky.Path, "home", return_value=fake_home),
+                _mock.patch.dict(_os.environ, {"AGENT_CONFLUO_SKYDIVE_GROUP_CONTAINER": "1"}, clear=False),
+            ):
+                self.assertEqual(_sky.default_skydive_activity_db(root=None), gc_db)
+
+            # 3. Single-flight bounded timeout prevents stalled open() from hanging callers or piling up threads
+            custom_root = Path(tmp) / "sky_custom"
+            act_db = custom_root / "LocalInputStatistics" / "activity.sqlite3"
+            act_db.parent.mkdir(parents=True)
+            act_db.write_bytes(b"placeholder")
+            unblock = _threading.Event()
+            call_count = 0
+
+            def _stalled_reader(_path: Path):
+                nonlocal call_count
+                call_count += 1
+                unblock.wait(timeout=5.0)
+                return {"2026-12-26T05": {"clicks": 77.0}}
+
+            try:
+                with _mock.patch.object(_sky, "_read_activity_sqlite_ro", side_effect=_stalled_reader):
+                    t0 = time.monotonic()
+                    r_first = _sky._load_skydive_activity_hours(custom_root, timeout_sec=0.05)
+                    t1 = time.monotonic()
+                    r_second = _sky._load_skydive_activity_hours(custom_root, timeout_sec=0.05)
+                    t2 = time.monotonic()
+                    self.assertEqual(r_first, {})
+                    self.assertEqual(r_second, {})
+                    self.assertLess(t1 - t0, 0.5)
+                    self.assertLess(t2 - t1, 0.04)  # immediate non-blocking return while probe is already past timeout
+                    self.assertEqual(call_count, 1)  # single-flight: zero duplicate stalled threads
+                    unblock.set()
+                    # Wait briefly for single worker to finish & populate cache
+                    deadline = time.monotonic() + 2.0
+                    res_after = {}
+                    while time.monotonic() < deadline:
+                        res_after = _sky._load_skydive_activity_hours(custom_root, timeout_sec=0.2)
+                        if res_after:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(res_after.get("2026-12-26T05", {}).get("clicks"), 77.0)
+            finally:
+                unblock.set()
+                with _sky._CACHE_LOCK:
+                    _sky._ACT_CACHE.pop(str(act_db), None)
+                    _sky._ACT_INFLIGHT.pop(str(act_db), None)
+
     def test_codex_app_server_quota_sync_staleness_and_merge(self) -> None:
         """Issue #5: on-demand codex app-server quota sync, freshness merge, staleness & cache coexistence."""
         from datetime import datetime, timezone
