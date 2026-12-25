@@ -1891,6 +1891,28 @@ class TestParsersAndReconciliation(unittest.TestCase):
         self.assertEqual(len(labels), 14 * 6 + 3)
         self.assertAlmostEqual(end_ts - start_ts, len(labels) * 600.0, delta=1.0)
 
+        # 1b. Rolling `1d` & `1h` grids MUST cover exact full 24h / 1h (`floor_1m(now) - 86400` / `- 3600`)
+        # without prematurely truncating the trailing 1-9 minutes, while remaining deterministic within a minute!
+        roll_dt = datetime(2026, 12, 26, 5, 1, 30).astimezone()
+        roll_ts = roll_dt.timestamp()
+        roll_min_ts = roll_dt.replace(second=0, microsecond=0).timestamp()
+        s1d, e1d, st1d, lb1d = _build_time_grid("1d", roll_ts)
+        self.assertAlmostEqual(s1d, roll_min_ts - 86400.0, places=3)
+        self.assertGreaterEqual(e1d, roll_ts)
+        self.assertEqual(lb1d[0], "05:00")
+        self.assertEqual(lb1d[-1], "05:00")
+        self.assertEqual(len(st1d), 145)
+        self.assertLessEqual(st1d[0], s1d)
+        # Deterministic across sub-second jitter within the same minute (preserves cloud pack SHA-256 stability)
+        self.assertEqual(_build_time_grid("1d", roll_ts)[:2], _build_time_grid("1d", roll_ts + 0.5)[:2])
+        s1h, e1h, st1h, lb1h = _build_time_grid("1h", roll_ts)
+        self.assertAlmostEqual(s1h, roll_min_ts - 3600.0, places=3)
+        self.assertGreaterEqual(e1h, roll_ts)
+        self.assertEqual(lb1h[0], "04:01")
+        self.assertEqual(lb1h[-1], "05:01")
+        self.assertEqual(len(st1h), 61)
+        self.assertLessEqual(st1h[0], s1h)
+
         # 2. Demo snapshot supports `today`
         demo_today = build_demo_snapshot(rng="today")
         self.assertEqual(demo_today["meta"]["rng"], "today")

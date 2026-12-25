@@ -218,10 +218,11 @@ def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float]
 
     _lt = time.localtime
     if rng == "1h":
-        end_dt = now_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
-        end_ts = end_dt.timestamp()
-        start_ts = end_ts - nb * 60.0
-        starts = [start_ts + i * 60.0 for i in range(nb)]
+        now_min_ts = now_dt.replace(second=0, microsecond=0).timestamp()
+        start_ts = now_min_ts - nb * 60.0
+        end_ts = now_min_ts + 60.0
+        nb_1h = max(nb, math.ceil((end_ts - start_ts) / 60.0))
+        starts = [start_ts + i * 60.0 for i in range(nb_1h)]
         labels = [f"{t.tm_hour:02d}:{t.tm_min:02d}" for t in (_lt(s) for s in starts)]
         return start_ts, end_ts, starts, labels
 
@@ -236,11 +237,16 @@ def _build_time_grid(rng: str, now_ts: float) -> tuple[float, float, list[float]
         return start_ts, end_ts, starts, labels
 
     if rng == "1d":
+        now_min_ts = now_dt.replace(second=0, microsecond=0).timestamp()
+        start_ts = now_min_ts - nb * 600.0
         floored_min = (now_dt.minute // 10) * 10
         end_dt = now_dt.replace(minute=floored_min, second=0, microsecond=0) + timedelta(minutes=10)
         end_ts = end_dt.timestamp()
-        start_ts = end_ts - nb * 600.0
-        starts = [start_ts + i * 600.0 for i in range(nb)]
+        gs_dt = _local_dt(start_ts)
+        gs_min = (gs_dt.minute // 10) * 10
+        grid_start_ts = gs_dt.replace(minute=gs_min, second=0, microsecond=0).timestamp()
+        nb_1d = max(nb, math.ceil((end_ts - grid_start_ts) / 600.0))
+        starts = [grid_start_ts + i * 600.0 for i in range(nb_1d)]
         labels = [f"{t.tm_hour:02d}:{t.tm_min:02d}" for t in (_lt(s) for s in starts)]
         return start_ts, end_ts, starts, labels
 
