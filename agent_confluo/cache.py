@@ -1778,6 +1778,7 @@ class TelemetryStore:
                 failed_tail_paths: set[str] = set()
                 self._active_tail_hints: dict[str, dict[str, Any]] = {}
                 self._pending_tail_committed: dict[str, tuple[Any, Any, Any]] = {}
+                self._pending_displaced_turn_keys: set[tuple[str, str]] = set()
                 try:
                     for pf, path, res, resume_st, out_st in parsed_files:
                         _ensure_write_tx()
@@ -1841,8 +1842,11 @@ class TelemetryStore:
                             for c in res.calls:
                                 touched_turn_keys.add((c.platform, c.session_id))
                 finally:
+                    if self._pending_displaced_turn_keys:
+                        touched_turn_keys.update(self._pending_displaced_turn_keys)
                     self._active_tail_hints = {}
                     self._pending_tail_committed = {}
+                    self._pending_displaced_turn_keys = set()
 
                 # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
                 # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
@@ -2432,8 +2436,11 @@ class TelemetryStore:
                         # Another file already owns the canonical record for this provider call ID
                         continue
                     # This file holds the higher-priority canonical record -> displace stale copies
-                    for o_fp, o_cid, _, _, _ in others:
+                    displaced_tkeys = getattr(self, "_pending_displaced_turn_keys", None)
+                    for o_fp, o_cid, _, _, o_sid in others:
                         displaced_other_rows.append((res.platform, o_cid, o_fp))
+                        if isinstance(displaced_tkeys, set):
+                            displaced_tkeys.add((res.platform, o_sid))
                     kept_after_global.append(c)
                 deduped_calls = kept_after_global
 

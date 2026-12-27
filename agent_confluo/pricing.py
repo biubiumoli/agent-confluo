@@ -89,15 +89,26 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("claude-opus-4.5", ModelRate(5.00, 0.50, 6.25, 25.00)),
     ("claude-opus-4-1", ModelRate(15.00, 1.50, 18.75, 75.00)),
     ("claude-opus-4.1", ModelRate(15.00, 1.50, 18.75, 75.00)),
-    ("claude-opus-4", ModelRate(5.00, 0.50, 6.25, 25.00)),
+    ("claude-opus-4", ModelRate(15.00, 1.50, 18.75, 75.00)),
     ("claude-sonnet-4", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-haiku-4-5", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude-haiku-4.5", ModelRate(1.00, 0.10, 1.25, 5.00)),
     ("claude-haiku-4", ModelRate(0.80, 0.08, 1.00, 4.00)),
     ("claude-3-opus", ModelRate(15.00, 1.50, 18.75, 75.00)),
+    ("claude-3-0-opus", ModelRate(15.00, 1.50, 18.75, 75.00)),
+    ("claude-3.0-opus", ModelRate(15.00, 1.50, 18.75, 75.00)),
     ("claude-3-7-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-3.7-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-3-5-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-3.5-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-3-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-3-0-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
+    ("claude-3.0-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-3-5-haiku", ModelRate(0.80, 0.08, 1.00, 4.00)),
+    ("claude-3.5-haiku", ModelRate(0.80, 0.08, 1.00, 4.00)),
+    ("claude-3-haiku", ModelRate(0.25, 0.03, 0.30, 1.25)),
+    ("claude-3-0-haiku", ModelRate(0.25, 0.03, 0.30, 1.25)),
+    ("claude-3.0-haiku", ModelRate(0.25, 0.03, 0.30, 1.25)),
     ("claude-opus", ModelRate(5.00, 0.50, 6.25, 25.00)),
     ("claude-sonnet", ModelRate(3.00, 0.30, 3.75, 15.00)),
     ("claude-haiku", ModelRate(1.00, 0.10, 1.25, 5.00)),
@@ -134,10 +145,44 @@ _DEFAULT_RATE = ModelRate(2.00, 0.20, 2.00, 10.00)
 _GEMINI_38_FLASH_STD_TS = 1798761600.0  # 2027-01-01T00:00:00Z (intro pricing ends 2026-12-31T23:59:59Z)
 _GEMINI_38_FLASH_STD_RATE = ModelRate(1.50, 0.15, 1.50, 7.50)
 
-_COMPILED_PRICING_RULES: tuple[tuple[str, re.Pattern[str] | None, ModelRate], ...] = tuple(
+# Broad family-level fallback prefixes (kept for unpriced/subscription estimates, but
+# excluded from overriding non-zero BYOK/Pi native catalog costs in `has_specific_model_rate`).
+_GENERIC_FAMILY_PREFIXES: frozenset[str] = frozenset(
+    {
+        "gemini",
+        "claude",
+        "claude-opus",
+        "claude-sonnet",
+        "claude-haiku",
+        "deepseek",
+        "qwen",
+    }
+)
+
+# Strip colon-separated provider prefixes (`google:gemini-2.5-pro`, `vertex_ai:google:gemini-2.5-pro`, `openai:o3`)
+# ONLY when the RHS begins with a known model family or vendor/region prefix — NEVER strip colon tag suffixes
+# such as `:free`, `:thinking`, `:beta`, `:online`, `:nitro`, `:exacto`, `:high`, or Bedrock `:0`.
+_COLON_PFX_SEG_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
+_KNOWN_COLON_RHS_RE = re.compile(
+    r"^(?:gemini|gpt|o3(?:$|[-_.@:])|o4(?:$|[-_.@:])|codex|claude|deepseek|qwen|"
+    r"(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
+    r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|vertex|vertex_ai|bedrock|openrouter|azure|fireworks|together|groq)[.:])"
+)
+_VENDOR_DOT_PFX_RE = re.compile(
+    r"^(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
+    r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|vertex|bedrock)\."
+)
+
+# Tuple layout: (prefix, allow_startswith, boundary_regex, rate)
+_COMPILED_PRICING_RULES: tuple[tuple[str, bool, re.Pattern[str], ModelRate], ...] = tuple(
     (
         prefix,
-        re.compile(rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:0-9])") if len(prefix) >= 3 else None,
+        len(prefix) >= 3,
+        re.compile(
+            rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:0-9])"
+            if len(prefix) >= 3
+            else rf"(?:^|[-_.@:]){re.escape(prefix)}(?:$|[-_.@:])"
+        ),
         rate,
     )
     for prefix, rate in _PRICING_RULES
@@ -146,35 +191,56 @@ _CLAUDE_VER_RE = re.compile(r"claude-(opus|sonnet|haiku)-(\d{1,2})(?:[-.](\d{1,2
 _CLAUDE3_VER_RE = re.compile(r"claude-3(?:[-.](\d{1,2}))?-(opus|sonnet|haiku)")
 
 
-@lru_cache(maxsize=4096)
-def lookup_rate(model_raw: str) -> ModelRate:
+def normalize_model_id(model_raw: str) -> str:
+    """Normalize provider-prefixed model IDs while preserving OpenRouter/tag colon suffixes (`:free`, `:thinking`, `:high`, `:0`)."""
     m = (model_raw or "").strip().lower()
-    # Strip multi-level provider prefixes like "openrouter/openai/gpt-5.4" -> "gpt-5.4"
+    if not m:
+        return ""
     if "/" in m:
         m = m.rsplit("/", 1)[-1]
-    for prefix, pat, rate in _COMPILED_PRICING_RULES:
-        if m.startswith(prefix):
-            return rate
-        # Boundary-safe match so e.g. "o3" never hijacks "qwen-pro3", while supporting Bedrock/Vertex delimiters
-        if pat is not None and pat.search(m):
-            return rate
-    return _DEFAULT_RATE
+    for _ in range(4):
+        if ":" not in m:
+            break
+        left, right = m.split(":", 1)
+        if _COLON_PFX_SEG_RE.fullmatch(left) and _KNOWN_COLON_RHS_RE.search(right):
+            m = right
+        else:
+            break
+    m = _VENDOR_DOT_PFX_RE.sub("", m)
+    return m
+
+
+@lru_cache(maxsize=4096)
+def _match_pricing_rule(model_raw: str) -> tuple[str, ModelRate] | None:
+    m = normalize_model_id(model_raw)
+    if not m:
+        return None
+    for prefix, allow_sw, pat, rate in _COMPILED_PRICING_RULES:
+        if allow_sw and m.startswith(prefix):
+            return prefix, rate
+        # Boundary-safe match so e.g. "o3" matches "openai:o3"/"o3-2025-04-16" yet never hijacks "qwen-pro3"/"foo3"
+        if pat.search(m):
+            return prefix, rate
+    return None
+
+
+@lru_cache(maxsize=4096)
+def lookup_rate(model_raw: str) -> ModelRate:
+    hit = _match_pricing_rule(model_raw)
+    return hit[1] if hit is not None else _DEFAULT_RATE
 
 
 @lru_cache(maxsize=4096)
 def has_explicit_rate(model_raw: str) -> bool:
-    """Return True when `model_raw` matches an explicit entry in `_PRICING_RULES` (not `_DEFAULT_RATE`)."""
-    m = (model_raw or "").strip().lower()
-    if "/" in m:
-        m = m.rsplit("/", 1)[-1]
-    if not m:
-        return False
-    for prefix, pat, _rate in _COMPILED_PRICING_RULES:
-        if m.startswith(prefix):
-            return True
-        if pat is not None and pat.search(m):
-            return True
-    return False
+    """Return True when `model_raw` matches any entry in `_PRICING_RULES` (not `_DEFAULT_RATE`)."""
+    return _match_pricing_rule(model_raw) is not None
+
+
+@lru_cache(maxsize=4096)
+def has_specific_model_rate(model_raw: str) -> bool:
+    """Return True only when `model_raw` matches a specific model rule (excluding broad family fallbacks)."""
+    hit = _match_pricing_rule(model_raw)
+    return hit is not None and hit[0] not in _GENERIC_FAMILY_PREFIXES
 
 
 def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
@@ -186,9 +252,7 @@ def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
     """
     st = (service_tier or "").strip().lower()
     if st in ("priority", "fast"):
-        m = (model_raw or "").strip().lower()
-        if "/" in m:
-            m = m.rsplit("/", 1)[-1]
+        m = normalize_model_id(model_raw)
         if m.startswith("gemini"):
             return 1.8
         return 2.0
@@ -207,9 +271,7 @@ def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, f
     """
     if total_input <= 200_000:
         return 1.0, 1.0
-    m = (model_raw or "").strip().lower()
-    if "/" in m:
-        m = m.rsplit("/", 1)[-1]
+    m = normalize_model_id(model_raw)
     if m.startswith("gemini-2.5-pro"):
         return 2.0, 1.5
     if total_input > 272_000:
@@ -251,9 +313,7 @@ def compute_cost_and_savings(
 ) -> tuple[float, float]:
     """Return `(cost_usd, net_cache_savings_usd)` respecting service tiers, long-context tiers, 1h cache writes, and Pi native cost parts."""
     rate = lookup_rate(model_raw)
-    m_clean = (model_raw or "").strip().lower()
-    if "/" in m_clean:
-        m_clean = m_clean.rsplit("/", 1)[-1]
+    m_clean = normalize_model_id(model_raw)
     if (
         call_ts is not None
         and not isinstance(call_ts, bool)

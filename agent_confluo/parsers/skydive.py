@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .common import clean_title
+from .common import clean_title, open_third_party_sqlite_ro
 
 _RUN_GAP_SEC = 60.0
 _CACHE_LOCK = threading.Lock()
@@ -155,30 +155,25 @@ def _percentile_sorted(vals: list[float], p: float) -> float | None:
 
 
 def _read_activity_sqlite_ro(adb: Path) -> dict[str, dict[str, float]] | None:
-    """Read `activity.sqlite3` in strict read-only URI mode; return None on SQLite/OS error."""
+    """Read `activity.sqlite3` via isolated read-only SQLite helper (zero sidecars in source dir)."""
     by_hour: dict[str, dict[str, float]] = {}
-    con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=1.0)
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        if "activity" in tables:
-            for hr, metric, total in con.execute("SELECT local_hour, metric, total FROM activity").fetchall():
-                if not hr or not metric or total is None:
-                    continue
-                try:
-                    val = float(total)
-                except (TypeError, ValueError):
-                    continue
-                by_hour.setdefault(str(hr), {})[str(metric)] = val
-        return by_hour
+        with open_third_party_sqlite_ro(adb, root=adb.parent) as con:
+            if con is None:
+                return None
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "activity" in tables:
+                for hr, metric, total in con.execute("SELECT local_hour, metric, total FROM activity").fetchall():
+                    if not hr or not metric or total is None:
+                        continue
+                    try:
+                        val = float(total)
+                    except (TypeError, ValueError):
+                        continue
+                    by_hour.setdefault(str(hr), {})[str(metric)] = val
+            return by_hour
     except (sqlite3.Error, OSError):
         return None
-    finally:
-        if con is not None:
-            try:
-                con.close()
-            except Exception:
-                pass
 
 
 def _load_skydive_activity_hours(
@@ -329,204 +324,199 @@ def _parse_skydive_db(db: Path, *, root: Path | None = None) -> dict[str, Any]:
 
     runs: list[dict[str, Any]] = []
     tasks_list: list[dict[str, Any]] = []
-    con: sqlite3.Connection | None = None
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        with open_third_party_sqlite_ro(db, root=(root if root is not None else db.parent)) as con:
+            if con is None:
+                return {"runs": [], "tasks": []}
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
-        # 1. Read unencrypted task metadata (never reads encrypted `files` or `history_items.ciphertext`)
-        if "tasks" in tables:
-            for tid, raw_rec in con.execute("SELECT id, record FROM tasks ORDER BY id ASC").fetchall():
-                obj = _decode_json_blob(raw_rec)
-                if not obj:
-                    continue
-                created = float(obj.get("created") or 0.0)
-                act = float(obj.get("activated") or 0.0)
-                deact = float(obj.get("deactivated") or 0.0)
-                changed = float(obj.get("changed") or 0.0)
-                start_ts = act if act > 0 else created
-                end_ts = deact if deact > start_ts else (changed if changed > start_ts else start_ts)
-                dur_sec = max(0.0, end_ts - start_ts) if (act > 0 and deact > act) else 0.0
-                raw_title = str(obj.get("title") or obj.get("request") or "").strip()
-                title = clean_title(raw_title, fallback=f"Skydive 任务 #{tid}") if raw_title else f"Skydive 任务 #{tid}"
-                if len(title) > 68:
-                    title = title[:67] + "…"
-                tasks_list.append(
-                    {
-                        "id": int(tid),
-                        "title": title,
-                        "hidden": bool(obj.get("hidden", False)),
-                        "state": str(obj.get("state") or "done"),
-                        "reason": str(obj.get("reason") or ""),
-                        "startTs": start_ts,
-                        "endTs": end_ts,
-                        "durSec": round(dur_sec, 1),
-                    }
-                )
+            # 1. Read unencrypted task metadata (never reads encrypted `files` or `history_items.ciphertext`)
+            if "tasks" in tables:
+                for tid, raw_rec in con.execute("SELECT id, record FROM tasks ORDER BY id ASC").fetchall():
+                    obj = _decode_json_blob(raw_rec)
+                    if not obj:
+                        continue
+                    created = float(obj.get("created") or 0.0)
+                    act = float(obj.get("activated") or 0.0)
+                    deact = float(obj.get("deactivated") or 0.0)
+                    changed = float(obj.get("changed") or 0.0)
+                    start_ts = act if act > 0 else created
+                    end_ts = deact if deact > start_ts else (changed if changed > start_ts else start_ts)
+                    dur_sec = max(0.0, end_ts - start_ts) if (act > 0 and deact > act) else 0.0
+                    raw_title = str(obj.get("title") or obj.get("request") or "").strip()
+                    title = clean_title(raw_title, fallback=f"Skydive 任务 #{tid}") if raw_title else f"Skydive 任务 #{tid}"
+                    if len(title) > 68:
+                        title = title[:67] + "…"
+                    tasks_list.append(
+                        {
+                            "id": int(tid),
+                            "title": title,
+                            "hidden": bool(obj.get("hidden", False)),
+                            "state": str(obj.get("state") or "done"),
+                            "reason": str(obj.get("reason") or ""),
+                            "startTs": start_ts,
+                            "endTs": end_ts,
+                            "durSec": round(dur_sec, 1),
+                        }
+                    )
 
-        # 2. Group `history_items` timestamps into continuous streaming runs (gap <= 60s)
-        #    and attribute every active dt conservatively across concurrent `task_ids` (`dt / k`)
-        #    so `sum(task.exclSec) + unlinkedSec == run.activeSec` with zero double-counting.
-        if "history_items" in tables:
-            cur_start = 0.0
-            cur_prev = 0.0
-            cur_active = 0.0
-            cur_steps = 0
-            cur_cmds = 0
-            cur_reas = 0
-            cur_results = 0
-            cur_lats: list[float] = []
-            cur_events: list[tuple[float, str, float | None]] = []
-            last_cmd_ts: float | None = None
-            # Per-run task stats: tid -> [cmds, reas, results, excl_sec, first_ts, last_ts, lats]
-            cur_task_stats: dict[int, list[Any]] = {}
-            cur_unlinked_sec = 0.0
-            cur_unlinked_cmds = 0
-            cur_unlinked_reas = 0
-            prev_tids: list[int] = []
+            # 2. Group `history_items` timestamps into continuous streaming runs (gap <= 60s)
+            #    and attribute every active dt conservatively across concurrent `task_ids` (`dt / k`)
+            #    so `sum(task.exclSec) + unlinkedSec == run.activeSec` with zero double-counting.
+            if "history_items" in tables:
+                cur_start = 0.0
+                cur_prev = 0.0
+                cur_active = 0.0
+                cur_steps = 0
+                cur_cmds = 0
+                cur_reas = 0
+                cur_results = 0
+                cur_lats: list[float] = []
+                cur_events: list[tuple[float, str, float | None]] = []
+                last_cmd_ts: float | None = None
+                # Per-run task stats: tid -> [cmds, reas, results, excl_sec, first_ts, last_ts, lats]
+                cur_task_stats: dict[int, list[Any]] = {}
+                cur_unlinked_sec = 0.0
+                cur_unlinked_cmds = 0
+                cur_unlinked_reas = 0
+                prev_tids: list[int] = []
 
-            def _ensure_tstat(tid_i: int, ts_v: float) -> list[Any]:
-                slot = cur_task_stats.get(tid_i)
-                if slot is None:
-                    slot = [0, 0, 0, 0.0, ts_v, ts_v, []]
-                    cur_task_stats[tid_i] = slot
-                else:
-                    if ts_v < slot[4]:
-                        slot[4] = ts_v
-                    if ts_v > slot[5]:
-                        slot[5] = ts_v
-                return slot
-
-            def _flush_run() -> None:
-                if cur_steps <= 0 or cur_start <= 0.0:
-                    return
-                eff_active = max(cur_active, 1.0)
-                lats_s = sorted(cur_lats)
-                run_end = max(cur_prev, cur_start)
-                runs.append(
-                    {
-                        "startTs": cur_start,
-                        "endTs": run_end,
-                        "activeSec": round(eff_active, 1),
-                        "steps": cur_steps,
-                        "commands": cur_cmds,
-                        "reasoning": cur_reas,
-                        "results": cur_results,
-                        "cmdP50": _percentile_sorted(lats_s, 0.50),
-                        "cmdP95": _percentile_sorted(lats_s, 0.95),
-                        "cmdsPerMin": round(cur_cmds / max(1.0 / 60.0, eff_active / 60.0), 1) if cur_cmds > 0 else 0.0,
-                        "bins": _build_run_activity_bins(cur_events, cur_start, run_end),
-                        "hourWeights": _compute_run_hour_weights(cur_start, run_end),
-                        "unlinkedSec": round(cur_unlinked_sec, 1),
-                        "unlinkedCommands": cur_unlinked_cmds,
-                        "unlinkedReasoning": cur_unlinked_reas,
-                        "_taskStats": cur_task_stats,
-                    }
-                )
-
-            for created_v, kind_v, raw_rec in con.execute(
-                "SELECT created, kind, record FROM history_items WHERE created IS NOT NULL ORDER BY created ASC"
-            ):
-                try:
-                    ts = float(created_v)
-                except (TypeError, ValueError):
-                    continue
-                if ts <= 0.0:
-                    continue
-
-                # Extract unencrypted `task_ids` (never touches `ciphertext`)
-                cur_tids: list[int] = []
-                rec_obj = _decode_json_blob(raw_rec)
-                if rec_obj and isinstance(rec_obj.get("task_ids"), list):
-                    seen_tid: set[int] = set()
-                    for raw_tid in rec_obj["task_ids"]:
-                        try:
-                            tid_i = int(raw_tid)
-                        except (TypeError, ValueError):
-                            continue
-                        if tid_i not in seen_tid:
-                            seen_tid.add(tid_i)
-                            cur_tids.append(tid_i)
-
-                if cur_steps == 0:
-                    cur_start = ts
-                    cur_prev = ts
-                    cur_active = 0.0
-                else:
-                    dt = ts - cur_prev
-                    if dt <= _RUN_GAP_SEC:
-                        if dt > 0.0:
-                            cur_active += dt
-                            tids_for_dt = cur_tids if cur_tids else prev_tids
-                            if tids_for_dt:
-                                share = dt / float(len(tids_for_dt))
-                                for tid_i in tids_for_dt:
-                                    slot = _ensure_tstat(tid_i, ts)
-                                    slot[3] += share
-                            else:
-                                cur_unlinked_sec += dt
-                        cur_prev = ts
+                def _ensure_tstat(tid_i: int, ts_v: float) -> list[Any]:
+                    slot = cur_task_stats.get(tid_i)
+                    if slot is None:
+                        slot = [0, 0, 0, 0.0, ts_v, ts_v, []]
+                        cur_task_stats[tid_i] = slot
                     else:
-                        _flush_run()
+                        if ts_v < slot[4]:
+                            slot[4] = ts_v
+                        if ts_v > slot[5]:
+                            slot[5] = ts_v
+                    return slot
+
+                def _flush_run() -> None:
+                    if cur_steps <= 0 or cur_start <= 0.0:
+                        return
+                    eff_active = max(cur_active, 1.0)
+                    lats_s = sorted(cur_lats)
+                    run_end = max(cur_prev, cur_start)
+                    runs.append(
+                        {
+                            "startTs": cur_start,
+                            "endTs": run_end,
+                            "activeSec": round(eff_active, 1),
+                            "steps": cur_steps,
+                            "commands": cur_cmds,
+                            "reasoning": cur_reas,
+                            "results": cur_results,
+                            "cmdP50": _percentile_sorted(lats_s, 0.50),
+                            "cmdP95": _percentile_sorted(lats_s, 0.95),
+                            "cmdsPerMin": round(cur_cmds / max(1.0 / 60.0, eff_active / 60.0), 1) if cur_cmds > 0 else 0.0,
+                            "bins": _build_run_activity_bins(cur_events, cur_start, run_end),
+                            "hourWeights": _compute_run_hour_weights(cur_start, run_end),
+                            "unlinkedSec": round(cur_unlinked_sec, 1),
+                            "unlinkedCommands": cur_unlinked_cmds,
+                            "unlinkedReasoning": cur_unlinked_reas,
+                            "_taskStats": cur_task_stats,
+                        }
+                    )
+
+                for created_v, kind_v, raw_rec in con.execute(
+                    "SELECT created, kind, record FROM history_items WHERE created IS NOT NULL ORDER BY created ASC"
+                ):
+                    try:
+                        ts = float(created_v)
+                    except (TypeError, ValueError):
+                        continue
+                    if ts <= 0.0:
+                        continue
+
+                    # Extract unencrypted `task_ids` (never touches `ciphertext`)
+                    cur_tids: list[int] = []
+                    rec_obj = _decode_json_blob(raw_rec)
+                    if rec_obj and isinstance(rec_obj.get("task_ids"), list):
+                        seen_tid: set[int] = set()
+                        for raw_tid in rec_obj["task_ids"]:
+                            try:
+                                tid_i = int(raw_tid)
+                            except (TypeError, ValueError):
+                                continue
+                            if tid_i not in seen_tid:
+                                seen_tid.add(tid_i)
+                                cur_tids.append(tid_i)
+
+                    if cur_steps == 0:
                         cur_start = ts
                         cur_prev = ts
                         cur_active = 0.0
-                        cur_steps = 0
-                        cur_cmds = 0
-                        cur_reas = 0
-                        cur_results = 0
-                        cur_lats = []
-                        cur_events = []
-                        last_cmd_ts = None
-                        cur_task_stats = {}
-                        cur_unlinked_sec = 0.0
-                        cur_unlinked_cmds = 0
-                        cur_unlinked_reas = 0
-                        prev_tids = []
+                    else:
+                        dt = ts - cur_prev
+                        if dt <= _RUN_GAP_SEC:
+                            if dt > 0.0:
+                                cur_active += dt
+                                tids_for_dt = cur_tids if cur_tids else prev_tids
+                                if tids_for_dt:
+                                    share = dt / float(len(tids_for_dt))
+                                    for tid_i in tids_for_dt:
+                                        slot = _ensure_tstat(tid_i, ts)
+                                        slot[3] += share
+                                else:
+                                    cur_unlinked_sec += dt
+                            cur_prev = ts
+                        else:
+                            _flush_run()
+                            cur_start = ts
+                            cur_prev = ts
+                            cur_active = 0.0
+                            cur_steps = 0
+                            cur_cmds = 0
+                            cur_reas = 0
+                            cur_results = 0
+                            cur_lats = []
+                            cur_events = []
+                            last_cmd_ts = None
+                            cur_task_stats = {}
+                            cur_unlinked_sec = 0.0
+                            cur_unlinked_cmds = 0
+                            cur_unlinked_reas = 0
+                            prev_tids = []
 
-                step_lat: float | None = None
-                cur_steps += 1
-                if kind_v == "command":
-                    cur_cmds += 1
-                    last_cmd_ts = ts
-                elif kind_v == "reasoning":
-                    cur_reas += 1
-                elif kind_v == "command_result":
-                    cur_results += 1
-                    if last_cmd_ts is not None:
-                        lat_v = ts - last_cmd_ts
-                        if 0.0 <= lat_v <= 60.0:
-                            cur_lats.append(lat_v)
-                            step_lat = lat_v
-                        last_cmd_ts = None
-                cur_events.append((ts, str(kind_v or ""), step_lat))
-
-                if cur_tids:
-                    for tid_i in cur_tids:
-                        slot = _ensure_tstat(tid_i, ts)
-                        if kind_v == "command":
-                            slot[0] += 1
-                        elif kind_v == "reasoning":
-                            slot[1] += 1
-                        elif kind_v == "command_result":
-                            slot[2] += 1
-                        if step_lat is not None:
-                            slot[6].append(step_lat)
-                else:
+                    step_lat: float | None = None
+                    cur_steps += 1
                     if kind_v == "command":
-                        cur_unlinked_cmds += 1
+                        cur_cmds += 1
+                        last_cmd_ts = ts
                     elif kind_v == "reasoning":
-                        cur_unlinked_reas += 1
-                prev_tids = cur_tids
-            _flush_run()
-    except sqlite3.Error:
+                        cur_reas += 1
+                    elif kind_v == "command_result":
+                        cur_results += 1
+                        if last_cmd_ts is not None:
+                            lat_v = ts - last_cmd_ts
+                            if 0.0 <= lat_v <= 60.0:
+                                cur_lats.append(lat_v)
+                                step_lat = lat_v
+                            last_cmd_ts = None
+                    cur_events.append((ts, str(kind_v or ""), step_lat))
+
+                    if cur_tids:
+                        for tid_i in cur_tids:
+                            slot = _ensure_tstat(tid_i, ts)
+                            if kind_v == "command":
+                                slot[0] += 1
+                            elif kind_v == "reasoning":
+                                slot[1] += 1
+                            elif kind_v == "command_result":
+                                slot[2] += 1
+                            if step_lat is not None:
+                                slot[6].append(step_lat)
+                    else:
+                        if kind_v == "command":
+                            cur_unlinked_cmds += 1
+                        elif kind_v == "reasoning":
+                            cur_unlinked_reas += 1
+                    prev_tids = cur_tids
+                _flush_run()
+    except (sqlite3.Error, OSError):
         return {"runs": [], "tasks": []}
-    finally:
-        if con is not None:
-            try:
-                con.close()
-            except Exception:
-                pass
 
     tasks_by_id = {t["id"]: t for t in tasks_list}
 

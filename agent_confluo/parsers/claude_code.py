@@ -9,6 +9,7 @@ Reads ONLY:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -276,6 +277,8 @@ def parse_claude_file(
         fallback_idx = int(resume_state["fallback_idx"])
         turn_mids: list[str] = list(resume_state["turn_mids"])
         turn_has_tool = bool(resume_state["turn_has_tool"])
+        is_fork_file = bool(resume_state.get("is_fork_file", False))
+        fork_ts = float(resume_state.get("fork_ts", 0.0))
     else:
         is_sidechain_file = is_subagent_path
         saw_primary_entry = False
@@ -301,6 +304,8 @@ def parse_claude_file(
         fallback_idx = 0
         turn_mids = []
         turn_has_tool = False
+        is_fork_file = False
+        fork_ts = 0.0
 
     def _apply_turn_duration(dur_ms_val: object) -> None:
         nonlocal turn_mids, turn_has_tool
@@ -346,12 +351,15 @@ def parse_claude_file(
         cmd: str,
         is_api_err: bool,
         err_msg: str = "",
+        entry_sid: str = "",
+        is_fork_copy: bool = False,
     ) -> None:
         nonlocal fallback_idx, last_trigger_ts, pending_compaction, turn_has_tool
         if not raw_mid:
             fallback_idx += 1
             raw_mid = f"anon:{fallback_idx}"
-        ts = ev_ts if ev_ts > 0 else st.st_mtime
+        has_ev_ts = ev_ts > 0.0
+        ts = ev_ts if has_ev_ts else st.st_mtime
         if cmd != "final":
             turn_has_tool = True
         if raw_mid not in msg_map:
@@ -368,6 +376,9 @@ def parse_claude_file(
                 "raw_mid": raw_mid,
                 "req_id": req_id,
                 "ts": ts,
+                "has_ev_ts": has_ev_ts,
+                "entry_sid": entry_sid,
+                "is_fork_copy": bool(is_fork_copy),
                 "trig_ts": trig_ts,
                 "dur": meas_dur,
                 "ttft": None,
@@ -390,6 +401,12 @@ def parse_claude_file(
             prev = msg_map[raw_mid]
             if req_id and not prev.get("req_id"):
                 prev["req_id"] = req_id
+            if entry_sid and not prev.get("entry_sid"):
+                prev["entry_sid"] = entry_sid
+            if is_fork_copy:
+                prev["is_fork_copy"] = True
+            if has_ev_ts:
+                prev["has_ev_ts"] = True
             prev["uncached"] = max(prev["uncached"], in_tok)
             prev["c_read"] = max(prev["c_read"], c_read)
             prev["c_write"] = max(prev["c_write"], c_write)
@@ -433,8 +450,10 @@ def parse_claude_file(
                     if cm:
                         cwd = cm.group(1).decode("utf-8", "ignore")
                 sid_m = _CL_SID_RE.search(head) or _CL_SID_RE.search(tail_bytes)
+                ov_sid_val = ""
                 if sid_m:
                     ov_sid = sid_m.group(1).decode("utf-8", "ignore")
+                    ov_sid_val = ov_sid
                     if is_sidechain_file:
                         if ov_sid and ov_sid != file_path.stem:
                             parent_session_id = ov_sid
@@ -510,6 +529,7 @@ def parse_claude_file(
                                 cmd=ov_cmd,
                                 is_api_err=is_api_err,
                                 err_msg=ov_err_msg,
+                                entry_sid=ov_sid_val,
                             )
                 continue
             try:
@@ -536,6 +556,26 @@ def parse_claude_file(
                 continue
 
             sid = obj.get("sessionId")
+            entry_sid_str = sid.strip() if isinstance(sid, str) and sid.strip() else ""
+            entry_has_fork_marker = bool(
+                obj.get("forkedFrom")
+                or obj.get("forked_from")
+                or obj.get("parentSessionId")
+                or obj.get("parent_session_id")
+                or obj.get("isFork")
+            )
+            if entry_has_fork_marker:
+                is_fork_file = True
+                # Only derive fork_ts from explicit `forkedAt` or a non-turn header/system record
+                # (never from an inherited `user`/`assistant` turn's own timestamp!)
+                raw_fork_ts = (
+                    obj.get("forkedAt")
+                    if obj.get("forkedAt") is not None
+                    else (obj.get("timestamp") if etype not in ("user", "assistant") else None)
+                )
+                fts = parse_ts(raw_fork_ts) if raw_fork_ts is not None else 0.0
+                if fts > 0.0 and fork_ts <= 0.0:
+                    fork_ts = fts
             entry_is_sidechain = bool(obj.get("isSidechain"))
             if is_sidechain_file:
                 if isinstance(sid, str) and sid and sid != file_path.stem:
@@ -630,6 +670,8 @@ def parse_claude_file(
                 cmd=cmd,
                 is_api_err=is_api_err,
                 err_msg=err_msg,
+                entry_sid=entry_sid_str,
+                is_fork_copy=entry_has_fork_marker,
             )
     except OSError:
         return ParsedFileResult(
@@ -669,6 +711,8 @@ def parse_claude_file(
                         "fallback_idx": fallback_idx,
                         "turn_mids": list(turn_mids),
                         "turn_has_tool": turn_has_tool,
+                        "is_fork_file": is_fork_file,
+                        "fork_ts": fork_ts,
                     }
                 )
 
@@ -707,6 +751,7 @@ def parse_claude_file(
     client = "t3" if (session_id.lower() in t3_map or (parent_session_id and parent_session_id.lower() in t3_map)) else "native"
     calls: list[CallEvent] = []
     prev_ts = 0.0
+    has_per_turn_fork_markers = any(bool(msg_map[m].get("is_fork_copy")) for m in msg_order)
     for idx, raw_mid in enumerate(msg_order, start=1):
         rec = msg_map[raw_mid]
         ts = rec["ts"]
@@ -722,6 +767,33 @@ def parse_claude_file(
             is_retry=bool(rec["is_err"]),
             platform="Claude Code",
         )
+        req_id_s = str(rec.get("req_id") or "").strip()
+        has_real_mid = bool(raw_mid and not raw_mid.startswith("anon:"))
+        primary_id = raw_mid if has_real_mid else req_id_s
+        has_ev_ts_rec = bool(rec.get("has_ev_ts", True))
+        if primary_id:
+            if len(primary_id) >= 12:
+                dkey = f"cl:{primary_id}" if has_real_mid else f"cl_req:{primary_id}"
+            elif has_ev_ts_rec:
+                dkey = f"cl_s:{primary_id}:{ts:.3f}:{rec['uncached']}:{rec['c_read']}:{rec['c_write']}:{rec['out']}"
+            else:
+                dkey = ""
+        elif has_ev_ts_rec:
+            fp_src = f"{ts:.3f}|{rec['model_raw'].lower()}|{rec['uncached']}|{rec['c_read']}|{rec['c_write']}|{rec['out']}|{rec['cmd']}"
+            dkey = f"cl_fp:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()[:24]}"
+        else:
+            dkey = ""
+        rec_esid = str(rec.get("entry_sid") or "")
+        is_inherited_copy = bool(
+            rec.get("is_fork_copy")
+            or (rec_esid and rec_esid != session_id and not is_sidechain_file)
+        )
+        if not is_inherited_copy and is_fork_file:
+            if fork_ts > 0.0:
+                is_inherited_copy = ts < fork_ts
+            elif not has_per_turn_fork_markers:
+                is_inherited_copy = True
+        drank = 1 if is_inherited_copy else 0
         calls.append(
             CallEvent(
                 platform="Claude Code",
@@ -750,6 +822,8 @@ def parse_claude_file(
                 error_kind=err_kind,
                 error_summary=err_sum,
                 cache_write_1h_tokens=min(rec["c_write"], int(rec.get("c_write_1h") or 0)),
+                dedup_key=dkey,
+                dedup_rank=drank,
             )
         )
         prev_ts = ts

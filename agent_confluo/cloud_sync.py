@@ -47,8 +47,16 @@ from typing import Any
 from . import __version__
 from .aggregator import get_archive_month_sessions, get_session_all_turns, list_archive_months
 from .cache import default_cache_dir
-from .server import ConfluoContext, create_server
+from .server import ConfluoContext, create_server, snapshot_cache_slot
 from .updater import load_cached_update_status
+
+_ORIG_GET_SESSION_ALL_TURNS = get_session_all_turns
+_CANON_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    separators=(",", ":"),
+    sort_keys=True,
+    allow_nan=False,
+)
 
 
 _MAX_TURNS_SESSIONS = 320
@@ -69,6 +77,95 @@ _CLOSED_ARCHIVE_CACHE_MAX = 64
 _PRECOMPRESSED_GZ_LOCK = threading.Lock()
 _PRECOMPRESSED_GZ_CACHE: OrderedDict[tuple[int, str], bytes] = OrderedDict()
 _PRECOMPRESSED_GZ_MAX = 16
+_CLOUD_SLICE_CACHE_LOCK = threading.Lock()
+# key -> (payload_bytes, synced_at_int, sem_hash, slice_meta_dict)
+_CLOUD_SLICE_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, int, str, dict[str, Any]]] = OrderedDict()
+_CLOUD_SLICE_CACHE_BYTES: int = 0
+_CLOUD_SLICE_CACHE_MAX = 192
+_CLOUD_SLICE_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_CLOUD_TURN_CACHE_LOCK = threading.Lock()
+# key -> (payload_bytes, sem_hash)
+_CLOUD_TURN_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, str]] = OrderedDict()
+_CLOUD_TURN_CACHE_BYTES: int = 0
+_CLOUD_TURN_CACHE_MAX = 384
+_CLOUD_TURN_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _put_cloud_slice_cache(
+    cache_key: tuple[Any, ...],
+    val: tuple[bytes, int, str, dict[str, Any]],
+    *,
+    scope_prefix: tuple[Any, ...],
+) -> None:
+    global _CLOUD_SLICE_CACHE_BYTES
+    entry_sz = len(val[0])
+    if entry_sz > _CLOUD_SLICE_CACHE_MAX_BYTES // 2:
+        return
+    with _CLOUD_SLICE_CACHE_LOCK:
+        # Evict stale revisions/quota_revs for the same (ctx, store) immediately so RAM stays tight
+        stale = [k for k in _CLOUD_SLICE_CACHE if k[:3] == scope_prefix[:3] and k[:8] != scope_prefix[:8]]
+        for sk in stale:
+            ev = _CLOUD_SLICE_CACHE.pop(sk, None)
+            if ev is not None:
+                _CLOUD_SLICE_CACHE_BYTES -= len(ev[0])
+        prev = _CLOUD_SLICE_CACHE.pop(cache_key, None)
+        if prev is not None:
+            _CLOUD_SLICE_CACHE_BYTES -= len(prev[0])
+        _CLOUD_SLICE_CACHE[cache_key] = val
+        _CLOUD_SLICE_CACHE.move_to_end(cache_key)
+        _CLOUD_SLICE_CACHE_BYTES += entry_sz
+        while (
+            len(_CLOUD_SLICE_CACHE) > _CLOUD_SLICE_CACHE_MAX
+            or _CLOUD_SLICE_CACHE_BYTES > _CLOUD_SLICE_CACHE_MAX_BYTES
+        ) and _CLOUD_SLICE_CACHE:
+            _, ev = _CLOUD_SLICE_CACHE.popitem(last=False)
+            _CLOUD_SLICE_CACHE_BYTES -= len(ev[0])
+
+
+def _get_cloud_slice_cache(cache_key: tuple[Any, ...]) -> tuple[bytes, int, str, dict[str, Any]] | None:
+    with _CLOUD_SLICE_CACHE_LOCK:
+        hit = _CLOUD_SLICE_CACHE.get(cache_key)
+        if hit is not None:
+            _CLOUD_SLICE_CACHE.move_to_end(cache_key)
+        return hit
+
+
+def _put_cloud_turn_cache(cache_key: tuple[Any, ...], payload: bytes, sem_hash: str) -> None:
+    global _CLOUD_TURN_CACHE_BYTES
+    entry_sz = len(payload)
+    if entry_sz > _CLOUD_TURN_CACHE_MAX_BYTES // 2:
+        return
+    with _CLOUD_TURN_CACHE_LOCK:
+        prev = _CLOUD_TURN_CACHE.pop(cache_key, None)
+        if prev is not None:
+            _CLOUD_TURN_CACHE_BYTES -= len(prev[0])
+        _CLOUD_TURN_CACHE[cache_key] = (payload, sem_hash)
+        _CLOUD_TURN_CACHE.move_to_end(cache_key)
+        _CLOUD_TURN_CACHE_BYTES += entry_sz
+        while (
+            len(_CLOUD_TURN_CACHE) > _CLOUD_TURN_CACHE_MAX
+            or _CLOUD_TURN_CACHE_BYTES > _CLOUD_TURN_CACHE_MAX_BYTES
+        ) and _CLOUD_TURN_CACHE:
+            _, ev = _CLOUD_TURN_CACHE.popitem(last=False)
+            _CLOUD_TURN_CACHE_BYTES -= len(ev[0])
+
+
+def _get_cloud_turn_cache(cache_key: tuple[Any, ...]) -> tuple[bytes, str] | None:
+    with _CLOUD_TURN_CACHE_LOCK:
+        hit = _CLOUD_TURN_CACHE.get(cache_key)
+        if hit is not None:
+            _CLOUD_TURN_CACHE.move_to_end(cache_key)
+        return hit
+
+
+def _clear_cloud_caches() -> None:
+    global _CLOUD_SLICE_CACHE_BYTES, _CLOUD_TURN_CACHE_BYTES
+    with _CLOUD_SLICE_CACHE_LOCK:
+        _CLOUD_SLICE_CACHE.clear()
+        _CLOUD_SLICE_CACHE_BYTES = 0
+    with _CLOUD_TURN_CACHE_LOCK:
+        _CLOUD_TURN_CACHE.clear()
+        _CLOUD_TURN_CACHE_BYTES = 0
 
 
 def _cache_precompressed_gz(raw_blob: bytes, gz_bytes: bytes) -> None:
@@ -292,14 +389,47 @@ _TURN_VOLATILE_HASH_KEYS = frozenset({"ageSec", "ageH"})
 
 
 def _strip_keys(obj: Any, drop_keys: frozenset[str]) -> Any:
-    if isinstance(obj, dict):
-        return {
-            k: (_strip_keys(v, drop_keys) if isinstance(v, (dict, list)) else v)
-            for k, v in obj.items()
-            if k not in drop_keys
-        }
-    if isinstance(obj, list):
-        return [(_strip_keys(x, drop_keys) if isinstance(x, (dict, list)) else x) for x in obj]
+    """Copy-on-write volatile key filter: reuses unchanged subtrees by reference with zero deepcopy."""
+    t = type(obj)
+    if t is dict:
+        out: dict[Any, Any] | None = None
+        for k, v in obj.items():
+            if k in drop_keys:
+                if out is None:
+                    out = {}
+                    for pk, pv in obj.items():
+                        if pk == k:
+                            break
+                        out[pk] = pv
+                continue
+            vt = type(v)
+            nv = _strip_keys(v, drop_keys) if (vt is dict or vt is list) else v
+            if nv is not v:
+                if out is None:
+                    out = {}
+                    for pk, pv in obj.items():
+                        if pk == k:
+                            break
+                        out[pk] = pv
+                out[k] = nv
+            elif out is not None:
+                out[k] = v
+        return obj if out is None else out
+    if t is list:
+        out_l: list[Any] | None = None
+        for idx, x in enumerate(obj):
+            xt = type(x)
+            if xt is dict or xt is list:
+                nx = _strip_keys(x, drop_keys)
+                if nx is not x:
+                    if out_l is None:
+                        out_l = obj[:idx]
+                    out_l.append(nx)
+                elif out_l is not None:
+                    out_l.append(x)
+            elif out_l is not None:
+                out_l.append(x)
+        return obj if out_l is None else out_l
     return obj
 
 
@@ -308,10 +438,30 @@ def _strip_volatile(obj: Any) -> Any:
 
 
 def _semantic_hash(key: str, obj: dict[str, Any]) -> str:
-    """Stable content hash ignoring wall-clock relative fields so unchanged slices/turns skip KV writes."""
-    if key.startswith("turn:"):
-        return _sha256_hex(_canonical_json_bytes(_strip_keys(obj, _TURN_VOLATILE_HASH_KEYS)))
-    return _sha256_hex(_canonical_json_bytes(_strip_keys(obj, _VOLATILE_HASH_KEYS)))
+    """Stable content hash ignoring wall-clock relative fields with zero deep-copy of unchanged subtrees."""
+    drop = _TURN_VOLATILE_HASH_KEYS if key.startswith("turn:") else _VOLATILE_HASH_KEYS
+    h = hashlib.sha256()
+    if type(obj) is dict:
+        # Stream top-level sorted entries directly into SHA-256 so giant snapshots never allocate one monolithic JSON buffer
+        h.update(b"{")
+        first = True
+        for k in sorted(obj.keys()):
+            if k in drop:
+                continue
+            if not first:
+                h.update(b",")
+            first = False
+            v = obj[k]
+            vt = type(v)
+            cleaned = _strip_keys(v, drop) if (vt is dict or vt is list) else v
+            h.update(_CANON_JSON_ENCODER.encode(k).encode("utf-8"))
+            h.update(b":")
+            h.update(_CANON_JSON_ENCODER.encode(cleaned).encode("utf-8"))
+        h.update(b"}")
+        return h.hexdigest()
+    cleaned_root = _strip_keys(obj, drop)
+    h.update(_CANON_JSON_ENCODER.encode(cleaned_root).encode("utf-8"))
+    return h.hexdigest()
 
 
 def _estimate_pack_raw_bytes(items: dict[str, bytes]) -> int:
@@ -567,9 +717,32 @@ def _build_cloud_snapshot_bundle(
 
     ctx.ensure_fresh_logs(max_age_sec=2.0, blocking=True)
     ver = ctx.get_version_info()
-    synced_at = int(time.time())
+    now_f = time.time()
+    synced_at = int(now_f)
     rev_int = _as_int_revision(ver.get("revision"))
     quota_rev_int = int(ver.get("quotaRev") or 0)
+    store_obj = None if ctx.demo else ctx.store
+    store_db_key = getattr(store_obj, "_db_path_key", str(getattr(store_obj, "db_path", ""))) if store_obj is not None else ""
+    meta_rev_int = int(getattr(store_obj, "meta_revision", 0)) if store_obj is not None else 0
+    aux_rev_int = int(getattr(store_obj, "aux_revision", 0)) if store_obj is not None else 0
+    db_gen_int = (
+        int(store_obj.get_committed_db_gen())
+        if (store_obj is not None and callable(getattr(store_obj, "get_committed_db_gen", None)))
+        else 0
+    )
+    can_cache_cloud = store_obj is not None and not ctx.demo
+    slice_scope_prefix: tuple[Any, ...] = (
+        id(ctx),
+        id(store_obj),
+        store_db_key,
+        db_gen_int,
+        rev_int,
+        meta_rev_int,
+        aux_rev_int,
+        quota_rev_int,
+        bool(include_titles),
+        host_label,
+    )
     cloud_meta_block = {
         "enabled": True,
         "hostLabel": host_label,
@@ -613,54 +786,76 @@ def _build_cloud_snapshot_bundle(
         )
         return json.loads(raw_b.decode("utf-8"))
 
-    if callable(yield_fn):
-        yield_fn()
-    base_7d = _fetch_snap_dict(
-        rng="7d",
-        pf="all",
-        client="all",
-        mod=None,
-        mod_pf=None,
-        cache_store=True,
-    )
-    installed = dict(base_7d.get("installed") or {})
-    shared_quotas = list(base_7d.get("quotas") or [])
-    shared_sources = list(base_7d.get("sources") or [])
-    base_7d_consumed = False
-    has_t3 = bool(installed.get("T3"))
-    active_pfs = [k for k, v in installed.items() if v and k != "T3"]
-    clients = ("all", "native", "t3") if has_t3 else ("all",)
-
-    base_snaps: list[tuple[str, bytes, str]] = []
-    seen_snap_keys: set[str] = set()
-    session_recency: dict[tuple[str, str], tuple[float, int]] = {}
-    first_seen_counter = 0
-    shared_act_t3: dict[str, dict[str, float]] = {}
-
-    def _record_sessions(raw: dict[str, Any]) -> None:
-        nonlocal first_seen_counter
+    def _extract_slice_meta(raw: dict[str, Any], *, is_root_boot: bool, is_7d_t3: bool) -> dict[str, Any]:
+        models_meta: list[tuple[str, str, float, int]] = []
+        for m in raw.get("models") or []:
+            if isinstance(m, dict) and m.get("id"):
+                models_meta.append(
+                    (
+                        str(m["id"]),
+                        str(m.get("pf") or ""),
+                        float(m.get("totTok") or 0.0),
+                        int(m.get("calls") or 0),
+                    )
+                )
+        sess_refs: list[tuple[str, str, float, str]] = []
         for s in raw.get("sessions") or []:
             if not isinstance(s, dict):
                 continue
             if s.get("pf") and s.get("rawId"):
-                ref = (str(s["pf"]), str(s["rawId"]))
-                last_ts = float(s.get("lastTs") or 0.0)
-                prev = session_recency.get(ref)
-                if prev is None:
-                    session_recency[ref] = (last_ts, first_seen_counter)
-                    first_seen_counter += 1
-                elif last_ts > prev[0]:
-                    session_recency[ref] = (last_ts, prev[1])
+                sess_refs.append(
+                    (str(s["pf"]), str(s["rawId"]), float(s.get("lastTs") or 0.0), str(s.get("turnsVer") or ""))
+                )
             for ch in s.get("children") or ():
                 if isinstance(ch, dict) and ch.get("pf") and ch.get("rawId"):
-                    cref = (str(ch["pf"]), str(ch["rawId"]))
-                    c_last_ts = float(ch.get("lastTs") or s.get("lastTs") or 0.0)
-                    cprev = session_recency.get(cref)
-                    if cprev is None:
-                        session_recency[cref] = (c_last_ts, first_seen_counter)
-                        first_seen_counter += 1
-                    elif c_last_ts > cprev[0]:
-                        session_recency[cref] = (c_last_ts, cprev[1])
+                    sess_refs.append(
+                        (
+                            str(ch["pf"]),
+                            str(ch["rawId"]),
+                            float(ch.get("lastTs") or s.get("lastTs") or 0.0),
+                            str(ch.get("turnsVer") or ""),
+                        )
+                    )
+        smeta: dict[str, Any] = {
+            "models": tuple(models_meta),
+            "sess_refs": tuple(sess_refs),
+        }
+        if is_root_boot:
+            smeta["installed"] = dict(raw.get("installed") or {})
+            smeta["quotas_json"] = _json_bytes({"q": raw.get("quotas") or []})
+            smeta["sources_json"] = _json_bytes({"s": raw.get("sources") or []})
+            try:
+                q_ts = float((raw.get("meta") or {}).get("quotaSyncedTs") or 0.0)
+                smeta["quota_ts_bucket"] = int(q_ts // 1800) if q_ts > 0 else 0
+            except Exception:
+                smeta["quota_ts_bucket"] = 0
+        if is_7d_t3:
+            smeta["act_t3"] = _extract_sparse_t3_activity(raw.get("actDays"))
+        return smeta
+
+    def _patch_synced_at(payload: bytes, old_synced_at: int, new_synced_at: int) -> bytes:
+        if old_synced_at == new_synced_at:
+            return payload
+        old_tok = f'"syncedAt":{old_synced_at}'.encode("ascii")
+        new_tok = f'"syncedAt":{new_synced_at}'.encode("ascii")
+        return payload.replace(old_tok, new_tok, 1)
+
+    base_snaps: list[tuple[str, bytes, str]] = []
+    seen_snap_keys: set[str] = set()
+    session_recency: dict[tuple[str, str], tuple[float, int, str]] = {}
+    first_seen_counter = 0
+    shared_act_t3: dict[str, dict[str, float]] = {}
+
+    def _record_session_refs(sess_refs: tuple[tuple[str, str, float, str], ...]) -> None:
+        nonlocal first_seen_counter
+        for spf, srid, last_ts, tver in sess_refs:
+            ref = (spf, srid)
+            prev = session_recency.get(ref)
+            if prev is None:
+                session_recency[ref] = (last_ts, first_seen_counter, tver)
+                first_seen_counter += 1
+            elif last_ts > prev[0] or (tver and not prev[2]):
+                session_recency[ref] = (max(last_ts, prev[0]), prev[1], tver or prev[2])
 
     def _render_slice(
         rng: str,
@@ -669,42 +864,53 @@ def _build_cloud_snapshot_bundle(
         mod: str | None = None,
         mod_pf: str | None = None,
     ) -> tuple[str, dict[str, Any], bytes, str]:
-        nonlocal shared_act_t3, base_7d_consumed
+        nonlocal shared_act_t3
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
         is_root_boot = rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None
         is_range_master = pf == "all" and client == "all" and mod is None and mod_pf is None
-        if is_root_boot and not base_7d_consumed:
-            base_7d_consumed = True
-            raw = base_7d
-        else:
-            if callable(yield_fn):
-                yield_fn()
-            is_primary_base = mod is None and pf == "all" and client == "all"
-            raw = None  # type: ignore[assignment]
-            for _attempt in range(2):
-                try:
-                    raw = _fetch_snap_dict(
-                        rng=rng,
-                        pf=pf,
-                        client=client,
-                        mod=mod,
-                        mod_pf=mod_pf,
-                        cache_store=is_primary_base,
-                    )
-                    break
-                except RuntimeError as exc:
-                    if "snapshot_generation_conflict" in str(exc) and _attempt == 0:
-                        time.sleep(0.05)
-                        continue
-                    raise
-            assert raw is not None
-        if rng == "7d" and pf == "all" and client == "t3" and mod is None:
-            shared_act_t3 = _extract_sparse_t3_activity(raw.get("actDays"))
+        is_7d_t3 = rng == "7d" and pf == "all" and client == "t3" and mod is None
+
+        slice_ck: tuple[Any, ...] | None = None
+        if can_cache_cloud:
+            slot = snapshot_cache_slot(rng, now_f)
+            slice_ck = (*slice_scope_prefix, slot, key)
+            hit = _get_cloud_slice_cache(slice_ck)
+            if hit is not None:
+                c_payload, c_synced_at, c_hash, c_smeta = hit
+                if is_7d_t3 and "act_t3" in c_smeta:
+                    shared_act_t3 = c_smeta["act_t3"]
+                _record_session_refs(c_smeta["sess_refs"])
+                return key, c_smeta, _patch_synced_at(c_payload, c_synced_at, synced_at), c_hash
+
+        if callable(yield_fn):
+            yield_fn()
+        is_primary_base = mod is None and pf == "all" and client == "all"
+        raw: dict[str, Any] | None = None
+        for _attempt in range(2):
+            try:
+                raw = _fetch_snap_dict(
+                    rng=rng,
+                    pf=pf,
+                    client=client,
+                    mod=mod,
+                    mod_pf=mod_pf,
+                    cache_store=is_primary_base,
+                )
+                break
+            except RuntimeError as exc:
+                if "snapshot_generation_conflict" in str(exc) and _attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                raise
+        assert raw is not None
         if not include_titles:
             _redact_snapshot_titles(raw)
         if not ctx.demo:
             _strip_embedded_turns_for_cloud(raw)
-        _record_sessions(raw)
+        smeta = _extract_slice_meta(raw, is_root_boot=is_root_boot, is_7d_t3=is_7d_t3)
+        if is_7d_t3 and "act_t3" in smeta:
+            shared_act_t3 = smeta["act_t3"]
+        _record_session_refs(smeta["sess_refs"])
 
         is_slim = mod is not None
         uses_shared = not is_root_boot
@@ -725,37 +931,40 @@ def _build_cloud_snapshot_bundle(
                 cblock["sessionsFromAll"] = True
                 cblock["sessionsTotal"] = sess_total
             raw["meta"]["cloud"] = cblock
-        return key, raw, _json_bytes(raw), _semantic_hash(key, raw)
+        payload = _json_bytes(raw)
+        sem_hash = _semantic_hash(key, raw)
+        if slice_ck is not None:
+            _put_cloud_slice_cache(slice_ck, (payload, synced_at, sem_hash, smeta), scope_prefix=slice_scope_prefix)
+        return key, smeta, payload, sem_hash
+
+    # Boot from `7d|all|all||` first (reused as the 7d base slice — zero duplicate render!)
+    boot_key, boot_smeta, boot_payload, boot_hash = _render_slice("7d", "all", "all")
+    installed = dict(boot_smeta.get("installed") or {})
+    shared_quotas = json.loads(boot_smeta["quotas_json"].decode("utf-8"))["q"] if "quotas_json" in boot_smeta else []
+    shared_sources = json.loads(boot_smeta["sources_json"].decode("utf-8"))["s"] if "sources_json" in boot_smeta else []
+    has_t3 = bool(installed.get("T3"))
+    active_pfs = [k for k, v in installed.items() if v and k != "T3"]
+    clients = ("all", "native", "t3") if has_t3 else ("all",)
 
     # 1. Always build ALL base (rng, all/pf, client) slices first (100% full and self-contained).
     model_candidates: list[tuple[str, str, str, str, float, int]] = []
     seen_model_keys: set[str] = set()
-    quota_ts_bucket = 0
+    quota_ts_bucket = int(boot_smeta.get("quota_ts_bucket") or 0)
 
     for rng in _RANGES:
         for client in clients:
-            key, all_slice, payload, sem_hash = _render_slice(rng, "all", client)
+            if rng == "7d" and client == "all":
+                key, all_smeta, payload, sem_hash = boot_key, boot_smeta, boot_payload, boot_hash
+            else:
+                key, all_smeta, payload, sem_hash = _render_slice(rng, "all", client)
             if key not in seen_snap_keys:
                 seen_snap_keys.add(key)
                 base_snaps.append((key, payload, sem_hash))
-            if rng == "7d" and client == "all":
-                try:
-                    q_ts = float((all_slice.get("meta") or {}).get("quotaSyncedTs") or 0.0)
-                    if q_ts > 0:
-                        quota_ts_bucket = int(q_ts // 1800)
-                except Exception:
-                    quota_ts_bucket = 0
-            for m in all_slice.get("models") or []:
-                if not isinstance(m, dict) or not m.get("id"):
-                    continue
-                mod_id = str(m["id"])
-                mod_pf = str(m.get("pf") or "")
+            for mod_id, mod_pf, tot_tok, calls in all_smeta.get("models") or ():
                 mkey = make_snapshot_key(rng, "all", client, mod_id, mod_pf)
                 if mkey in seen_model_keys:
                     continue
                 seen_model_keys.add(mkey)
-                tot_tok = float(m.get("totTok") or 0.0)
-                calls = int(m.get("calls") or 0)
                 model_candidates.append((rng, client, mod_id, mod_pf, tot_tok, calls))
             for pf in active_pfs:
                 pf_key, _, pf_payload, pf_hash = _render_slice(rng, pf, client)
@@ -904,7 +1113,8 @@ def _build_cloud_snapshot_bundle(
             meta_out["turnsOverflowMap"] = turns_overflow_map
         return meta_out
 
-    # 4. Build `pack:turns` buckets (`pack:turns`, `pack:turns:1`, ...) in session recency order.
+    # 4. Build `pack:turns` buckets (`pack:turns`, `pack:turns:1`, ...) in session recency order,
+    # reusing a SINGLE read-only SQLite connection across all cache misses and caching unchanged sessions by `turnsVer`.
     ordered_refs = sorted(
         session_recency.keys(),
         key=lambda ref: (-session_recency[ref][0], session_recency[ref][1]),
@@ -916,23 +1126,64 @@ def _build_cloud_snapshot_bundle(
     if not ctx.demo and ctx.store is not None:
         turn_fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
         running_turn_raw = 10
-        for idx_t, (pf_id, sid) in enumerate(ordered_refs[:_MAX_TURNS_SESSIONS]):
-            if running_turn_raw >= total_turn_raw_cap:
-                break
-            if idx_t % 8 == 0 and callable(yield_fn):
-                yield_fn()
-            try:
-                t_data = get_session_all_turns(ctx.store, pf_id, sid, fit_cache=turn_fit_cache)
-                if isinstance(t_data, dict) and t_data.get("ok"):
-                    tkey = make_turn_key(pf_id, sid)
-                    t_payload = _json_bytes(t_data)
+        turn_slot = int(now_f // 600)
+        can_use_native_turns = get_session_all_turns is _ORIG_GET_SESSION_ALL_TURNS
+        shared_ro_con: Any = None
+        try:
+            for idx_t, (pf_id, sid) in enumerate(ordered_refs[:_MAX_TURNS_SESSIONS]):
+                if running_turn_raw >= total_turn_raw_cap:
+                    break
+                if idx_t % 8 == 0 and callable(yield_fn):
+                    yield_fn()
+                tkey = make_turn_key(pf_id, sid)
+                tver = session_recency[(pf_id, sid)][2]
+                t_ck: tuple[Any, ...] | None = (
+                    (id(ctx.store), store_db_key, db_gen_int, pf_id, sid, tver, turn_slot)
+                    if (can_use_native_turns and tver)
+                    else None
+                )
+                cached_turn = _get_cloud_turn_cache(t_ck) if t_ck is not None else None
+                if cached_turn is not None:
+                    t_payload, t_sem_hash = cached_turn
                     est_add = len(t_payload) + len(tkey.encode("utf-8")) + 32
                     if running_turn_raw + est_add > total_turn_raw_cap:
                         break
                     running_turn_raw += est_add
-                    turn_entries_raw.append((tkey, t_payload, _semantic_hash(tkey, t_data)))
-            except Exception:
-                continue
+                    turn_entries_raw.append((tkey, t_payload, t_sem_hash))
+                    continue
+                try:
+                    if can_use_native_turns:
+                        if shared_ro_con is None:
+                            shared_ro_con = ctx.store._connect(readonly=True)
+                            shared_ro_con.execute("BEGIN")
+                        t_data = get_session_all_turns(
+                            ctx.store,
+                            pf_id,
+                            sid,
+                            now_ts=now_f,
+                            fit_cache=turn_fit_cache,
+                            con=shared_ro_con,
+                        )
+                    else:
+                        t_data = get_session_all_turns(ctx.store, pf_id, sid, fit_cache=turn_fit_cache)
+                    if isinstance(t_data, dict) and t_data.get("ok"):
+                        t_payload = _json_bytes(t_data)
+                        est_add = len(t_payload) + len(tkey.encode("utf-8")) + 32
+                        if running_turn_raw + est_add > total_turn_raw_cap:
+                            break
+                        running_turn_raw += est_add
+                        t_sem_hash = _semantic_hash(tkey, t_data)
+                        if t_ck is not None:
+                            _put_cloud_turn_cache(t_ck, t_payload, t_sem_hash)
+                        turn_entries_raw.append((tkey, t_payload, t_sem_hash))
+                except Exception:
+                    continue
+        finally:
+            if shared_ro_con is not None:
+                try:
+                    shared_ro_con.close()
+                except Exception:
+                    pass
 
     kept_turns, turn_packs, turns_overflow_map = _pack_turns_into_buckets(
         turn_entries_raw,

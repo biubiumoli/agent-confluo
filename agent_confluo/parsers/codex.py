@@ -498,6 +498,18 @@ def _extract_codex_err_msg(payload: dict[str, Any], default: str = "") -> str:
     return default
 
 
+def _parse_codex_service_tier(val: object, current: str) -> str:
+    """Update Codex `service_tier` when explicitly present in an event (`null`/`""`/`default`/`standard` clears it)."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s or s in ("default", "standard"):
+            return ""
+        return s
+    return current
+
+
 def parse_codex_file(
     file_path: Path,
     titles_map: dict[str, str] | None = None,
@@ -752,9 +764,8 @@ def parse_codex_file(
                 eff = payload.get("effort")
                 if isinstance(eff, str) and eff.strip():
                     cur_effort = eff.strip()
-                st_val = payload.get("service_tier")
-                if isinstance(st_val, str) and st_val.strip():
-                    cur_service_tier = st_val.strip().lower()
+                if "service_tier" in payload:
+                    cur_service_tier = _parse_codex_service_tier(payload.get("service_tier"), cur_service_tier)
                 if ts > 0:
                     last_event_ts = ts
                 continue
@@ -809,9 +820,8 @@ def parse_codex_file(
                         teff = tset.get("reasoning_effort") or tset.get("effort")
                         if isinstance(teff, str) and teff.strip():
                             cur_effort = teff.strip()
-                        tst = tset.get("service_tier")
-                        if isinstance(tst, str) and tst.strip():
-                            cur_service_tier = tst.strip().lower()
+                        if "service_tier" in tset:
+                            cur_service_tier = _parse_codex_service_tier(tset.get("service_tier"), cur_service_tier)
                     continue
                 if pt == "task_started":
                     if ts > 0:

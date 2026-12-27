@@ -755,10 +755,12 @@ def open_third_party_sqlite_ro_with_state(
                     pass
             return
 
-    # Tier 3: Isolated 0o700 temp copy for bounded DBs
-    if sz <= max_bytes:
+    # Tier 3: Isolated 0o700 temp copy for bounded DBs (skip when an active rollback -journal exists,
+    # and mark `is_degraded=True` whenever a non-empty -wal could not be copied completely).
+    if sz <= max_bytes and not has_journal:
         tmp_cm: tempfile.TemporaryDirectory[str] | None = None
         con = None
+        tier3_degraded = False
         try:
             tmp_cm = tempfile.TemporaryDirectory(prefix="confluo-ro-")
             tmp_dir = tmp_cm.name
@@ -768,12 +770,33 @@ def open_third_party_sqlite_ro_with_state(
                 pass
             dst_db = Path(tmp_dir) / db_path.name
             shutil.copyfile(db_path, dst_db)
+            wal_needed = has_wal
+            wal_copied = False
             if is_safe_regular_file(src_wal, root=root):
                 try:
-                    if src_wal.stat().st_size <= max_bytes:
-                        shutil.copyfile(src_wal, dst_db.with_name(f"{dst_db.name}-wal"))
+                    w_sz = src_wal.stat().st_size
+                    if w_sz == 0:
+                        wal_copied = True
+                    else:
+                        wal_needed = True
+                        if w_sz <= max_bytes:
+                            shutil.copyfile(src_wal, dst_db.with_name(f"{dst_db.name}-wal"))
+                            wal_copied = True
                 except OSError:
-                    pass
+                    wal_needed = True
+                    wal_copied = False
+            else:
+                try:
+                    if src_wal.exists():
+                        wal_needed = True
+                except OSError:
+                    wal_needed = True
+            try:
+                post_journal = src_journal.exists() and src_journal.stat().st_size > 0
+            except OSError:
+                post_journal = True
+            if (wal_needed and not wal_copied) or post_journal:
+                tier3_degraded = True
             con = sqlite3.connect(str(dst_db), timeout=2.0)
             _configure_ro_sqlite_conn(con)
             con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
@@ -792,7 +815,7 @@ def open_third_party_sqlite_ro_with_state(
                 tmp_cm = None
         if con is not None:
             try:
-                yield con, False
+                yield con, tier3_degraded
             finally:
                 try:
                     con.close()

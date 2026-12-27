@@ -1674,15 +1674,24 @@ def get_session_all_turns(
     now_ts: float | None = None,
     fit_cache: dict[tuple[str, str, int], dict[str, Any] | None] | None = None,
     fit_lock: Any = None,
+    con: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """On-demand fast query returning 100% ALL turns for a main or child session."""
     now = time.time() if now_ts is None else now_ts
-    con = store._connect(readonly=True)
+    own_con: sqlite3.Connection | None = None
+    c = con
+    if c is None:
+        own_con = store._connect(readonly=True)
+        c = own_con
     fit_map: dict[tuple[str, str], dict[str, Any] | None] = {}
     eff_fit_lock = fit_lock if fit_lock is not None else _MOD_FIT_CACHE_LOCK
+    prev_outer_rf = c.row_factory
     try:
-        con.execute("BEGIN")
-        rows_raw = con.execute(
+        if own_con is not None:
+            c.execute("BEGIN")
+        if c.row_factory is not sqlite3.Row:
+            c.row_factory = sqlite3.Row
+        rows_raw = c.execute(
             "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
             (platform, session_id),
         ).fetchall()
@@ -1711,10 +1720,10 @@ def get_session_all_turns(
                         mfit = cached_mfit
                         hit = True
                 if not hit:
-                    prev_rf = con.row_factory
-                    con.row_factory = None
+                    prev_rf = c.row_factory
+                    c.row_factory = None
                     try:
-                        ref_raw = con.execute(
+                        ref_raw = c.execute(
                             "SELECT ts, output_tokens, duration_sec FROM calls "
                             "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
                             "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
@@ -1722,7 +1731,7 @@ def get_session_all_turns(
                             (platform, md, cut30, ref_end_ts),
                         ).fetchall()
                     finally:
-                        con.row_factory = prev_rf
+                        c.row_factory = prev_rf
                     ref_ts: list[float] = []
                     ref_pts: list[tuple[int, float]] = []
                     for r_ts, o_x, d_x in ref_raw:
@@ -1745,7 +1754,10 @@ def get_session_all_turns(
             if mfit is not None:
                 fit_map[(platform, md)] = mfit
     finally:
-        con.close()
+        if own_con is not None:
+            own_con.close()
+        else:
+            c.row_factory = prev_outer_rf
 
     now_year = time.localtime(now).tm_year
     turns, _ = _build_turn_list(rows, now, fit_map=fit_map, now_year=now_year)

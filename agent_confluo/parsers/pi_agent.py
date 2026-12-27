@@ -15,6 +15,7 @@ Respects:
 from __future__ import annotations
 
 from dataclasses import replace as dc_replace
+import hashlib
 import json
 import math
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import CallEvent, ParsedFileResult, SessionMeta
-from ..pricing import format_model_label, has_explicit_rate
+from ..pricing import format_model_label, has_specific_model_rate
 from .common import (
     classify_and_sanitize_error,
     clean_title,
@@ -42,6 +43,7 @@ _PI_TS_RE = re.compile(rb'"timestamp"\s*:\s*"?([0-9T:\-\.\+Z]+)"?')
 _PI_ROLE_RE = re.compile(rb'"role"\s*:\s*"([^"]+)"')
 _PI_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
 _PI_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
+_PI_RESP_ID_RE = re.compile(rb'"(?:responseId|requestId)"\s*:\s*"([^"]+)"')
 _PI_MODEL_RE = re.compile(rb'"(?:responseModel|model)"\s*:\s*"([^"]+)"')
 _PI_STOP_RE = re.compile(rb'"stopReason"\s*:\s*"([^"]+)"')
 _PI_ERR_MSG_RE = re.compile(rb'"errorMessage"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
@@ -141,7 +143,7 @@ def _parse_native_cost_parts(
     # e.g. $5 Opus 4/5.0 rates on Opus 5.5). Fall back to Confluo's up-to-date 2026 pricing table
     # whenever `total == 0` OR Confluo has an explicit pricing rule for this model.
     if cost_obj.get("totalFromProvider") is False:
-        if nc == 0.0 or (model_raw and has_explicit_rate(model_raw)):
+        if nc == 0.0 or (model_raw and has_specific_model_rate(model_raw)):
             return None, None, None, None
     return (
         nc,
@@ -353,6 +355,10 @@ def parse_pi_file(
         checkpoint_count = int(resume_state["checkpoint_count"])
         pending_compaction = bool(resume_state["pending_compaction"])
         last_line_idx = int(resume_state["last_line_idx"])
+        is_fork_session = bool(resume_state.get("is_fork_session", False))
+        has_session_header = bool(resume_state.get("has_session_header", False))
+        session_header_ts = float(resume_state.get("session_header_ts", 0.0))
+        fork_parent_id = str(resume_state.get("fork_parent_id", ""))
     else:
         if stem_low in _GENERIC_STEMS and file_path.parent.name:
             session_id = f"{file_path.parent.name}-{file_path.stem}"
@@ -371,6 +377,10 @@ def parse_pi_file(
         checkpoint_count = 0
         pending_compaction = False
         last_line_idx = 0
+        is_fork_session = False
+        has_session_header = False
+        session_header_ts = 0.0
+        fork_parent_id = ""
 
     def _append_call(
         *,
@@ -388,6 +398,7 @@ def parse_pi_file(
         native_ttft_sec: float | None = None,
         force_compaction: bool = False,
         consume_trigger: bool = True,
+        provider_resp_id: str = "",
     ) -> None:
         nonlocal prev_ts, last_trigger_ts, pending_compaction
         uncached = max(0, safe_int(usage.get("input")))
@@ -445,6 +456,16 @@ def parse_pi_file(
             pending_compaction = False
 
         cid = raw_cid or f"m:{line_idx}"
+        resp_clean = (provider_resp_id or "").strip()
+        if resp_clean and len(resp_clean) >= 10:
+            dkey = f"pi_resp:{resp_clean}"
+        elif ev_ts > 0.0 and (has_session_header or is_fork_session or len(raw_cid) >= 8):
+            fp_raw = f"{raw_cid}|{ev_ts:.3f}|{eff_model.lower()}|{uncached}|{c_read}|{c_write}|{out_tok}|{cmd}"
+            dkey = f"pi_fp:{hashlib.sha256(fp_raw.encode('utf-8')).hexdigest()[:24]}"
+        else:
+            dkey = ""
+        # Pre-fork inherited turns (earlier than fork session header timestamp) yield to the canonical parent
+        drank = 1 if (is_fork_session and (session_header_ts <= 0.0 or (ev_ts > 0.0 and ev_ts < session_header_ts))) else 0
         err_kind, err_sum = classify_and_sanitize_error(
             err_msg,
             is_error=is_err,
@@ -480,6 +501,8 @@ def parse_pi_file(
             native_input_cost_usd=native_in_cost,
             native_cache_read_cost_usd=native_cr_cost,
             native_cache_write_cost_usd=native_cw_cost,
+            dedup_key=dkey,
+            dedup_rank=drank,
         )
         calls.append(ev)
         call_entry_ids.append(raw_cid)
@@ -584,6 +607,8 @@ def parse_pi_file(
                             ov_dur = _parse_ms_to_sec(dm.group(1).decode("utf-8", "ignore")) if dm else None
                             ttm = _PI_TTFT_MS_RE.search(tail_bytes) or _PI_TTFT_MS_RE.search(head)
                             ov_ttft = _parse_ms_to_sec(ttm.group(1).decode("utf-8", "ignore")) if ttm else None
+                            rm_resp = _PI_RESP_ID_RE.search(tail_bytes) or _PI_RESP_ID_RE.search(head)
+                            ov_resp_id = rm_resp.group(1).decode("utf-8", "ignore") if rm_resp else ""
                             _append_call(
                                 line_idx=line_idx,
                                 raw_cid=ov_cid,
@@ -597,6 +622,7 @@ def parse_pi_file(
                                 err_msg=ov_err_msg,
                                 native_dur_sec=ov_dur,
                                 native_ttft_sec=ov_ttft,
+                                provider_resp_id=ov_resp_id,
                             )
                 continue
             try:
@@ -608,10 +634,28 @@ def parse_pi_file(
 
             etype = obj.get("type")
             if etype == "session":
+                has_session_header = True
                 if isinstance(obj.get("id"), str) and obj["id"]:
                     session_id = obj["id"]
                 if isinstance(obj.get("cwd"), str):
                     cwd = obj["cwd"]
+                hdr_ts = parse_ts(obj.get("timestamp"))
+                if hdr_ts > 0.0:
+                    session_header_ts = hdr_ts
+                raw_parent = (
+                    obj.get("parentSession")
+                    or obj.get("parentSessionId")
+                    or obj.get("parent_session")
+                    or obj.get("parent_session_id")
+                    or obj.get("forkedFrom")
+                )
+                if isinstance(raw_parent, str) and raw_parent.strip():
+                    is_fork_session = True
+                    ps_str = raw_parent.strip()
+                    pm_uuid = _UUID_RE.search(ps_str)
+                    cand_psid = pm_uuid.group(0) if pm_uuid else Path(ps_str).stem
+                    if cand_psid and cand_psid != session_id:
+                        fork_parent_id = cand_psid
                 continue
 
             if etype == "session_info":
@@ -799,6 +843,13 @@ def parse_pi_file(
                 _combine_provider_model(msg.get("provider"), msg.get("responseModel") or msg.get("model"))
                 or str(obj.get("model") or current_model or "unknown")
             )
+            resp_id_val = str(
+                msg.get("responseId")
+                or msg.get("requestId")
+                or obj.get("responseId")
+                or obj.get("requestId")
+                or ""
+            ).strip()
             _append_call(
                 line_idx=line_idx,
                 raw_cid=str(obj.get("id") or ""),
@@ -812,6 +863,7 @@ def parse_pi_file(
                 err_msg=err_msg,
                 native_dur_sec=native_dur_sec,
                 native_ttft_sec=native_ttft_sec,
+                provider_resp_id=resp_id_val,
             )
     except OSError:
         return ParsedFileResult(
@@ -847,6 +899,10 @@ def parse_pi_file(
                         "error_count": error_count,
                         "checkpoint_count": checkpoint_count,
                         "pending_compaction": pending_compaction,
+                        "is_fork_session": is_fork_session,
+                        "has_session_header": has_session_header,
+                        "session_header_ts": session_header_ts,
+                        "fork_parent_id": fork_parent_id,
                     }
                 )
 

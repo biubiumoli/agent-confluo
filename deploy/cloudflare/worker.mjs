@@ -34,12 +34,16 @@ const PACK_SNAPS_MEM_TTL_MS = 60_000;
 const PACK_TURNS_MEM_TTL_MS = 180_000;
 const PACK_ARCHIVE_MEM_TTL_MS = 300_000;
 const JWT_VERIFY_CACHE_TTL_MS = 60_000;
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 const MAX_VERIFIED_JWT_CACHE = 32;
 const MAX_CACHED_TURN_PACKS = 2;
 const MAX_CACHED_ARCHIVE_PACKS = 2;
+const B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const CTRL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 let jwksCache = { fetchedAt: 0, domain: "", keys: new Map() };
 const jwksInFlight = new Map();
+const jwksLastForceRefreshAt = new Map();
 const verifiedJwtCache = new Map();
 const packMemCache = new Map();
 const packInFlight = new Map();
@@ -57,7 +61,30 @@ function pruneBoundedMap(map, prefix, maxEntries) {
   for (let i = 0; i < toDrop; i++) map.delete(keys[i][0]);
 }
 
+function safeDecodeUriComponent(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function isSafeThemeAssetRelPath(rel) {
+  if (typeof rel !== "string" || !rel || rel.startsWith("/") || rel.endsWith("/") || rel.includes("\\") || rel.includes("%") || CTRL_CHAR_RE.test(rel)) {
+    return false;
+  }
+  const segs = rel.split("/");
+  if (segs.length === 0 || segs.length > 16) return false;
+  for (const seg of segs) {
+    if (!seg || seg === "." || seg === "..") return false;
+  }
+  return true;
+}
+
 function b64UrlToBytes(input) {
+  if (typeof input !== "string" || !input || !B64URL_RE.test(input) || input.length % 4 === 1) {
+    throw new Error("invalid_base64url");
+  }
   const norm = input.replace(/-/g, "+").replace(/_/g, "/");
   const pad = norm.length % 4 === 0 ? "" : "=".repeat(4 - (norm.length % 4));
   const bin = atob(norm + pad);
@@ -167,14 +194,30 @@ async function verifyAccessJwt(request, env) {
   let keys = await fetchJwks(teamDomain, false);
   let pubKey = keys.get(header.kid);
   if (!pubKey) {
-    keys = await fetchJwks(teamDomain, true);
-    pubKey = keys.get(header.kid);
+    const nowRefresh = Date.now();
+    const lastForce = jwksLastForceRefreshAt.get(teamDomain) || 0;
+    const recentlyFetched = jwksCache.domain === teamDomain && nowRefresh - jwksCache.fetchedAt < JWKS_FORCE_REFRESH_COOLDOWN_MS;
+    if (!recentlyFetched && nowRefresh - lastForce >= JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+      jwksLastForceRefreshAt.set(teamDomain, nowRefresh);
+      keys = await fetchJwks(teamDomain, true);
+      pubKey = keys.get(header.kid);
+    }
   }
   if (!pubKey) return null;
 
+  let sigBytes;
+  try {
+    sigBytes = b64UrlToBytes(parts[2]);
+  } catch {
+    return null;
+  }
   const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-  const sigBytes = b64UrlToBytes(parts[2]);
-  const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signingInput);
+  let valid = false;
+  try {
+    valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", pubKey, sigBytes, signingInput);
+  } catch {
+    return null;
+  }
   if (!valid) return null;
 
   if (verifiedJwtCache.size >= MAX_VERIFIED_JWT_CACHE) {
@@ -1000,7 +1043,8 @@ export default {
     }
 
     if (path.startsWith("/assets/art/")) {
-      const fname = decodeURIComponent(path.slice("/assets/art/".length));
+      const fname = safeDecodeUriComponent(path.slice("/assets/art/".length));
+      if (fname === null) return jsonResp({ ok: false, error: "invalid_path" }, 400);
       if (!ART_ASSET_RE.test(fname)) return jsonResp({ ok: false, error: "not_found" }, 404);
       const r = await serveAssetWithHeaders(env, `/assets/art/${fname}`, request, {
         "Cache-Control": "private, max-age=31536000, immutable",
@@ -1010,7 +1054,8 @@ export default {
     }
 
     if (path.startsWith("/assets/cn/")) {
-      const fname = decodeURIComponent(path.slice("/assets/cn/".length));
+      const fname = safeDecodeUriComponent(path.slice("/assets/cn/".length));
+      if (fname === null) return jsonResp({ ok: false, error: "invalid_path" }, 400);
       if (!CN_ASSET_RE.test(fname)) return jsonResp({ ok: false, error: "not_found" }, 404);
       const r = await serveAssetWithHeaders(env, `/assets/cn/${fname}`, request, {
         "Cache-Control": "private, max-age=604800, immutable",
@@ -1023,12 +1068,19 @@ export default {
       const rest = path.slice("/api/themes/asset/".length);
       const slashIdx = rest.indexOf("/");
       if (slashIdx <= 0) return jsonResp({ ok: false, error: "not_found" }, 404);
-      const tid = decodeURIComponent(rest.slice(0, slashIdx));
-      const rel = decodeURIComponent(rest.slice(slashIdx + 1));
-      if (!THEME_ID_RE.test(tid) || !rel || rel.includes("..") || rel.includes("\\") || rel.startsWith("/")) {
+      const tid = safeDecodeUriComponent(rest.slice(0, slashIdx));
+      const rel = safeDecodeUriComponent(rest.slice(slashIdx + 1));
+      if (tid === null || rel === null) return jsonResp({ ok: false, error: "invalid_path" }, 400);
+      if (!THEME_ID_RE.test(tid) || !isSafeThemeAssetRelPath(rel)) {
         return jsonResp({ ok: false, error: "not_found" }, 404);
       }
-      const r = await serveAssetWithHeaders(env, `/private-themes/assets/${tid}/${rel}`, request, {
+      const assetPrefix = `/private-themes/assets/${tid}/`;
+      const assetPath = `${assetPrefix}${rel}`;
+      const normalizedAssetPath = new URL(assetPath, "https://assets.invalid").pathname;
+      if (!normalizedAssetPath.startsWith(assetPrefix)) {
+        return jsonResp({ ok: false, error: "not_found" }, 404);
+      }
+      const r = await serveAssetWithHeaders(env, normalizedAssetPath, request, {
         "Cache-Control": "private, max-age=604800, immutable",
         "Content-Security-Policy": JSON_CSP,
       });
