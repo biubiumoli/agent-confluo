@@ -162,16 +162,16 @@ _GENERIC_FAMILY_PREFIXES: frozenset[str] = frozenset(
 # Strip colon-separated provider prefixes (`google:gemini-2.5-pro`, `vertex_ai:google:gemini-2.5-pro`, `openai:o3`)
 # ONLY when the RHS begins with a known model family or vendor/region prefix — NEVER strip colon tag suffixes
 # such as `:free`, `:thinking`, `:beta`, `:online`, `:nitro`, `:exacto`, `:high`, or Bedrock `:0`.
+_REGION_DOT_OPT = r"(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
+_KNOWN_VENDORS_PAT = (
+    r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|"
+    r"vertex|vertex_ai|bedrock|openrouter|azure|fireworks|together|groq|litellm|dashscope|cloudflare|xai)"
+)
 _COLON_PFX_SEG_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 _KNOWN_COLON_RHS_RE = re.compile(
-    r"^(?:gemini|gpt|o3(?:$|[-_.@:])|o4(?:$|[-_.@:])|codex|claude|deepseek|qwen|"
-    r"(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
-    r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|vertex|vertex_ai|bedrock|openrouter|azure|fireworks|together|groq)[.:])"
+    rf"^(?:gemini|gpt|o3(?:$|[-_.@:])|o4(?:$|[-_.@:])|codex|claude|deepseek|qwen|{_REGION_DOT_OPT}{_KNOWN_VENDORS_PAT}[.:])"
 )
-_VENDOR_DOT_PFX_RE = re.compile(
-    r"^(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
-    r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|vertex|bedrock)\."
-)
+_VENDOR_DOT_PFX_RE = re.compile(rf"^{_REGION_DOT_OPT}{_KNOWN_VENDORS_PAT}\.")
 
 # Tuple layout: (prefix, allow_startswith, boundary_regex, rate)
 _COMPILED_PRICING_RULES: tuple[tuple[str, bool, re.Pattern[str], ModelRate], ...] = tuple(
@@ -206,7 +206,11 @@ def normalize_model_id(model_raw: str) -> str:
             m = right
         else:
             break
-    m = _VENDOR_DOT_PFX_RE.sub("", m)
+    for _ in range(4):
+        nxt = _VENDOR_DOT_PFX_RE.sub("", m)
+        if nxt == m:
+            break
+        m = nxt
     return m
 
 

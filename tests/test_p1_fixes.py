@@ -662,7 +662,8 @@ class TestP1Fixes(unittest.TestCase):
     # P1 #5: Single-pass group & bucket aggregation parity
     # ------------------------------------------------------------------
     def test_p1_05_single_pass_group_and_bucket_aggregation_exact_parity(self) -> None:
-        now = time.time()
+        # Pin to local midday so `now - 3500` always stays inside `rng="today"` regardless of wall clock
+        now = datetime(2026, 12, 19, 15, 30, 0).timestamp()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cdx_dir = root / "codex" / "sessions" / "2026" / "12"

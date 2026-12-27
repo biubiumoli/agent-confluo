@@ -63,7 +63,7 @@ from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -164,6 +164,13 @@ class TelemetryStore:
         self.platform_revisions: dict[str, int] = {h["id"]: 0 for h in HARNESS_REGISTRY}
         self.meta_revision: int = 0
         self.aux_revision: int = 0
+        self.db_epoch: int = 0
+        self._dim_rev_floor: int = 0
+        self.client_revisions: dict[str, int] = {"all": 0, "native": 0, "t3": 0}
+        self.platform_client_revisions: dict[tuple[str, str], int] = {}
+        self._pf_dim_floor: dict[tuple[str, str], int] = {}
+        self.model_client_revisions: dict[tuple[str, str, str], int] = {}
+        self._db_file_id: tuple[int, int] | None = None
         self.t3_detected: bool = False
         self._has_synced_once: bool = False
         self._known_installed_pfs: set[str] | None = None
@@ -238,6 +245,13 @@ class TelemetryStore:
             con.execute("PRAGMA synchronous=NORMAL")
         return con
 
+    def _current_db_file_id(self) -> tuple[int, int] | None:
+        try:
+            st = self.db_path.stat()
+            return (int(st.st_dev), int(st.st_ino))
+        except OSError:
+            return None
+
     def _init_db(self) -> None:
         with self._sync_lock:
             existed = self.db_path.exists()
@@ -257,103 +271,134 @@ class TelemetryStore:
                         )
                 con.execute(f"PRAGMA application_id = {_APP_ID}")
                 con.execute("PRAGMA journal_mode=WAL")
-                cur_ver = con.execute("PRAGMA user_version").fetchone()[0]
-                if cur_ver != SCHEMA_VERSION:
-                    con.executescript(
-                        """
-                        DROP TABLE IF EXISTS calls;
-                        DROP TABLE IF EXISTS sessions;
-                        DROP TABLE IF EXISTS indexed_files;
-                        """
+                cur_ver = int(con.execute("PRAGMA user_version").fetchone()[0])
+                needs_reset = cur_ver != SCHEMA_VERSION
+                needs_ddl = needs_reset or not _OWNED_TABLES.issubset(existing_tables)
+
+                ddl_stmts: list[str] = []
+                if needs_reset:
+                    ddl_stmts.extend(
+                        [
+                            "DROP TABLE IF EXISTS calls",
+                            "DROP TABLE IF EXISTS sessions",
+                            "DROP TABLE IF EXISTS indexed_files",
+                        ]
                     )
-                    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-
-                con.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS indexed_files (
-                        file_path TEXT PRIMARY KEY,
-                        platform TEXT NOT NULL,
-                        mtime_ns INTEGER NOT NULL,
-                        size_bytes INTEGER NOT NULL,
-                        error_count INTEGER NOT NULL DEFAULT 0,
-                        checkpoint_count INTEGER NOT NULL DEFAULT 0,
-                        rate_limit_json TEXT,
-                        rate_limit_ts REAL NOT NULL DEFAULT 0
-                    );
-
-                    CREATE TABLE IF NOT EXISTS sessions (
-                        platform TEXT NOT NULL,
-                        session_id TEXT NOT NULL,
-                        file_path TEXT NOT NULL,
-                        title TEXT NOT NULL,
-                        client TEXT NOT NULL DEFAULT 'native',
-                        cwd TEXT NOT NULL DEFAULT '',
-                        originator TEXT NOT NULL DEFAULT '',
-                        updated_ts REAL NOT NULL DEFAULT 0,
-                        extra_tag TEXT NOT NULL DEFAULT '',
-                        parent_session_id TEXT NOT NULL DEFAULT '',
-                        role_label TEXT NOT NULL DEFAULT '',
-                        PRIMARY KEY (platform, session_id)
-                    );
-
-                    CREATE TABLE IF NOT EXISTS calls (
-                        platform TEXT NOT NULL,
-                        session_id TEXT NOT NULL,
-                        call_id TEXT NOT NULL,
-                        file_path TEXT NOT NULL,
-                        ts REAL NOT NULL,
-                        model_raw TEXT NOT NULL,
-                        model_display TEXT NOT NULL,
-                        model_sub TEXT NOT NULL,
-                        client TEXT NOT NULL DEFAULT 'native',
-                        uncached_input INTEGER NOT NULL,
-                        cache_read INTEGER NOT NULL,
-                        cache_write INTEGER NOT NULL,
-                        output_tokens INTEGER NOT NULL,
-                        reasoning_tokens INTEGER NOT NULL,
-                        total_input INTEGER NOT NULL,
-                        total_tokens INTEGER NOT NULL,
-                        cost_usd REAL NOT NULL,
-                        saved_usd REAL NOT NULL,
-                        duration_sec REAL,
-                        ttft_sec REAL,
-                        tool_sec REAL NOT NULL DEFAULT 0,
-                        gap_sec REAL NOT NULL DEFAULT 0,
-                        cmd TEXT NOT NULL DEFAULT 'step',
-                        is_error INTEGER NOT NULL DEFAULT 0,
-                        is_retry INTEGER NOT NULL DEFAULT 0,
-                        is_compaction INTEGER NOT NULL DEFAULT 0,
-                        has_native_timing INTEGER NOT NULL DEFAULT 0,
-                        turn_index INTEGER NOT NULL DEFAULT 1,
-                        retry_count INTEGER NOT NULL DEFAULT 0,
-                        decode_sec REAL,
-                        thinking_sec REAL,
-                        error_kind TEXT NOT NULL DEFAULT '',
-                        error_summary TEXT NOT NULL DEFAULT '',
-                        dedup_key TEXT NOT NULL DEFAULT '',
-                        dedup_rank INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY (platform, call_id)
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts);
-                    CREATE INDEX IF NOT EXISTS idx_calls_pf_ts ON calls(platform, ts);
-                    CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_path);
-                    CREATE INDEX IF NOT EXISTS idx_calls_sess ON calls(platform, session_id, turn_index);
-                    CREATE INDEX IF NOT EXISTS idx_calls_client ON calls(client);
-                    CREATE INDEX IF NOT EXISTS idx_calls_pf_sess_ts ON calls(platform, session_id, ts);
-                    CREATE INDEX IF NOT EXISTS idx_calls_dedup ON calls(platform, dedup_key) WHERE dedup_key != '';
-                    CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_mtime ON indexed_files(platform, mtime_ns);
-                    CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_rl ON indexed_files(platform, rate_limit_ts DESC) WHERE rate_limit_json IS NOT NULL;
-                    """
+                ddl_stmts.extend(
+                    [
+                        """
+                        CREATE TABLE IF NOT EXISTS indexed_files (
+                            file_path TEXT PRIMARY KEY,
+                            platform TEXT NOT NULL,
+                            mtime_ns INTEGER NOT NULL,
+                            size_bytes INTEGER NOT NULL,
+                            error_count INTEGER NOT NULL DEFAULT 0,
+                            checkpoint_count INTEGER NOT NULL DEFAULT 0,
+                            rate_limit_json TEXT,
+                            rate_limit_ts REAL NOT NULL DEFAULT 0
+                        )
+                        """,
+                        """
+                        CREATE TABLE IF NOT EXISTS sessions (
+                            platform TEXT NOT NULL,
+                            session_id TEXT NOT NULL,
+                            file_path TEXT NOT NULL,
+                            title TEXT NOT NULL,
+                            client TEXT NOT NULL DEFAULT 'native',
+                            cwd TEXT NOT NULL DEFAULT '',
+                            originator TEXT NOT NULL DEFAULT '',
+                            updated_ts REAL NOT NULL DEFAULT 0,
+                            extra_tag TEXT NOT NULL DEFAULT '',
+                            parent_session_id TEXT NOT NULL DEFAULT '',
+                            role_label TEXT NOT NULL DEFAULT '',
+                            PRIMARY KEY (platform, session_id)
+                        )
+                        """,
+                        """
+                        CREATE TABLE IF NOT EXISTS calls (
+                            platform TEXT NOT NULL,
+                            session_id TEXT NOT NULL,
+                            call_id TEXT NOT NULL,
+                            file_path TEXT NOT NULL,
+                            ts REAL NOT NULL,
+                            model_raw TEXT NOT NULL,
+                            model_display TEXT NOT NULL,
+                            model_sub TEXT NOT NULL,
+                            client TEXT NOT NULL DEFAULT 'native',
+                            uncached_input INTEGER NOT NULL,
+                            cache_read INTEGER NOT NULL,
+                            cache_write INTEGER NOT NULL,
+                            output_tokens INTEGER NOT NULL,
+                            reasoning_tokens INTEGER NOT NULL,
+                            total_input INTEGER NOT NULL,
+                            total_tokens INTEGER NOT NULL,
+                            cost_usd REAL NOT NULL,
+                            saved_usd REAL NOT NULL,
+                            duration_sec REAL,
+                            ttft_sec REAL,
+                            tool_sec REAL NOT NULL DEFAULT 0,
+                            gap_sec REAL NOT NULL DEFAULT 0,
+                            cmd TEXT NOT NULL DEFAULT 'step',
+                            is_error INTEGER NOT NULL DEFAULT 0,
+                            is_retry INTEGER NOT NULL DEFAULT 0,
+                            is_compaction INTEGER NOT NULL DEFAULT 0,
+                            has_native_timing INTEGER NOT NULL DEFAULT 0,
+                            turn_index INTEGER NOT NULL DEFAULT 1,
+                            retry_count INTEGER NOT NULL DEFAULT 0,
+                            decode_sec REAL,
+                            thinking_sec REAL,
+                            error_kind TEXT NOT NULL DEFAULT '',
+                            error_summary TEXT NOT NULL DEFAULT '',
+                            dedup_key TEXT NOT NULL DEFAULT '',
+                            dedup_rank INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (platform, call_id)
+                        )
+                        """,
+                        "CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_ts ON calls(platform, ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_path)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_sess ON calls(platform, session_id, turn_index)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_client ON calls(client)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_sess_ts ON calls(platform, session_id, ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_dedup ON calls(platform, dedup_key) WHERE dedup_key != ''",
+                        "CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_mtime ON indexed_files(platform, mtime_ns)",
+                        "CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_rl ON indexed_files(platform, rate_limit_ts DESC) WHERE rate_limit_json IS NOT NULL",
+                    ]
                 )
-                con.commit()
+
+                # Execute all schema drops, table/index creations, and PRAGMA user_version atomically
+                # inside ONE BEGIN IMMEDIATE ... COMMIT transaction (zero executescript() auto-commits!).
+                prev_iso = con.isolation_level
+                con.isolation_level = None
+                try:
+                    con.execute("BEGIN IMMEDIATE")
+                    try:
+                        for stmt in ddl_stmts:
+                            con.execute(stmt)
+                        if needs_reset:
+                            con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                        con.execute("COMMIT")
+                    except Exception:
+                        if con.in_transaction:
+                            try:
+                                con.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                        raise
+                finally:
+                    con.isolation_level = prev_iso
+
                 row_gen = con.execute(
                     "SELECT mtime_ns FROM indexed_files WHERE file_path = ?",
                     (_META_DB_GEN,),
                 ).fetchone()
                 init_db_gen = int(row_gen[0]) if row_gen is not None else 0
+                cur_fid = self._current_db_file_id()
                 with self._mem_cache_lock:
                     self._last_db_gen = init_db_gen
+                    self._db_file_id = cur_fid
+                    if needs_ddl or self.db_epoch == 0:
+                        self.db_epoch += 1
                 try:
                     os.chmod(self.db_path, 0o600)
                 except OSError:
@@ -883,10 +928,16 @@ class TelemetryStore:
             new_aux_sig_json = self._serialize_aux_sig(new_aux_sig)
             aux_changed = self._aux_sig is not None and new_aux_sig != self._aux_sig
 
-            # Detect external mutations to shared index.sqlite / -wal before warm no-op fast path
+            # Detect external mutations or DB file replacement (dev/ino) before warm no-op fast path
+            cur_db_fid = self._current_db_file_id()
+            db_file_replaced = (
+                self._db_file_id is not None
+                and cur_db_fid is not None
+                and cur_db_fid != self._db_file_id
+            )
             cur_db_sig = self._db_external_sig()
             db_externally_changed = was_synced and (
-                self._last_db_sig is None or cur_db_sig != self._last_db_sig
+                db_file_replaced or self._last_db_sig is None or cur_db_sig != self._last_db_sig
             )
 
             prev_t3_detected = self.t3_detected
@@ -1772,6 +1823,7 @@ class TelemetryStore:
 
                 parsed_count = 0
                 touched_turn_keys: set[tuple[str, str]] = set()
+                changed_dims: set[tuple[str, str, str]] = set()
                 t3_calls_mutated = False
                 succeeded_parse_paths: set[str] = set()
                 pending_tail_updates: dict[str, dict[str, Any]] = {}
@@ -1779,6 +1831,7 @@ class TelemetryStore:
                 self._active_tail_hints: dict[str, dict[str, Any]] = {}
                 self._pending_tail_committed: dict[str, tuple[Any, Any, Any]] = {}
                 self._pending_displaced_turn_keys: set[tuple[str, str]] = set()
+                self._pending_changed_dims: set[tuple[str, str, str]] = set()
                 try:
                     for pf, path, res, resume_st, out_st in parsed_files:
                         _ensure_write_tx()
@@ -1844,9 +1897,12 @@ class TelemetryStore:
                 finally:
                     if self._pending_displaced_turn_keys:
                         touched_turn_keys.update(self._pending_displaced_turn_keys)
+                    if self._pending_changed_dims:
+                        changed_dims.update(self._pending_changed_dims)
                     self._active_tail_hints = {}
                     self._pending_tail_committed = {}
                     self._pending_displaced_turn_keys = set()
+                    self._pending_changed_dims = set()
 
                 # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
                 # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
@@ -1920,6 +1976,7 @@ class TelemetryStore:
                         parsed_count += 1
                         if bridge_data_changed:
                             changed_platforms.add("Codex")
+                            changed_dims.add(("Codex", "*", "*"))
                             touched_turn_keys.update(old_bridge_sids)
                             if bres.session is not None:
                                 touched_turn_keys.add((bres.session.platform, bres.session.session_id))
@@ -2296,9 +2353,14 @@ class TelemetryStore:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
                 with self._mem_cache_lock:
-                    if removed or changed_platforms or meta_updated or external_db_gen_advanced:
+                    if cur_db_fid is not None:
+                        self._db_file_id = cur_db_fid
+                    if db_file_replaced or external_db_gen_advanced:
+                        self.db_epoch += 1
+                    if removed or changed_platforms or meta_updated or external_db_gen_advanced or db_file_replaced:
                         self.revision += 1
-                        if external_db_gen_advanced:
+                        cur_rev = self.revision
+                        if external_db_gen_advanced or db_file_replaced:
                             for h in HARNESS_REGISTRY:
                                 pid = h["id"]
                                 self.platform_revisions[pid] = self.platform_revisions.get(pid, 0) + 1
@@ -2308,6 +2370,44 @@ class TelemetryStore:
                         else:
                             for cpf in changed_platforms:
                                 self.platform_revisions[cpf] = self.platform_revisions.get(cpf, 0) + 1
+
+                        # Update fine-grained client / platform+client / model+client revisions
+                        global_dim_bump = bool(
+                            external_db_gen_advanced
+                            or db_file_replaced
+                            or removed
+                            or bridge_pruned > 0
+                            or t3_calls_mutated
+                            or meta_updated
+                            or meta_global_changed
+                            or not was_synced
+                        )
+                        if global_dim_bump:
+                            self._dim_rev_floor = cur_rev
+                            self.client_revisions["all"] = cur_rev
+                            self.client_revisions["native"] = cur_rev
+                            self.client_revisions["t3"] = cur_rev
+                        else:
+                            self.client_revisions["all"] = cur_rev
+                            # Track exact mutated (platform, model_display, client) dimensions
+                            if changed_dims:
+                                for d_pf, d_mod, d_cli in changed_dims:
+                                    clis = ("all", "native", "t3") if d_cli == "*" else ("all", d_cli)
+                                    for c_name in clis:
+                                        self.client_revisions[c_name] = cur_rev
+                                        self.platform_client_revisions[(d_pf, c_name)] = cur_rev
+                                        if d_mod == "*":
+                                            self._pf_dim_floor[(d_pf, c_name)] = cur_rev
+                                        else:
+                                            self.model_client_revisions[(d_pf, d_mod, c_name)] = cur_rev
+                            else:
+                                # Fallback conservative bump for any changed platform without recorded call diffs
+                                for cpf in changed_platforms:
+                                    for c_name in ("all", "native", "t3"):
+                                        self.client_revisions[c_name] = cur_rev
+                                        self.platform_client_revisions[(cpf, c_name)] = cur_rev
+                                        self._pf_dim_floor[(cpf, c_name)] = cur_rev
+
                         if cur_installed is not None:
                             self._known_installed_pfs = cur_installed
                         self._annual_activity_cache.clear()
@@ -2660,14 +2760,25 @@ class TelemetryStore:
                 return False
 
             # Apply minimal differential deletes & upserts (no full DELETE + re-INSERT of unchanged rows!)
+            dims_out = getattr(self, "_pending_changed_dims", None)
+            if displaced_other_rows and isinstance(dims_out, set):
+                dims_out.add((res.platform, "*", "*"))
             del_call_pks = [pk for pk in old_calls_by_pk if pk not in call_cmp_by_pk]
             if del_call_pks:
+                if isinstance(dims_out, set):
+                    for dpk in del_call_pks:
+                        oc = old_calls_by_pk[dpk]
+                        dims_out.add((str(oc[0]), str(oc[5]), str(oc[7])))
                 con.executemany(
                     "DELETE FROM calls WHERE platform = ? AND call_id = ? AND file_path = ?",
                     [(pk[0], pk[1], res.file_path) for pk in del_call_pks],
                 )
             del_sess_pks = [pk for pk in old_sess_by_pk if pk not in sess_by_pk]
             if del_sess_pks:
+                if isinstance(dims_out, set):
+                    for dspk in del_sess_pks:
+                        os_r = old_sess_by_pk[dspk]
+                        dims_out.add((str(os_r[0]), "*", str(os_r[3])))
                 con.executemany(
                     "DELETE FROM sessions WHERE platform = ? AND session_id = ? AND file_path = ?",
                     [(pk[0], pk[1], res.file_path) for pk in del_sess_pks],
@@ -2689,8 +2800,18 @@ class TelemetryStore:
                     res.rate_limit_ts,
                 ),
             )
+            sess_meta_changed = False
             for spk, sval in sess_by_pk.items():
-                if old_sess_by_pk.get(spk) != sval:
+                old_sv = old_sess_by_pk.get(spk)
+                if old_sv != sval:
+                    # Only treat non-updated_ts session metadata changes (e.g. title/client/parent) as platform-wide;
+                    # normal updated_ts bumps from appended calls are already covered by exact call diffs below!
+                    if old_sv is None or old_sv[:6] != sval[:6] or old_sv[7:] != sval[7:]:
+                        sess_meta_changed = True
+                        if isinstance(dims_out, set):
+                            dims_out.add((str(sval[0]), "*", str(sval[3])))
+                            if old_sv is not None and old_sv[3] != sval[3]:
+                                dims_out.add((str(old_sv[0]), "*", str(old_sv[3])))
                     s = sess_obj_by_pk[spk]
                     con.execute(
                         _INSERT_SESS_SQL,
@@ -2708,16 +2829,32 @@ class TelemetryStore:
                             s.role_label,
                         ),
                     )
-            diff_call_rows = [
-                insert_call_by_pk[cpk]
-                for cpk, ccmp in call_cmp_by_pk.items()
-                if old_calls_by_pk.get(cpk) != ccmp
-            ]
+            diff_call_rows: list[tuple[Any, ...]] = []
+            for cpk, ccmp in call_cmp_by_pk.items():
+                old_cc = old_calls_by_pk.get(cpk)
+                if old_cc != ccmp:
+                    diff_call_rows.append(insert_call_by_pk[cpk])
+                    if isinstance(dims_out, set):
+                        dims_out.add((str(ccmp[0]), str(ccmp[5]), str(ccmp[7])))
+                        if old_cc is not None and (old_cc[5] != ccmp[5] or old_cc[7] != ccmp[7]):
+                            dims_out.add((str(old_cc[0]), str(old_cc[5]), str(old_cc[7])))
+            if not diff_call_rows and not del_call_pks and not sess_meta_changed and not displaced_other_rows and isinstance(dims_out, set):
+                # Metadata-only change (e.g., Codex rate_limit_json or error_count updated on indexed_files)
+                dims_out.add((res.platform, "*", "*"))
             if diff_call_rows:
                 con.executemany(_INSERT_CALL_SQL, diff_call_rows)
             return True
 
         # New file not yet in indexed_files
+        dims_out = getattr(self, "_pending_changed_dims", None)
+        if isinstance(dims_out, set):
+            if displaced_other_rows:
+                dims_out.add((res.platform, "*", "*"))
+            for ccmp in call_cmp_by_pk.values():
+                dims_out.add((str(ccmp[0]), str(ccmp[5]), str(ccmp[7])))
+            if not call_cmp_by_pk:
+                for sval in sess_by_pk.values():
+                    dims_out.add((str(sval[0]), "*", str(sval[3])))
         con.execute("DELETE FROM calls WHERE file_path = ?", (res.file_path,))
         con.execute("DELETE FROM sessions WHERE file_path = ?", (res.file_path,))
         con.execute(
@@ -2789,6 +2926,38 @@ class TelemetryStore:
         with self._mem_cache_lock:
             return int(self._last_db_gen)
 
+    def get_db_epoch(self) -> int:
+        """Return DB rebuild/external-mutation epoch (stable across normal in-process incremental syncs)."""
+        with self._mem_cache_lock:
+            return int(self.db_epoch)
+
+    def get_cloud_slice_revs(
+        self,
+    ) -> tuple[
+        int,
+        int,
+        int,
+        int,
+        int,
+        dict[str, int],
+        dict[tuple[str, str], int],
+        dict[tuple[str, str], int],
+        dict[tuple[str, str, str], int],
+    ]:
+        """Atomically snapshot fine-grained revisions for cloud slice/turn cache invalidation."""
+        with self._mem_cache_lock:
+            return (
+                int(self.db_epoch),
+                int(self.revision),
+                int(self.meta_revision),
+                int(self.aux_revision),
+                int(self._dim_rev_floor),
+                dict(self.client_revisions),
+                dict(self.platform_client_revisions),
+                dict(self._pf_dim_floor),
+                dict(self.model_client_revisions),
+            )
+
     def get_snapshot_generation(self) -> tuple[int, int]:
         """Return `(revision, meta_revision)` atomically under `_mem_cache_lock`."""
         with self._mem_cache_lock:
@@ -2806,6 +2975,11 @@ class TelemetryStore:
             if obs > int(self._last_db_gen):
                 self._last_db_gen = obs
                 self.revision += 1
+                self.db_epoch += 1
+                self._dim_rev_floor = self.revision
+                self.client_revisions["all"] = self.revision
+                self.client_revisions["native"] = self.revision
+                self.client_revisions["t3"] = self.revision
                 self._annual_activity_cache.clear()
                 self._turns_ver_cache.clear()
                 self._turns_ver_sig = None

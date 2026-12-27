@@ -790,16 +790,28 @@ assert.equal((await r.json()).error, "auth_verification_error");
             local_7d = json.loads(ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, include_turns=False, skip_sync=True).decode("utf-8"))
             self.assertTrue(any("secret-proj-" in s["title"] for s in local_7d["sessions"]))
 
-            # Tightened cache keys: quota_rev bump immediately evicts stale _CLOUD_SLICE_CACHE entries,
-            # and db_gen bump invalidates _CLOUD_TURN_CACHE even when turnsVer matches!
+            # Logical slice cache: quota_rev bump rebuilds ONLY root `7d|all|all||` in place (zero cache bloat),
+            # while non-root slices reuse cached body and update meta.quotaRev / meta.cloud.quotaRev cleanly!
             prev_qrev = ctx._quota_rev
             ctx._quota_rev = prev_qrev + 1
-            build_cloud_packs(ctx, host_label="WarmTest", include_titles=True)
-            with cloud_sync._CLOUD_SLICE_CACHE_LOCK:
-                remaining_qrevs = {k[7] for k in cloud_sync._CLOUD_SLICE_CACHE if k[:2] == (id(ctx), id(store))}
-            self.assertEqual(remaining_qrevs, {prev_qrev + 1})
+            q_rebuilt_scopes: list[tuple[str, str, str, str | None]] = []
+            orig_bls = __import__("agent_confluo.server", fromlist=["build_live_snapshot"]).build_live_snapshot
 
-            # Simulate a real DB generation advance (e.g., DB rebuild or external sync): both SQLite and store advance db_gen
+            def _spy_q_bls(*a, **kw):
+                q_rebuilt_scopes.append((kw.get("rng", ""), kw.get("pf", ""), kw.get("client", ""), kw.get("mod")))
+                return orig_bls(*a, **kw)
+
+            with (
+                mock.patch("agent_confluo.server.build_live_snapshot", side_effect=_spy_q_bls),
+                mock.patch("agent_confluo.cloud_sync.get_session_all_turns", side_effect=AssertionError("quota refresh must not re-query turns")),
+            ):
+                meta_q, entries_q = build_cloud_entries(ctx, host_label="WarmTest", include_titles=True)
+            self.assertEqual(q_rebuilt_scopes, [("7d", "all", "all", None)])
+            q_1d = json.loads(entries_q["snap:1d|all|all||"][0].decode("utf-8"))
+            self.assertEqual(q_1d["meta"]["quotaRev"], prev_qrev + 1)
+            self.assertEqual(q_1d["meta"]["cloud"]["quotaRev"], prev_qrev + 1)
+
+            # Simulate an external DB mutation (reconcile_external_db_gen): advances db_epoch and invalidates _CLOUD_TURN_CACHE
             wcon = store._connect()
             try:
                 nxt_gen = store.get_committed_db_gen() + 1
@@ -811,7 +823,9 @@ assert.equal((await r.json()).error, "auth_verification_error");
                 wcon.commit()
             finally:
                 wcon.close()
+            prev_epoch = store.get_db_epoch()
             store.reconcile_external_db_gen(nxt_gen)
+            self.assertEqual(store.get_db_epoch(), prev_epoch + 1)
             turn_rebuilds = 0
             orig_gt = cloud_sync.get_session_all_turns
 
@@ -823,7 +837,300 @@ assert.equal((await r.json()).error, "auth_verification_error");
             with mock.patch("agent_confluo.cloud_sync.get_session_all_turns", side_effect=_count_gt):
                 with mock.patch("agent_confluo.cloud_sync._ORIG_GET_SESSION_ALL_TURNS", cloud_sync.get_session_all_turns):
                     build_cloud_packs(ctx, host_label="WarmTest", include_titles=True)
-            self.assertEqual(turn_rebuilds, 5, "db_gen change must invalidate _CLOUD_TURN_CACHE")
+            self.assertEqual(turn_rebuilds, 5, "db_epoch advance must invalidate _CLOUD_TURN_CACHE")
+
+    # ------------------------------------------------------------------
+    # Polish #1 & #2: SCHEMA_VERSION=19 automatic rebuild from v18 +
+    #                 transactional atomic _init_db() rollback on error
+    # ------------------------------------------------------------------
+    def test_11_schema_v19_upgrade_from_v18_and_atomic_migration_rollback(self) -> None:
+        from agent_confluo.cache import SCHEMA_VERSION, _APP_ID
+
+        self.assertEqual(SCHEMA_VERSION, 19)
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_dir = root / "cache"
+            cache_dir.mkdir(parents=True)
+            cl_proj = root / "claude" / "projects" / "v18"
+            cl_proj.mkdir(parents=True)
+
+            # Parent + fork Claude Opus 4.0 sessions on disk (untouched mtime/size)
+            p_file = cl_proj / "parent-op4.jsonl"
+            f_file = cl_proj / "fork-op4.jsonl"
+            turn_1 = {
+                "type": "assistant",
+                "sessionId": "parent-op4",
+                "requestId": "req_01V18OP4_0001",
+                "timestamp": _iso(now - 300),
+                "message": {
+                    "id": "msg_01V18Opus40001",
+                    "role": "assistant",
+                    "model": "claude-opus-4-20250514",
+                    "usage": {"input_tokens": 1_000_000, "cache_read_input_tokens": 0, "output_tokens": 0},
+                    "content": [{"type": "text", "text": "hi"}],
+                },
+            }
+            turn_2 = {
+                "type": "assistant",
+                "sessionId": "fork-op4",
+                "requestId": "req_01V18OP4_0002",
+                "timestamp": _iso(now - 200),
+                "message": {
+                    "id": "msg_01V18Opus40002",
+                    "role": "assistant",
+                    "model": "claude-opus-4-20250514",
+                    "usage": {"input_tokens": 1_000_000, "cache_read_input_tokens": 0, "output_tokens": 0},
+                    "content": [{"type": "text", "text": "fork"}],
+                },
+            }
+            p_file.write_text(json.dumps(turn_1) + "\n", encoding="utf-8")
+            f_file.write_text(
+                "\n".join(json.dumps(x) for x in [{**turn_1, "sessionId": "fork-op4", "forkedFrom": "parent-op4"}, turn_2]) + "\n",
+                encoding="utf-8",
+            )
+
+            # Part A: Build a realistic v18 DB with stale $5 Opus 4.0 cost and un-deduped fork rows
+            db_path = cache_dir / "index.sqlite"
+            con = sqlite3.connect(str(db_path))
+            con.execute(f"PRAGMA application_id = {_APP_ID}")
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA user_version = 18")
+            con.executescript(
+                """
+                CREATE TABLE indexed_files (file_path TEXT PRIMARY KEY, platform TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size_bytes INTEGER NOT NULL, error_count INTEGER NOT NULL DEFAULT 0, checkpoint_count INTEGER NOT NULL DEFAULT 0, rate_limit_json TEXT, rate_limit_ts REAL NOT NULL DEFAULT 0);
+                CREATE TABLE sessions (platform TEXT NOT NULL, session_id TEXT NOT NULL, file_path TEXT NOT NULL, title TEXT NOT NULL, client TEXT NOT NULL DEFAULT 'native', cwd TEXT NOT NULL DEFAULT '', originator TEXT NOT NULL DEFAULT '', updated_ts REAL NOT NULL DEFAULT 0, extra_tag TEXT NOT NULL DEFAULT '', parent_session_id TEXT NOT NULL DEFAULT '', role_label TEXT NOT NULL DEFAULT '', PRIMARY KEY (platform, session_id));
+                CREATE TABLE calls (platform TEXT NOT NULL, session_id TEXT NOT NULL, call_id TEXT NOT NULL, file_path TEXT NOT NULL, ts REAL NOT NULL, model_raw TEXT NOT NULL, model_display TEXT NOT NULL, model_sub TEXT NOT NULL, client TEXT NOT NULL DEFAULT 'native', uncached_input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL, output_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, total_input INTEGER NOT NULL, total_tokens INTEGER NOT NULL, cost_usd REAL NOT NULL, saved_usd REAL NOT NULL, duration_sec REAL, ttft_sec REAL, tool_sec REAL NOT NULL DEFAULT 0, gap_sec REAL NOT NULL DEFAULT 0, cmd TEXT NOT NULL DEFAULT 'step', is_error INTEGER NOT NULL DEFAULT 0, is_retry INTEGER NOT NULL DEFAULT 0, is_compaction INTEGER NOT NULL DEFAULT 0, has_native_timing INTEGER NOT NULL DEFAULT 0, turn_index INTEGER NOT NULL DEFAULT 1, retry_count INTEGER NOT NULL DEFAULT 0, decode_sec REAL, thinking_sec REAL, error_kind TEXT NOT NULL DEFAULT '', error_summary TEXT NOT NULL DEFAULT '', dedup_key TEXT NOT NULL DEFAULT '', dedup_rank INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (platform, call_id));
+                """
+            )
+            pst, fst = p_file.stat(), f_file.stat()
+            con.execute("INSERT INTO indexed_files VALUES (?, 'Claude Code', ?, ?, 0, 0, NULL, 0)", (str(p_file), pst.st_mtime_ns, pst.st_size))
+            con.execute("INSERT INTO indexed_files VALUES (?, 'Claude Code', ?, ?, 0, 0, NULL, 0)", (str(f_file), fst.st_mtime_ns, fst.st_size))
+            con.execute("INSERT INTO sessions VALUES ('Claude Code', 'parent-op4', ?, 'P', 'native', '', '', 0, '', '', '')", (str(p_file),))
+            con.execute("INSERT INTO calls VALUES ('Claude Code', 'parent-op4', 'stale1', ?, ?, 'claude-opus-4-20250514', 'Claude Opus 4', 'max', 'native', 1000000, 0, 0, 0, 0, 1000000, 1000000, 5.0, 0.0, NULL, NULL, 0, 0, 'final', 0, 0, 0, 0, 1, 0, NULL, NULL, '', '', '', 0)", (str(p_file), now - 300))
+            con.commit()
+            con.close()
+
+            # Part B: Simulate mid-migration failure during CREATE INDEX -> must ROLLBACK atomically leaving v18 intact!
+            class _FailingConnProxy:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                @property
+                def isolation_level(self):
+                    return self._inner.isolation_level
+
+                @isolation_level.setter
+                def isolation_level(self, v) -> None:
+                    self._inner.isolation_level = v
+
+                @property
+                def in_transaction(self) -> bool:
+                    return self._inner.in_transaction
+
+                def execute(self, sql: str, *args, **kwargs):
+                    if "CREATE INDEX" in sql and "idx_calls_dedup" in sql:
+                        raise sqlite3.OperationalError("simulated disk full during migration")
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+            orig_connect = TelemetryStore._connect
+
+            def _failing_connect(self_store, *, readonly: bool = False):
+                return _FailingConnProxy(orig_connect(self_store, readonly=readonly))
+
+            with mock.patch.object(TelemetryStore, "_connect", _failing_connect):
+                with self.assertRaises(sqlite3.OperationalError):
+                    TelemetryStore(
+                        cache_dir=cache_dir,
+                        agy_root=root / "no_agy",
+                        codex_root=root / "no_cdx",
+                        claude_root=root / "claude",
+                        pi_root=root / "no_pi",
+                        t3_db_paths=[],
+                    )
+
+            # Verify rollback preserved v18 user_version AND all original tables & rows!
+            chk = sqlite3.connect(str(db_path))
+            try:
+                self.assertEqual(chk.execute("PRAGMA user_version").fetchone()[0], 18)
+                self.assertEqual(chk.execute("SELECT cost_usd FROM calls WHERE call_id = 'stale1'").fetchone()[0], 5.0)
+                self.assertEqual(chk.execute("SELECT COUNT(*) FROM indexed_files").fetchone()[0], 2)
+            finally:
+                chk.close()
+
+            # Part C: Normal open upgrades v18 -> v19 atomically and sync rebuilds with $15 Opus 4.0 + fork dedup!
+            store = TelemetryStore(
+                cache_dir=cache_dir,
+                agy_root=root / "no_agy",
+                codex_root=root / "no_cdx",
+                claude_root=root / "claude",
+                pi_root=root / "no_pi",
+                t3_db_paths=[],
+            )
+            store.sync()
+            rcon = store._connect(readonly=True)
+            try:
+                self.assertEqual(rcon.execute("PRAGMA user_version").fetchone()[0], 19)
+                rows = rcon.execute("SELECT session_id, cost_usd, dedup_key FROM calls ORDER BY ts ASC").fetchall()
+            finally:
+                rcon.close()
+            self.assertEqual(len(rows), 2, "Fork duplicate must be eliminated after v19 rebuild")
+            self.assertEqual(rows[0][0], "parent-op4")
+            self.assertAlmostEqual(float(rows[0][1]), 15.0, places=5)
+            self.assertEqual(rows[1][0], "fork-op4")
+            self.assertAlmostEqual(float(rows[1][1]), 15.0, places=5)
+            self.assertTrue(all(bool(r[2]) for r in rows))
+
+    # ------------------------------------------------------------------
+    # Polish #3: Granular cloud cache invalidation (quota refresh, live +1
+    #            incremental call, bit-for-bit spliced parity, db_epoch)
+    # ------------------------------------------------------------------
+    def test_12_cloud_sync_granular_invalidation_quota_incremental_and_parity(self) -> None:
+        now = time.time()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdx_dir = root / "codex" / "sessions" / "2026" / "12"
+            cdx_dir.mkdir(parents=True)
+            pi_dir = root / "pi" / "sessions" / "gran"
+            pi_dir.mkdir(parents=True)
+
+            sid_cdx_nat = "77770000-0000-0000-0000-000000000001"
+            sid_cdx_sol = "77770000-0000-0000-0000-000000000002"
+            sid_cdx_t3 = "77770000-0000-0000-0000-000000000003"
+            sid_pi_nat = "88880000-0000-0000-0000-000000000001"
+            sid_pi_t3 = "88880000-0000-0000-0000-000000000002"
+
+            f_cdx_nat = cdx_dir / f"rollout-1-{sid_cdx_nat}.jsonl"
+            f_cdx_nat.write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso(now - 500), "type": "session_meta", "payload": {"id": sid_cdx_nat}},
+                    {"timestamp": _iso(now - 499), "type": "turn_context", "payload": {"model": "gpt-6.3-astra"}},
+                    {"timestamp": _iso(now - 490), "type": "token_usage_record", "payload": {"response_id": "g_c1", "usage": {"input_tokens": 5000, "cached_input_tokens": 4000, "output_tokens": 180}}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (cdx_dir / f"rollout-2-{sid_cdx_sol}.jsonl").write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso(now - 480), "type": "session_meta", "payload": {"id": sid_cdx_sol}},
+                    {"timestamp": _iso(now - 479), "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                    {"timestamp": _iso(now - 470), "type": "token_usage_record", "payload": {"response_id": "g_c2", "usage": {"input_tokens": 4000, "cached_input_tokens": 3000, "output_tokens": 150}}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (cdx_dir / f"rollout-3-{sid_cdx_t3}.jsonl").write_text(
+                "\n".join(json.dumps(x) for x in [
+                    {"timestamp": _iso(now - 460), "type": "session_meta", "payload": {"id": sid_cdx_t3}},
+                    {"timestamp": _iso(now - 459), "type": "turn_context", "payload": {"model": "gpt-6.2-sol"}},
+                    {"timestamp": _iso(now - 450), "type": "token_usage_record", "payload": {"response_id": "g_c3", "usage": {"input_tokens": 4000, "cached_input_tokens": 3000, "output_tokens": 140}}},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            for idx_p, (psid, pmod) in enumerate([(sid_pi_nat, "claude-opus-5-5"), (sid_pi_t3, "deepseek-v4-pro")]):
+                (pi_dir / f"{psid}.jsonl").write_text(
+                    "\n".join(json.dumps(x) for x in [
+                        {"type": "session", "id": psid, "timestamp": _iso(now - 400 + idx_p * 10), "cwd": "/tmp/p"},
+                        {"type": "message", "id": f"gp{idx_p}abcdef", "timestamp": _iso(now - 390 + idx_p * 10), "message": {"role": "assistant", "provider": "anthropic" if idx_p == 0 else "deepseek", "model": pmod, "durationMs": 2000, "ttft": 500, "usage": {"input": 500, "cacheRead": 3000, "output": 120, "cost": {"total": 0.01}}}},
+                    ]) + "\n",
+                    encoding="utf-8",
+                )
+
+            t3_db = root / "statev2.sqlite"
+            tcon = sqlite3.connect(str(t3_db))
+            tcon.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, title TEXT, payload_json TEXT)")
+            tcon.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, 'T3 Codex', '{}')", (sid_cdx_t3,))
+            tcon.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, 'T3 Pi', '{}')", (sid_pi_t3,))
+            tcon.commit()
+            tcon.close()
+
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "no_agy",
+                codex_root=root / "codex",
+                claude_root=root / "no_cl",
+                pi_root=root / "pi",
+                t3_db_paths=[t3_db],
+            )
+            store.sync()
+            ctx = ConfluoContext(store=store, demo=False)
+
+            # Prime caches (cold build)
+            build_cloud_packs(ctx, host_label="GranTest")
+            epoch_before = store.get_db_epoch()
+
+            # Append 1 native call to Codex GPT-6.3-Astra session -> sync()
+            with f_cdx_nat.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"timestamp": _iso(now - 10), "type": "token_usage_record", "payload": {"response_id": "g_c1_new", "usage": {"input_tokens": 6000, "cached_input_tokens": 5000, "output_tokens": 220}}}) + "\n")
+            st1 = f_cdx_nat.stat()
+            os.utime(f_cdx_nat, ns=(st1.st_atime_ns, st1.st_mtime_ns + 2_000_000_000))
+            store.sync()
+            self.assertEqual(store.get_db_epoch(), epoch_before, "Normal incremental sync must NOT increment db_epoch")
+
+            # Spy on build_live_snapshot & get_session_all_turns during live incremental cloud sync
+            rebuilt_slices: list[tuple[str, str, str, str | None, str | None]] = []
+            rebuilt_turns: list[tuple[str, str]] = []
+            orig_bls = __import__("agent_confluo.server", fromlist=["build_live_snapshot"]).build_live_snapshot
+            orig_gt = cloud_sync.get_session_all_turns
+
+            def _spy_bls(*a, **kw):
+                rebuilt_slices.append((kw.get("rng", ""), kw.get("pf", ""), kw.get("client", ""), kw.get("mod"), kw.get("mod_pf")))
+                return orig_bls(*a, **kw)
+
+            def _spy_gt(_st, pf_id, sid_v, *a, **kw):
+                rebuilt_turns.append((pf_id, sid_v))
+                return orig_gt(_st, pf_id, sid_v, *a, **kw)
+
+            with (
+                mock.patch("agent_confluo.server.build_live_snapshot", side_effect=_spy_bls),
+                mock.patch("agent_confluo.cloud_sync.get_session_all_turns", side_effect=_spy_gt),
+            ):
+                with mock.patch("agent_confluo.cloud_sync._ORIG_GET_SESSION_ALL_TURNS", cloud_sync.get_session_all_turns):
+                    _, entries_inc = build_cloud_entries(ctx, host_label="GranTest")
+
+            # Only the 1 modified Codex session should re-query SQLite turns (4/5 hit _CLOUD_TURN_CACHE!)
+            self.assertEqual(rebuilt_turns, [("Codex", sid_cdx_nat)])
+            # ZERO client='t3' slices, ZERO Pi platform slices, ZERO unrelated model slices rebuilt!
+            self.assertFalse(any(c == "t3" for _, _, c, _, _ in rebuilt_slices), f"Unexpected t3 rebuild: {rebuilt_slices}")
+            self.assertFalse(any(p == "Pi" for _, p, _, _, _ in rebuilt_slices), f"Unexpected Pi rebuild: {rebuilt_slices}")
+            self.assertFalse(
+                any(m is not None and m != "GPT-6.3-Astra" for _, _, _, m, _ in rebuilt_slices),
+                f"Unexpected unrelated model rebuild: {rebuilt_slices}",
+            )
+
+            # Bit-for-bit semantic hash parity against a completely cold cache rebuild!
+            _clear_cloud_caches()
+            _, entries_cold = build_cloud_entries(ctx, host_label="GranTest")
+            self.assertEqual(set(entries_inc.keys()), set(entries_cold.keys()))
+            for k in entries_cold:
+                self.assertEqual(entries_inc[k][1], entries_cold[k][1], f"Semantic hash mismatch on {k}")
+
+    # ------------------------------------------------------------------
+    # Polish #4: Chained dotted gateway prefixes in pricing.normalize_model_id
+    # ------------------------------------------------------------------
+    def test_13_chained_dotted_gateway_prefix_normalization(self) -> None:
+        self.assertEqual(normalize_model_id("openrouter.google.gemini-2.5-pro"), "gemini-2.5-pro")
+        self.assertEqual(normalize_model_id("us.bedrock.anthropic.claude-opus-4-6"), "claude-opus-4-6")
+        self.assertEqual(normalize_model_id("azure.openai.gpt-6.2-sol"), "gpt-6.2-sol")
+        self.assertEqual(normalize_model_id("vertex_ai.google.gemini-3.8-flash"), "gemini-3.8-flash")
+        self.assertEqual(normalize_model_id("litellm.openrouter.deepseek.deepseek-r1:free"), "deepseek-r1:free")
+        self.assertEqual(normalize_model_id("fireworks.together.qwen.qwen3.5-plus"), "qwen3.5-plus")
+        self.assertEqual(normalize_model_id("groq.meta.gpt-5.4"), "gpt-5.4")
+        # Version dots & colon tags remain completely intact
+        self.assertEqual(normalize_model_id("gpt-5.4"), "gpt-5.4")
+        self.assertEqual(normalize_model_id("claude-3.5-haiku"), "claude-3.5-haiku")
+        self.assertEqual(normalize_model_id("openrouter.anthropic.claude-opus-4-6:thinking"), "claude-opus-4-6:thinking")
+
+        # Pricing, service-tier, long-context, and 2027 switch all resolve cleanly on chained dotted gateways
+        self.assertEqual(lookup_rate("openrouter.google.gemini-2.5-pro").input_per_1m, 1.25)
+        self.assertEqual(service_tier_multiplier("priority", "openrouter.google.gemini-2.5-pro"), 1.8)
+        self.assertEqual(long_context_multipliers("openrouter.google.gemini-2.5-pro", 250_000), (2.0, 1.5))
+        self.assertEqual(lookup_rate("us.bedrock.anthropic.claude-opus-4-6").output_per_1m, 25.00)
+        self.assertEqual(long_context_multipliers("azure.openai.gpt-6.2-sol", 300_000), (2.0, 1.5))
+        c_2027, _ = compute_cost_and_savings("vertex_ai.google.gemini-3.8-flash", 1_000_000, 0, 0, 1_000_000, call_ts=1798761600.0)
+        self.assertAlmostEqual(c_2027, 1.50 + 7.50, places=6)
+        self.assertEqual(lookup_rate("litellm.openrouter.deepseek.deepseek-r1:free").output_per_1m, 2.19)
 
 
 if __name__ == "__main__":

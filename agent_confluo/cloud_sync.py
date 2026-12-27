@@ -78,11 +78,11 @@ _PRECOMPRESSED_GZ_LOCK = threading.Lock()
 _PRECOMPRESSED_GZ_CACHE: OrderedDict[tuple[int, str], bytes] = OrderedDict()
 _PRECOMPRESSED_GZ_MAX = 16
 _CLOUD_SLICE_CACHE_LOCK = threading.Lock()
-# key -> (payload_bytes, synced_at_int, sem_hash, slice_meta_dict)
-_CLOUD_SLICE_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, int, str, dict[str, Any]]] = OrderedDict()
+# logical_key -> cache entry dict (overwritten in-place per logical slice, zero cross-slice eviction)
+_CLOUD_SLICE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _CLOUD_SLICE_CACHE_BYTES: int = 0
-_CLOUD_SLICE_CACHE_MAX = 192
-_CLOUD_SLICE_CACHE_MAX_BYTES = 24 * 1024 * 1024
+_CLOUD_SLICE_CACHE_MAX = 256
+_CLOUD_SLICE_CACHE_MAX_BYTES = 32 * 1024 * 1024
 _CLOUD_TURN_CACHE_LOCK = threading.Lock()
 # key -> (payload_bytes, sem_hash)
 _CLOUD_TURN_CACHE: OrderedDict[tuple[Any, ...], tuple[bytes, str]] = OrderedDict()
@@ -91,42 +91,53 @@ _CLOUD_TURN_CACHE_MAX = 384
 _CLOUD_TURN_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
+def _slice_entry_byte_size(entry: dict[str, Any]) -> int:
+    sz = len(entry.get("body_tail") or b"")
+    ms = entry.get("master_sections")
+    if isinstance(ms, dict):
+        for v in ms.values():
+            if isinstance(v, (bytes, bytearray)):
+                sz += len(v)
+    sp = entry.get("splice")
+    if isinstance(sp, dict):
+        for v in sp.values():
+            if isinstance(v, (bytes, bytearray)):
+                sz += len(v)
+            elif isinstance(v, list):
+                for item in v:
+                    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], (bytes, bytearray)):
+                        sz += len(item[1])
+    return sz
+
+
 def _put_cloud_slice_cache(
-    cache_key: tuple[Any, ...],
-    val: tuple[bytes, int, str, dict[str, Any]],
-    *,
-    scope_prefix: tuple[Any, ...],
+    logical_key: tuple[Any, ...],
+    entry: dict[str, Any],
 ) -> None:
     global _CLOUD_SLICE_CACHE_BYTES
-    entry_sz = len(val[0])
+    entry_sz = _slice_entry_byte_size(entry)
     if entry_sz > _CLOUD_SLICE_CACHE_MAX_BYTES // 2:
         return
     with _CLOUD_SLICE_CACHE_LOCK:
-        # Evict stale revisions/quota_revs for the same (ctx, store) immediately so RAM stays tight
-        stale = [k for k in _CLOUD_SLICE_CACHE if k[:3] == scope_prefix[:3] and k[:8] != scope_prefix[:8]]
-        for sk in stale:
-            ev = _CLOUD_SLICE_CACHE.pop(sk, None)
-            if ev is not None:
-                _CLOUD_SLICE_CACHE_BYTES -= len(ev[0])
-        prev = _CLOUD_SLICE_CACHE.pop(cache_key, None)
+        prev = _CLOUD_SLICE_CACHE.pop(logical_key, None)
         if prev is not None:
-            _CLOUD_SLICE_CACHE_BYTES -= len(prev[0])
-        _CLOUD_SLICE_CACHE[cache_key] = val
-        _CLOUD_SLICE_CACHE.move_to_end(cache_key)
+            _CLOUD_SLICE_CACHE_BYTES -= _slice_entry_byte_size(prev)
+        _CLOUD_SLICE_CACHE[logical_key] = entry
+        _CLOUD_SLICE_CACHE.move_to_end(logical_key)
         _CLOUD_SLICE_CACHE_BYTES += entry_sz
         while (
             len(_CLOUD_SLICE_CACHE) > _CLOUD_SLICE_CACHE_MAX
             or _CLOUD_SLICE_CACHE_BYTES > _CLOUD_SLICE_CACHE_MAX_BYTES
         ) and _CLOUD_SLICE_CACHE:
             _, ev = _CLOUD_SLICE_CACHE.popitem(last=False)
-            _CLOUD_SLICE_CACHE_BYTES -= len(ev[0])
+            _CLOUD_SLICE_CACHE_BYTES -= _slice_entry_byte_size(ev)
 
 
-def _get_cloud_slice_cache(cache_key: tuple[Any, ...]) -> tuple[bytes, int, str, dict[str, Any]] | None:
+def _get_cloud_slice_cache(logical_key: tuple[Any, ...]) -> dict[str, Any] | None:
     with _CLOUD_SLICE_CACHE_LOCK:
-        hit = _CLOUD_SLICE_CACHE.get(cache_key)
+        hit = _CLOUD_SLICE_CACHE.get(logical_key)
         if hit is not None:
-            _CLOUD_SLICE_CACHE.move_to_end(cache_key)
+            _CLOUD_SLICE_CACHE.move_to_end(logical_key)
         return hit
 
 
@@ -723,23 +734,36 @@ def _build_cloud_snapshot_bundle(
     quota_rev_int = int(ver.get("quotaRev") or 0)
     store_obj = None if ctx.demo else ctx.store
     store_db_key = getattr(store_obj, "_db_path_key", str(getattr(store_obj, "db_path", ""))) if store_obj is not None else ""
-    meta_rev_int = int(getattr(store_obj, "meta_revision", 0)) if store_obj is not None else 0
-    aux_rev_int = int(getattr(store_obj, "aux_revision", 0)) if store_obj is not None else 0
-    db_gen_int = (
-        int(store_obj.get_committed_db_gen())
-        if (store_obj is not None and callable(getattr(store_obj, "get_committed_db_gen", None)))
-        else 0
-    )
+    if store_obj is not None and callable(getattr(store_obj, "get_cloud_slice_revs", None)):
+        (
+            db_epoch_int,
+            store_rev_int,
+            meta_rev_int,
+            aux_rev_int,
+            dim_floor_int,
+            client_revs,
+            pf_cli_revs,
+            pf_dim_floor,
+            mod_cli_revs,
+        ) = store_obj.get_cloud_slice_revs()
+        if rev_int != store_rev_int:
+            # Synchronize with store_rev_int so dep signatures stay monotonic
+            rev_int = store_rev_int
+    else:
+        db_epoch_int = int(getattr(store_obj, "db_epoch", 0)) if store_obj is not None else 0
+        meta_rev_int = int(getattr(store_obj, "meta_revision", 0)) if store_obj is not None else 0
+        aux_rev_int = int(getattr(store_obj, "aux_revision", 0)) if store_obj is not None else 0
+        dim_floor_int = rev_int
+        client_revs = {"all": rev_int, "native": rev_int, "t3": rev_int}
+        pf_cli_revs = {}
+        pf_dim_floor = {}
+        mod_cli_revs = {}
+
     can_cache_cloud = store_obj is not None and not ctx.demo
-    slice_scope_prefix: tuple[Any, ...] = (
+    logical_prefix: tuple[Any, ...] = (
         id(ctx),
         id(store_obj),
         store_db_key,
-        db_gen_int,
-        rev_int,
-        meta_rev_int,
-        aux_rev_int,
-        quota_rev_int,
         bool(include_titles),
         host_label,
     )
@@ -753,6 +777,177 @@ def _build_cloud_snapshot_bundle(
 
     yield_fn = getattr(ctx, "yield_for_interactive", None)
     get_dict_fn = getattr(ctx, "get_snapshot_dict", None)
+
+    def _eff_client_rev(c: str) -> int:
+        if c == "all":
+            return max(dim_floor_int, rev_int)
+        return max(dim_floor_int, client_revs.get(c, 0))
+
+    def _eff_pf_cli_rev(p: str, c: str) -> int:
+        return max(dim_floor_int, pf_dim_floor.get((p, c), 0), pf_cli_revs.get((p, c), 0))
+
+    def _eff_mod_cli_rev(p: str, m: str, c: str) -> int:
+        return max(dim_floor_int, pf_dim_floor.get((p, c), 0), mod_cli_revs.get((p, m, c), 0))
+
+    def _canon_encode(v: Any) -> bytes:
+        return _CANON_JSON_ENCODER.encode(v).encode("utf-8")
+
+    def _assemble_payload(meta_template: dict[str, Any] | None, body_tail: bytes) -> bytes:
+        if meta_template is None:
+            return body_tail
+        m_cur = dict(meta_template)
+        m_cur["revision"] = rev_int
+        m_cur["quotaRev"] = quota_rev_int
+        if isinstance(m_cur.get("cloud"), dict):
+            c_cur = dict(m_cur["cloud"])
+            c_cur["syncedAt"] = synced_at
+            c_cur["revision"] = rev_int
+            c_cur["quotaRev"] = quota_rev_int
+            m_cur["cloud"] = c_cur
+        return b'{"meta":' + _json_bytes(m_cur) + body_tail
+
+    def _split_meta_and_tail(raw: dict[str, Any]) -> tuple[dict[str, Any] | None, bytes]:
+        meta_obj = raw.get("meta")
+        if not isinstance(meta_obj, dict):
+            return None, _json_bytes(raw)
+        meta_tpl = dict(meta_obj)
+        if isinstance(meta_tpl.get("cloud"), dict):
+            meta_tpl["cloud"] = dict(meta_tpl["cloud"])
+        rest = {k: v for k, v in raw.items() if k != "meta"}
+        rest_b = _json_bytes(rest)
+        body_tail = (b"," + rest_b[1:]) if len(rest_b) > 2 else b"}"
+        return meta_tpl, body_tail
+
+    _SPLICE_EXPECTED_KEYS = frozenset({"meta", "installed", "kpi", "harnesses", "series", "models", "diagnostics"})
+
+    def _build_master_sections(raw: dict[str, Any]) -> dict[str, bytes] | None:
+        if not isinstance(raw.get("series"), dict) or not isinstance(raw.get("diagnostics"), dict):
+            return None
+        if "byPf" not in raw["series"] or "gapBins" not in raw["diagnostics"]:
+            return None
+        return {
+            "harnesses": _canon_encode(_strip_keys(raw.get("harnesses"), _VOLATILE_HASH_KEYS)),
+            "models": _canon_encode(_strip_keys(raw.get("models"), _VOLATILE_HASH_KEYS)),
+            "series_byPf": _canon_encode(_strip_keys(raw["series"]["byPf"], _VOLATILE_HASH_KEYS)),
+            "gapBins": _canon_encode(_strip_keys(raw["diagnostics"]["gapBins"], _VOLATILE_HASH_KEYS)),
+        }
+
+    def _build_splice_parts(raw: dict[str, Any], *, is_model_slice: bool) -> dict[str, Any] | None:
+        if set(raw.keys()) != _SPLICE_EXPECTED_KEYS:
+            return None
+        meta_obj = raw.get("meta")
+        if not isinstance(meta_obj, dict):
+            return None
+        meta_sem = _canon_encode(_strip_keys(meta_obj, _VOLATILE_HASH_KEYS))
+        inst_b = _canon_encode(_strip_keys(raw["installed"], _VOLATILE_HASH_KEYS))
+        kpi_b = _canon_encode(_strip_keys(raw["kpi"], _VOLATILE_HASH_KEYS))
+        if is_model_slice:
+            return {
+                "kind": "model",
+                "meta_sem": meta_sem,
+                "installed": inst_b,
+                "kpi": kpi_b,
+                "series": _canon_encode(_strip_keys(raw["series"], _VOLATILE_HASH_KEYS)),
+                "diagnostics": _canon_encode(_strip_keys(raw["diagnostics"], _VOLATILE_HASH_KEYS)),
+            }
+        ser = raw.get("series")
+        diag = raw.get("diagnostics")
+        if not isinstance(ser, dict) or not isinstance(diag, dict) or "byPf" not in ser or "gapBins" not in diag:
+            return None
+        ser_own = [
+            (str(sk), _canon_encode(_strip_keys(sv, _VOLATILE_HASH_KEYS)))
+            for sk, sv in sorted(ser.items())
+            if sk != "byPf"
+        ]
+        diag_own = [
+            (str(dk), _canon_encode(_strip_keys(dv, _VOLATILE_HASH_KEYS)))
+            for dk, dv in sorted(diag.items())
+            if dk != "gapBins"
+        ]
+        return {
+            "kind": "platform",
+            "meta_sem": meta_sem,
+            "installed": inst_b,
+            "kpi": kpi_b,
+            "models": _canon_encode(_strip_keys(raw["models"], _VOLATILE_HASH_KEYS)),
+            "ser_own": ser_own,
+            "diag_own": diag_own,
+        }
+
+    def _merge_sorted_json_pairs(own_pairs: list[tuple[str, bytes]], extra_key: str, extra_val: bytes) -> bytes:
+        parts: list[bytes] = [b"{"]
+        inserted = False
+        first = True
+        for k, vb in own_pairs:
+            if not inserted and extra_key < k:
+                if not first:
+                    parts.append(b",")
+                parts.append(_canon_encode(extra_key) + b":" + extra_val)
+                inserted = True
+                first = False
+            if not first:
+                parts.append(b",")
+            parts.append(_canon_encode(k) + b":" + vb)
+            first = False
+        if not inserted:
+            if not first:
+                parts.append(b",")
+            parts.append(_canon_encode(extra_key) + b":" + extra_val)
+        parts.append(b"}")
+        return b"".join(parts)
+
+    def _splice_cached_slice(
+        sp: dict[str, Any],
+        ms: dict[str, bytes],
+    ) -> tuple[bytes, str]:
+        if sp["kind"] == "model":
+            diag_b = sp["diagnostics"]
+            har_b = ms["harnesses"]
+            inst_b = sp["installed"]
+            kpi_b = sp["kpi"]
+            mod_b = ms["models"]
+            ser_b = sp["series"]
+        else:
+            diag_b = _merge_sorted_json_pairs(sp["diag_own"], "gapBins", ms["gapBins"])
+            har_b = ms["harnesses"]
+            inst_b = sp["installed"]
+            kpi_b = sp["kpi"]
+            mod_b = sp["models"]
+            ser_b = _merge_sorted_json_pairs(sp["ser_own"], "byPf", ms["series_byPf"])
+
+        body_tail = (
+            b',"installed":'
+            + inst_b
+            + b',"kpi":'
+            + kpi_b
+            + b',"harnesses":'
+            + har_b
+            + b',"series":'
+            + ser_b
+            + b',"models":'
+            + mod_b
+            + b',"diagnostics":'
+            + diag_b
+            + b"}"
+        )
+        # Bit-for-bit identical canonical SHA-256 to `_semantic_hash(key, raw)` (sorted top-level keys)
+        h = hashlib.sha256()
+        h.update(b'{"diagnostics":')
+        h.update(diag_b)
+        h.update(b',"harnesses":')
+        h.update(har_b)
+        h.update(b',"installed":')
+        h.update(inst_b)
+        h.update(b',"kpi":')
+        h.update(kpi_b)
+        h.update(b',"meta":')
+        h.update(sp["meta_sem"])
+        h.update(b',"models":')
+        h.update(mod_b)
+        h.update(b',"series":')
+        h.update(ser_b)
+        h.update(b"}")
+        return body_tail, h.hexdigest()
 
     def _fetch_snap_dict(
         *,
@@ -833,18 +1028,13 @@ def _build_cloud_snapshot_bundle(
             smeta["act_t3"] = _extract_sparse_t3_activity(raw.get("actDays"))
         return smeta
 
-    def _patch_synced_at(payload: bytes, old_synced_at: int, new_synced_at: int) -> bytes:
-        if old_synced_at == new_synced_at:
-            return payload
-        old_tok = f'"syncedAt":{old_synced_at}'.encode("ascii")
-        new_tok = f'"syncedAt":{new_synced_at}'.encode("ascii")
-        return payload.replace(old_tok, new_tok, 1)
-
     base_snaps: list[tuple[str, bytes, str]] = []
     seen_snap_keys: set[str] = set()
     session_recency: dict[tuple[str, str], tuple[float, int, str]] = {}
     first_seen_counter = 0
     shared_act_t3: dict[str, dict[str, float]] = {}
+    master_shared_sections: dict[tuple[str, str], dict[str, bytes]] = {}
+    installed_sig: tuple[tuple[str, bool], ...] = ()
 
     def _record_session_refs(sess_refs: tuple[tuple[str, str, float, str], ...]) -> None:
         nonlocal first_seen_counter
@@ -868,19 +1058,68 @@ def _build_cloud_snapshot_bundle(
         key = make_snapshot_key(rng, pf, client, mod, mod_pf)
         is_root_boot = rng == "7d" and pf == "all" and client == "all" and mod is None and mod_pf is None
         is_range_master = pf == "all" and client == "all" and mod is None and mod_pf is None
+        is_all_client_master = pf == "all" and mod is None
         is_7d_t3 = rng == "7d" and pf == "all" and client == "t3" and mod is None
 
-        slice_ck: tuple[Any, ...] | None = None
+        logical_ck: tuple[Any, ...] | None = None
+        own_dep_sig: tuple[Any, ...] = ()
+        master_dep_sig: tuple[Any, ...] = ()
         if can_cache_cloud:
             slot = snapshot_cache_slot(rng, now_f)
-            slice_ck = (*slice_scope_prefix, slot, key)
-            hit = _get_cloud_slice_cache(slice_ck)
+            base_g = (db_epoch_int, meta_rev_int, aux_rev_int, slot, installed_sig)
+            master_dep_sig = (*base_g, _eff_client_rev(client))
+            if is_root_boot:
+                own_dep_sig = (*base_g, rev_int, quota_rev_int)
+            elif is_all_client_master:
+                own_dep_sig = master_dep_sig
+            elif mod is None:
+                own_dep_sig = (*base_g, _eff_pf_cli_rev(pf, client))
+            elif mod_pf:
+                own_dep_sig = (*base_g, _eff_mod_cli_rev(mod_pf, mod, client))
+            else:
+                own_dep_sig = master_dep_sig
+
+            logical_ck = (*logical_prefix, key)
+            hit = _get_cloud_slice_cache(logical_ck)
             if hit is not None:
-                c_payload, c_synced_at, c_hash, c_smeta = hit
-                if is_7d_t3 and "act_t3" in c_smeta:
-                    shared_act_t3 = c_smeta["act_t3"]
-                _record_session_refs(c_smeta["sess_refs"])
-                return key, c_smeta, _patch_synced_at(c_payload, c_synced_at, synced_at), c_hash
+                if hit["own_sig"] == own_dep_sig and hit["master_sig"] == master_dep_sig:
+                    # Path 1: Full cache hit (steady-state warm, quota refresh for non-root slices, or unaffected client!)
+                    if is_all_client_master and isinstance(hit.get("master_sections"), dict):
+                        master_shared_sections[(rng, client)] = hit["master_sections"]
+                    c_smeta = hit["smeta"]
+                    if is_7d_t3 and "act_t3" in c_smeta:
+                        shared_act_t3 = c_smeta["act_t3"]
+                    _record_session_refs(c_smeta["sess_refs"])
+                    payload_hit = _assemble_payload(hit["meta_template"], hit["body_tail"])
+                    return key, c_smeta, payload_hit, hit["sem_hash"]
+                if (
+                    not is_all_client_master
+                    and hit["own_sig"] == own_dep_sig
+                    and isinstance(hit.get("splice"), dict)
+                    and (rng, client) in master_shared_sections
+                ):
+                    ms_cur = master_shared_sections[(rng, client)]
+                    # Avoid splicing Codex platform slice when Skydive runs are active on Codex (sessionsTotal may vary)
+                    skip_codex_sky = (
+                        mod is None
+                        and pf == "Codex"
+                        and client in ("all", "native")
+                        and b'"skydive":' in ms_cur["harnesses"]
+                    )
+                    if not skip_codex_sky:
+                        # Path 2: Own data unchanged; splice fresh shared master sections in ~0.05 ms (0 SQLite!)
+                        new_body_tail, new_sem_hash = _splice_cached_slice(hit["splice"], ms_cur)
+                        updated_entry = {
+                            **hit,
+                            "master_sig": master_dep_sig,
+                            "body_tail": new_body_tail,
+                            "sem_hash": new_sem_hash,
+                        }
+                        _put_cloud_slice_cache(logical_ck, updated_entry)
+                        c_smeta = hit["smeta"]
+                        _record_session_refs(c_smeta["sess_refs"])
+                        payload_sp = _assemble_payload(hit["meta_template"], new_body_tail)
+                        return key, c_smeta, payload_sp, new_sem_hash
 
         if callable(yield_fn):
             yield_fn()
@@ -931,15 +1170,37 @@ def _build_cloud_snapshot_bundle(
                 cblock["sessionsFromAll"] = True
                 cblock["sessionsTotal"] = sess_total
             raw["meta"]["cloud"] = cblock
-        payload = _json_bytes(raw)
+        meta_tpl, body_tail = _split_meta_and_tail(raw)
+        payload = _assemble_payload(meta_tpl, body_tail)
         sem_hash = _semantic_hash(key, raw)
-        if slice_ck is not None:
-            _put_cloud_slice_cache(slice_ck, (payload, synced_at, sem_hash, smeta), scope_prefix=slice_scope_prefix)
+        m_secs = _build_master_sections(raw) if is_all_client_master else None
+        if m_secs is not None:
+            master_shared_sections[(rng, client)] = m_secs
+        splice_parts = (
+            _build_splice_parts(raw, is_model_slice=(mod is not None))
+            if (can_cache_cloud and not is_all_client_master)
+            else None
+        )
+        if logical_ck is not None:
+            _put_cloud_slice_cache(
+                logical_ck,
+                {
+                    "own_sig": own_dep_sig,
+                    "master_sig": master_dep_sig,
+                    "meta_template": meta_tpl,
+                    "body_tail": body_tail,
+                    "sem_hash": sem_hash,
+                    "smeta": smeta,
+                    "master_sections": m_secs,
+                    "splice": splice_parts,
+                },
+            )
         return key, smeta, payload, sem_hash
 
     # Boot from `7d|all|all||` first (reused as the 7d base slice — zero duplicate render!)
     boot_key, boot_smeta, boot_payload, boot_hash = _render_slice("7d", "all", "all")
     installed = dict(boot_smeta.get("installed") or {})
+    installed_sig = tuple(sorted((str(k), bool(v)) for k, v in installed.items()))
     shared_quotas = json.loads(boot_smeta["quotas_json"].decode("utf-8"))["q"] if "quotas_json" in boot_smeta else []
     shared_sources = json.loads(boot_smeta["sources_json"].decode("utf-8"))["s"] if "sources_json" in boot_smeta else []
     has_t3 = bool(installed.get("T3"))
@@ -1138,7 +1399,7 @@ def _build_cloud_snapshot_bundle(
                 tkey = make_turn_key(pf_id, sid)
                 tver = session_recency[(pf_id, sid)][2]
                 t_ck: tuple[Any, ...] | None = (
-                    (id(ctx.store), store_db_key, db_gen_int, pf_id, sid, tver, turn_slot)
+                    (id(ctx.store), store_db_key, db_epoch_int, pf_id, sid, tver, turn_slot)
                     if (can_use_native_turns and tver)
                     else None
                 )
