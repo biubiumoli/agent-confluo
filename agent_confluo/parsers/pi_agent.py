@@ -14,12 +14,14 @@ Respects:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import replace as dc_replace
 import hashlib
 import json
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from .common import (
     classify_and_sanitize_error,
     clean_title,
     extract_json_object_after_key,
+    extract_oversized_top_level_type,
     is_safe_regular_file,
     iter_jsonl_bounded,
     jsonl_boundary_fingerprint,
@@ -37,11 +40,18 @@ from .common import (
     scandir_safe_regular_files,
 )
 
+_PI_SIDECAR_CACHE_LOCK = threading.Lock()
+_PI_SIDECAR_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_PI_SIDECAR_CACHE_MAX = 16
+
 _PI_LARGE_LINE = 262_144
 _PI_KEEP_BYTES = 4096
 _PI_TS_RE = re.compile(rb'"timestamp"\s*:\s*"?([0-9T:\-\.\+Z]+)"?')
 _PI_ROLE_RE = re.compile(rb'"role"\s*:\s*"([^"]+)"')
-_PI_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
+_PI_TOP_TYPES = frozenset((b"message", b"compaction", b"branch_summary", b"usage", b"model_usage", b"session", b"session_info", b"model_change", b"custom"))
+_PI_TOP_TYPE_RE = re.compile(
+    rb'(?:(?<=^)|(?<=[{,\s]))"type"\s*:\s*"(message|compaction|branch_summary|usage|model_usage|session|session_info|model_change|custom)"'
+)
 _PI_ID_RE = re.compile(rb'"id"\s*:\s*"([^"]+)"')
 _PI_RESP_ID_RE = re.compile(rb'"(?:responseId|requestId)"\s*:\s*"([^"]+)"')
 _PI_MODEL_RE = re.compile(rb'"(?:responseModel|model)"\s*:\s*"([^"]+)"')
@@ -49,7 +59,10 @@ _PI_STOP_RE = re.compile(rb'"stopReason"\s*:\s*"([^"]+)"')
 _PI_ERR_MSG_RE = re.compile(rb'"errorMessage"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
 _PI_DUR_MS_RE = re.compile(rb'"(?:durationMs|duration)"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
 _PI_TTFT_MS_RE = re.compile(rb'"ttft"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
-_PI_TOOL_RE = re.compile(rb'"type"\s*:\s*"(?:toolCall|tool_use)"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
+_PI_TOOL_RE = re.compile(
+    rb'"type"\s*:\s*"(?:toolCall|tool_use)"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"'
+    rb'|"name"\s*:\s*"([^"]+)"\s*,\s*"type"\s*:\s*"(?:toolCall|tool_use)"'
+)
 _UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _GENERIC_STEMS = frozenset({"session", "transcript", "log", "events"})
 
@@ -265,11 +278,34 @@ def _apply_pi_native_timing(
 
 
 def load_pi_sidecar_timings(root: Path | None = None) -> dict[str, Any]:
-    """Load optional Pi native timing records from confluo-timing.jsonl & pi-tps exports."""
+    """Load optional Pi native timing records from confluo-timing.jsonl & pi-tps exports (stat-cached)."""
+    paths = pi_sidecar_paths(root)
+    sig_parts: list[tuple[str, int, int, int, int]] = []
+    valid_paths: list[Path] = []
+    for path in paths:
+        try:
+            st = path.stat()
+            sig_parts.append((str(path.resolve()), st.st_mtime_ns, st.st_size, int(st.st_ino), int(st.st_ctime_ns)))
+            valid_paths.append(path)
+        except OSError:
+            continue
+    if not valid_paths:
+        return {"by_entry": {}, "by_sess": {}, "global": []}
+    cache_key = tuple(sig_parts)
+    with _PI_SIDECAR_CACHE_LOCK:
+        cached = _PI_SIDECAR_CACHE.get(cache_key)
+        if cached is not None:
+            _PI_SIDECAR_CACHE.move_to_end(cache_key)
+            return {
+                "by_entry": dict(cached["by_entry"]),
+                "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
+                "global": list(cached["global"]),
+            }
+
     by_entry: dict[tuple[str, str], dict[str, Any]] = {}
     by_sess: dict[str, list[dict[str, Any]]] = {}
     global_list: list[dict[str, Any]] = []
-    for path in pi_sidecar_paths(root):
+    for path in valid_paths:
         try:
             with path.open("r", encoding="utf-8", errors="replace") as f:
                 file_sid = ""
@@ -314,7 +350,17 @@ def load_pi_sidecar_timings(root: Path | None = None) -> dict[str, Any]:
                         global_list.append(rec)
         except OSError:
             continue
-    return {"by_entry": by_entry, "by_sess": by_sess, "global": global_list}
+    result = {"by_entry": by_entry, "by_sess": by_sess, "global": global_list}
+    with _PI_SIDECAR_CACHE_LOCK:
+        _PI_SIDECAR_CACHE[cache_key] = {
+            "by_entry": dict(by_entry),
+            "by_sess": {k: list(v) for k, v in by_sess.items()},
+            "global": list(global_list),
+        }
+        _PI_SIDECAR_CACHE.move_to_end(cache_key)
+        while len(_PI_SIDECAR_CACHE) > _PI_SIDECAR_CACHE_MAX:
+            _PI_SIDECAR_CACHE.popitem(last=False)
+    return result
 
 
 def parse_pi_file(
@@ -529,8 +575,13 @@ def parse_pi_file(
             # Fast-path oversized lines (>256 KB, e.g. giant toolResult stdout, base64 images, or huge write toolCall)
             if is_oversized:
                 head = raw_line
-                tm = _PI_TYPE_RE.search(head)
-                et_b = tm.group(1) if tm else b""
+                et_b = extract_oversized_top_level_type(head, tail_bytes, allowed=_PI_TOP_TYPES)
+                if not et_b:
+                    tm_fb = _PI_TOP_TYPE_RE.search(tail_bytes) or _PI_TOP_TYPE_RE.search(head)
+                    if tm_fb:
+                        et_b = tm_fb.group(1)
+                    elif _PI_ROLE_RE.search(head) or _PI_ROLE_RE.search(tail_bytes):
+                        et_b = b"message"
                 if et_b == b"compaction":
                     pending_compaction = True
                     checkpoint_count += 1
@@ -540,7 +591,7 @@ def parse_pi_file(
                     if isinstance(usage_ov, dict):
                         tsm = _PI_TS_RE.search(head) or _PI_TS_RE.search(tail_bytes)
                         ev_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
-                        idm = _PI_ID_RE.search(head)
+                        idm = _PI_ID_RE.search(head) or _PI_ID_RE.search(tail_bytes)
                         ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
                         _append_call(
                             line_idx=line_idx,
@@ -555,6 +606,29 @@ def parse_pi_file(
                             force_compaction=True,
                             consume_trigger=False,
                         )
+                elif et_b in (b"branch_summary", b"usage", b"model_usage"):
+                    usage_ov = extract_json_object_after_key(
+                        tail_bytes, b"usage", from_end=True
+                    ) or extract_json_object_after_key(head, b"usage", from_end=False)
+                    if isinstance(usage_ov, dict):
+                        tsm = _PI_TS_RE.search(head) or _PI_TS_RE.search(tail_bytes)
+                        ev_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
+                        idm = _PI_ID_RE.search(head) or _PI_ID_RE.search(tail_bytes)
+                        ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
+                        mm = _PI_MODEL_RE.search(tail_bytes) or _PI_MODEL_RE.search(head)
+                        ov_model = mm.group(1).decode("utf-8", "ignore") if mm else ""
+                        _append_call(
+                            line_idx=line_idx,
+                            raw_cid=ov_cid,
+                            ev_ts=ev_ts,
+                            req_start_ts=0.0,
+                            model_raw=ov_model,
+                            usage=usage_ov,
+                            thinking_chars=0,
+                            cmd=et_b.decode("ascii"),
+                            is_err=False,
+                            consume_trigger=False,
+                        )
                 elif et_b == b"message":
                     rm = _PI_ROLE_RE.search(head) or _PI_ROLE_RE.search(tail_bytes)
                     role_b = rm.group(1) if rm else b""
@@ -565,11 +639,13 @@ def parse_pi_file(
                             if ts_v > 0:
                                 last_trigger_ts = ts_v
                         if role_b == b"toolResult":
-                            usage_ov = extract_json_object_after_key(tail_bytes, b"usage", from_end=True)
+                            usage_ov = extract_json_object_after_key(
+                                tail_bytes, b"usage", from_end=True
+                            ) or extract_json_object_after_key(head, b"usage", from_end=False)
                             if isinstance(usage_ov, dict):
                                 dm = _PI_DUR_MS_RE.search(tail_bytes) or _PI_DUR_MS_RE.search(head)
                                 ov_dur = _parse_ms_to_sec(dm.group(1).decode("utf-8", "ignore")) if dm else None
-                                idm = _PI_ID_RE.search(head)
+                                idm = _PI_ID_RE.search(head) or _PI_ID_RE.search(tail_bytes)
                                 ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
                                 _append_call(
                                     line_idx=line_idx,
@@ -599,10 +675,10 @@ def parse_pi_file(
                             ev_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
                             mm = _PI_MODEL_RE.search(tail_bytes) or _PI_MODEL_RE.search(head)
                             ov_model = mm.group(1).decode("utf-8", "ignore") if mm else ""
-                            idm = _PI_ID_RE.search(head)
+                            idm = _PI_ID_RE.search(head) or _PI_ID_RE.search(tail_bytes)
                             ov_cid = idm.group(1).decode("utf-8", "ignore") if idm else ""
-                            tlm = _PI_TOOL_RE.search(head)
-                            ov_cmd = tlm.group(1).decode("utf-8", "ignore")[:64] if tlm else "final"
+                            tlm = _PI_TOOL_RE.search(head) or _PI_TOOL_RE.search(tail_bytes)
+                            ov_cmd = (tlm.group(1) or tlm.group(2)).decode("utf-8", "ignore")[:64] if tlm else "final"
                             dm = _PI_DUR_MS_RE.search(tail_bytes) or _PI_DUR_MS_RE.search(head)
                             ov_dur = _parse_ms_to_sec(dm.group(1).decode("utf-8", "ignore")) if dm else None
                             ttm = _PI_TTFT_MS_RE.search(tail_bytes) or _PI_TTFT_MS_RE.search(head)

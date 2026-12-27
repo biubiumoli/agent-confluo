@@ -59,11 +59,12 @@ from .parsers.common import (
     sqlite_header_change_counter,
 )
 from .parsers.pi_agent import default_pi_sessions_dir
+from .parsers.skydive import default_skydive_activity_db, discover_skydive_dbs
 from .parsers.t3_code import candidate_t3_db_paths
 from .pricing import compute_cost_and_savings
 
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 _APP_ID = 0x4143464C  # 'ACFL' — Agent Confluo SQLite application_id
 _OWNED_TABLES = frozenset({"indexed_files", "sessions", "calls"})
 _META_PLATFORM = "_meta"
@@ -175,6 +176,8 @@ class TelemetryStore:
         self._has_synced_once: bool = False
         self._known_installed_pfs: set[str] | None = None
         self._aux_sig: tuple[tuple[str, int, int, bytes], ...] | None = None
+        self._last_degraded_aux_sig: tuple[tuple[str, int, int, bytes], ...] | None = None
+        self._last_reconciled_t3_digest: str = ""
         self._cached_t3_detected: bool = False
         self._cached_t3_map: dict[str, str] | None = None
         self._cached_t3_state: T3LoadResult | None = None
@@ -354,12 +357,14 @@ class TelemetryStore:
                             PRIMARY KEY (platform, call_id)
                         )
                         """,
-                        "CREATE INDEX IF NOT EXISTS idx_calls_ts ON calls(ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_sessions_file ON sessions(file_path)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_ts_turn ON calls(ts, turn_index)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_pf_ts ON calls(platform, ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_client_ts_turn ON calls(client, ts, turn_index)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_client_ts ON calls(platform, client, ts)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_path)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_sess ON calls(platform, session_id, turn_index)",
-                        "CREATE INDEX IF NOT EXISTS idx_calls_client ON calls(client)",
-                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_sess_ts ON calls(platform, session_id, ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_sess_ts_turn ON calls(platform, session_id, ts, turn_index)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_dedup ON calls(platform, dedup_key) WHERE dedup_key != ''",
                         "CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_mtime ON indexed_files(platform, mtime_ns)",
                         "CREATE INDEX IF NOT EXISTS idx_indexed_files_pf_rl ON indexed_files(platform, rate_limit_ts DESC) WHERE rate_limit_json IS NOT NULL",
@@ -407,7 +412,7 @@ class TelemetryStore:
                 con.close()
 
     def _aux_metadata_signature(self) -> tuple[tuple[str, int, int, bytes], ...]:
-        """Lightweight (mtime_ns, size, sqlite_change_counter) signature of external title/parent/T3 metadata files."""
+        """Lightweight (mtime_ns, size, sqlite_change_counter) signature of external title/parent/T3/Skydive metadata files."""
         agy_root = self.agy_root or default_agy_root()
         cdx_root = self.codex_root or default_codex_home()
         candidates: list[Path] = [
@@ -421,11 +426,19 @@ class TelemetryStore:
         for tp in t3_list:
             candidates.append(tp)
             candidates.append(tp.with_name(f"{tp.name}-wal"))
+            candidates.append(tp.with_name(f"{tp.name}-shm"))
+        for sdb in discover_skydive_dbs(self.skydive_root):
+            candidates.append(sdb)
+            candidates.append(sdb.with_name(f"{sdb.name}-wal"))
+        sky_act = default_skydive_activity_db(self.skydive_root)
+        if sky_act is not None:
+            candidates.append(sky_act)
+            candidates.append(sky_act.with_name(f"{sky_act.name}-wal"))
         sig: list[tuple[str, int, int, bytes]] = []
         for p in candidates:
             try:
                 st = p.stat()
-                chg = sqlite_header_change_counter(p) if p.suffix in (".sqlite", ".db") else b""
+                chg = sqlite_header_change_counter(p) if p.suffix in (".sqlite", ".sqlite3", ".db") else b""
                 sig.append((str(p), st.st_mtime_ns, st.st_size, chg))
             except OSError:
                 continue
@@ -479,20 +492,24 @@ class TelemetryStore:
         )
 
     @staticmethod
+    def _t3_map_digest(mapping: dict[str, str]) -> str:
+        h = hashlib.sha256()
+        for k, v in sorted((str(k).lower(), str(v)) for k, v in mapping.items()):
+            h.update(k.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(v.encode("utf-8"))
+            h.update(b"\n")
+        return h.hexdigest()[:32]
+
+    @staticmethod
     def _serialize_t3_reconcile_state(t3_res: T3LoadResult) -> str:
         """Canonical JSON digest of authoritative T3 attribution state (empty string if non-authoritative)."""
         if not t3_res.authoritative:
             return ""
         if not t3_res.db_present:
             return json.dumps({"v": _T3_RECONCILE_VER, "state": "absent"}, separators=(",", ":"))
-        h = hashlib.sha256()
-        for k, v in sorted((str(k).lower(), str(v)) for k, v in t3_res.mapping.items()):
-            h.update(k.encode("utf-8"))
-            h.update(b"\x00")
-            h.update(v.encode("utf-8"))
-            h.update(b"\n")
         return json.dumps(
-            {"v": _T3_RECONCILE_VER, "state": "ok", "digest": h.hexdigest()[:32]},
+            {"v": _T3_RECONCILE_VER, "state": "ok", "digest": TelemetryStore._t3_map_digest(t3_res.mapping)},
             separators=(",", ":"),
         )
 
@@ -941,6 +958,7 @@ class TelemetryStore:
             )
 
             prev_t3_detected = self.t3_detected
+            prev_t3_map_snap = dict(self._cached_t3_map) if self._cached_t3_map is not None else None
             t3_loaded_this_sync = False
             if (
                 not was_synced
@@ -1020,8 +1038,18 @@ class TelemetryStore:
                 persisted_aux_row = meta_rows.get(_META_AUX_SIG)
                 persisted_aux_json = persisted_aux_row[2] if persisted_aux_row is not None else None
                 aux_sig_mismatch = persisted_aux_json != new_aux_sig_json
-                if aux_sig_mismatch and existing:
+                degraded_aux_already_reconciled = (
+                    was_synced
+                    and not db_reloaded_this_sync
+                    and t3_res.opened_ok
+                    and not t3_res.authoritative
+                    and self._last_degraded_aux_sig is not None
+                    and new_aux_sig == self._last_degraded_aux_sig
+                )
+                if aux_sig_mismatch and existing and not degraded_aux_already_reconciled:
                     aux_changed = True
+                elif degraded_aux_already_reconciled:
+                    aux_changed = False
                 if aux_changed and not t3_loaded_this_sync:
                     t3_detected, t3_map, t3_res, t3_failed_this_sync = self._resolve_t3_load()
                     t3_loaded_this_sync = True
@@ -1035,12 +1063,23 @@ class TelemetryStore:
                 persisted_t3_row = meta_rows.get(_META_T3_RECONCILE)
                 persisted_t3_json = persisted_t3_row[2] if persisted_t3_row is not None else None
                 cur_t3_reconcile_json = self._serialize_t3_reconcile_state(t3_res)
+                cur_t3_map_digest = self._t3_map_digest(t3_map) if t3_map else ""
                 t3_reconcile_mismatch = bool(cur_t3_reconcile_json) and (persisted_t3_json != cur_t3_reconcile_json)
                 t3_can_revoke = bool(t3_res.authoritative)
+                degraded_t3_needs_pass = (
+                    t3_res.opened_ok
+                    and not t3_res.authoritative
+                    and bool(t3_map)
+                    and (
+                        db_reloaded_this_sync
+                        or not was_synced
+                        or cur_t3_map_digest != self._last_reconciled_t3_digest
+                    )
+                )
                 t3_reconcile_needed = bool(existing) and (
                     t3_reconcile_mismatch
                     or (aux_changed and (t3_res.opened_ok or not t3_res.db_present))
-                    or (t3_res.opened_ok and not t3_res.authoritative and bool(t3_map))
+                    or degraded_t3_needs_pass
                 )
 
                 # Gate expensive Antigravity `transcript_full.jsonl` rescans when no codex-bridge traces exist
@@ -1180,6 +1219,7 @@ class TelemetryStore:
                 current_paths: set[str] = set()
                 to_parse: list[tuple[str, Path, int, int]] = []
                 to_parse_paths: set[str] = set()
+                surviving_by_pf: dict[str, list[tuple[Path, int, int]]] = {}
                 claude_discovered: dict[str, tuple[Path, int, int]] = {}
                 pi_discovered: dict[str, tuple[Path, int, int]] = {}
                 for pf, path, pre_st in discovered:
@@ -1203,6 +1243,7 @@ class TelemetryStore:
                         elif pf == "Pi":
                             pi_discovered[sp] = (path, cur_mtime_ns, cur_size)
                     current_paths.add(sp)
+                    surviving_by_pf.setdefault(pf, []).append((path, cur_mtime_ns, cur_size))
                     prev = existing.get(sp)
                     if prev is None or prev[1] != cur_mtime_ns or prev[2] != cur_size:
                         to_parse.append((pf, path, cur_mtime_ns, cur_size))
@@ -1272,6 +1313,7 @@ class TelemetryStore:
                         self._source_summary_cache = None
 
                 # Zero-SQLite fast path on warm no-op syncs (zero DB connect, zero queries, zero disk writes!)
+                need_persist_aux_sig = bool(aux_sig_mismatch and not t3_failed_this_sync and t3_res.authoritative)
                 if (
                     con is None
                     and was_synced
@@ -1280,7 +1322,7 @@ class TelemetryStore:
                     and not bridge_to_parse
                     and not removed
                     and not aux_changed
-                    and not aux_sig_mismatch
+                    and not need_persist_aux_sig
                     and not t3_reconcile_needed
                     and not t3_reconcile_mismatch
                     and not t3_failed_this_sync
@@ -1310,6 +1352,30 @@ class TelemetryStore:
                     observed_db_gen = int(row_gen[0]) if row_gen is not None else 0
                     if observed_db_gen > self._last_db_gen:
                         external_db_gen_advanced = True
+
+                # Restore shared calls when a deleted canonical file carried non-empty `dedup_key`s:
+                # enqueue surviving candidate files on affected platform(s) BEFORE Phase 1 so that once
+                # Phase 2 deletes `removed`, surviving forks/samples re-materialize the shared calls
+                # deterministically (matching a cold rebuild!).
+                dedup_reparse_paths: set[str] = set()
+                if removed:
+                    rem_fps_all = [fp for fp, _ in removed]
+                    dedup_affected_pfs: set[str] = set()
+                    for off_r in range(0, len(rem_fps_all), 500):
+                        chunk_r = rem_fps_all[off_r : off_r + 500]
+                        ph_r = ",".join("?" for _ in chunk_r)
+                        for row_dp in con.execute(
+                            f"SELECT DISTINCT platform FROM calls WHERE file_path IN ({ph_r}) AND dedup_key != ''",
+                            chunk_r,
+                        ).fetchall():
+                            dedup_affected_pfs.add(str(row_dp[0]))
+                    for pf_aff in sorted(dedup_affected_pfs):
+                        for cand_p, cand_m, cand_s in surviving_by_pf.get(pf_aff, ()):
+                            sp_cand = str(cand_p)
+                            if sp_cand not in to_parse_paths:
+                                to_parse.append((pf_aff, cand_p, cand_m, cand_s))
+                                to_parse_paths.add(sp_cand)
+                                dedup_reparse_paths.add(sp_cand)
 
                 def _ensure_write_tx() -> None:
                     assert con is not None
@@ -1638,11 +1704,34 @@ class TelemetryStore:
                     )
                 )
 
-                can_use_tail_cache = not db_reloaded_this_sync and not aux_changed
+                # Selectively evict `_tail_parse_cache` entries whose session's T3 attribution actually changed
+                if prev_t3_map_snap is not None and t3_map != prev_t3_map_snap and self._tail_parse_cache:
+                    changed_t3_keys = {
+                        str(k).lower()
+                        for k in (set(prev_t3_map_snap.keys()) | set(t3_map.keys()))
+                        if prev_t3_map_snap.get(k) != t3_map.get(k)
+                    }
+                    if changed_t3_keys:
+                        evict_fps: list[str] = []
+                        for c_fp, c_st in self._tail_parse_cache.items():
+                            c_sid = str(c_st.get("session_id") or "").lower()
+                            c_pid = str(c_st.get("parent_session_id") or "").lower()
+                            hit_t3 = (c_sid in changed_t3_keys) or (bool(c_pid) and c_pid in changed_t3_keys)
+                            if not hit_t3 and c_st.get("platform") == "Pi" and c_sid:
+                                um_c = _T3_UUID_RE.search(c_sid)
+                                if um_c and um_c.group(0) in changed_t3_keys:
+                                    hit_t3 = True
+                            if hit_t3:
+                                evict_fps.append(c_fp)
+                        for c_fp in evict_fps:
+                            self._tail_parse_cache.pop(c_fp, None)
+
+                can_use_tail_cache = not db_reloaded_this_sync
                 parsed_files: list[tuple[str, Path, ParsedFileResult, dict[str, Any] | None, dict[str, Any] | None]] = []
                 newly_found_bridge_orig = False
                 for pf, path, _eff_mtime_ns, _eff_size in to_parse:
                     sp_p = str(path)
+                    use_tail_for_file = can_use_tail_cache and (sp_p not in dedup_reparse_paths)
                     resume_st: dict[str, Any] | None = None
                     out_st: dict[str, Any] | None = None
                     try:
@@ -1652,7 +1741,7 @@ class TelemetryStore:
                         elif pf == "Codex":
                             if parse_codex_file is _ORIG_PARSE_CODEX_FILE and not path.name.endswith(".zst"):
                                 out_st = {}
-                                if can_use_tail_cache:
+                                if use_tail_for_file:
                                     cand_st = self._tail_parse_cache.get(sp_p)
                                     if cand_st is not None and cand_st.get("platform") == "Codex":
                                         try:
@@ -1686,7 +1775,7 @@ class TelemetryStore:
                         elif pf == "Claude Code":
                             if parse_claude_file is _ORIG_PARSE_CLAUDE_FILE and not claude_otel and not claude_otel_changed:
                                 out_st = {}
-                                if can_use_tail_cache:
+                                if use_tail_for_file:
                                     cand_st = self._tail_parse_cache.get(sp_p)
                                     if cand_st is not None and cand_st.get("platform") == "Claude Code":
                                         try:
@@ -1712,7 +1801,7 @@ class TelemetryStore:
                         else:
                             if parse_pi_file is _ORIG_PARSE_PI_FILE and not pi_sidecars and not pi_sc_changed:
                                 out_st = {}
-                                if can_use_tail_cache:
+                                if use_tail_for_file:
                                     cand_st = self._tail_parse_cache.get(sp_p)
                                     if cand_st is not None and cand_st.get("platform") == "Pi":
                                         try:
@@ -1986,6 +2075,7 @@ class TelemetryStore:
                                 touched_turn_keys.add((c.platform, c.session_id))
 
                 meta_updated = bridge_pruned
+                attr_mutated_files: set[str] = set()
                 if aux_changed:
                     _ensure_write_tx()
                     for sid, info in agy_titles.items():
@@ -2008,6 +2098,11 @@ class TelemetryStore:
                             if cur.rowcount:
                                 meta_updated += cur.rowcount
                                 changed_platforms.add("Codex")
+                                for rf_row in con.execute(
+                                    "SELECT file_path FROM sessions WHERE platform = 'Codex' AND session_id = ?",
+                                    (sid,),
+                                ).fetchall():
+                                    attr_mutated_files.add(str(rf_row[0]))
                     for cid, pid in codex_parents.items():
                         if not pid:
                             continue
@@ -2023,6 +2118,11 @@ class TelemetryStore:
                         if cur.rowcount:
                             meta_updated += cur.rowcount
                             changed_platforms.add("Codex")
+                            for rf_row in con.execute(
+                                "SELECT file_path FROM sessions WHERE platform = 'Codex' AND session_id = ?",
+                                (cid,),
+                            ).fetchall():
+                                attr_mutated_files.add(str(rf_row[0]))
 
                 # Reconcile & self-heal T3 attribution cleanly in one table scan + bounded multi-hop child propagation
                 if t3_reconcile_needed:
@@ -2092,7 +2192,7 @@ class TelemetryStore:
                             break
 
                     # 1. Promote matched / self-attributed / child sessions & calls to client='t3'
-                    for s_pf, s_sid, _s_pid, s_cli, _s_orig, _s_fp, s_title in all_sess_rows:
+                    for s_pf, s_sid, _s_pid, s_cli, _s_orig, s_fp, s_title in all_sess_rows:
                         pk = (s_pf, s_sid)
                         if pk in target_t3_pks and s_cli != "t3":
                             _ensure_write_tx()
@@ -2109,6 +2209,8 @@ class TelemetryStore:
                                 meta_updated += cur.rowcount
                                 changed_platforms.add(s_pf)
                                 meta_global_changed = True
+                                if s_fp:
+                                    attr_mutated_files.add(s_fp)
                         t3_k = matched_t3_keys.get(pk)
                         if t3_k is not None:
                             raw_t3_title = t3_lower_map.get(t3_k, "")
@@ -2129,20 +2231,19 @@ class TelemetryStore:
                                     meta_updated += cur_t.rowcount
                                     changed_platforms.add(s_pf)
                                     meta_global_changed = True
+                                    if s_fp:
+                                        attr_mutated_files.add(s_fp)
 
                     # Repair any split-brain calls whose session is already client='t3'
                     if target_t3_pks:
-                        orphan_call_pfs = [
-                            str(r[0])
-                            for r in con.execute(
-                                """
-                                SELECT DISTINCT c.platform FROM calls c
-                                JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
-                                WHERE s.client = 't3' AND c.client != 't3'
-                                """
-                            ).fetchall()
-                        ]
-                        if orphan_call_pfs:
+                        orphan_rows = con.execute(
+                            """
+                            SELECT DISTINCT c.platform, c.file_path FROM calls c
+                            JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
+                            WHERE s.client = 't3' AND c.client != 't3'
+                            """
+                        ).fetchall()
+                        if orphan_rows:
                             _ensure_write_tx()
                             cur_oc = con.execute(
                                 """
@@ -2159,8 +2260,10 @@ class TelemetryStore:
                             if cur_oc.rowcount:
                                 t3_calls_mutated = True
                                 meta_updated += cur_oc.rowcount
-                                for opf in orphan_call_pfs:
-                                    changed_platforms.add(opf)
+                                for orow in orphan_rows:
+                                    changed_platforms.add(str(orow[0]))
+                                    if orow[1]:
+                                        attr_mutated_files.add(str(orow[1]))
                                 meta_global_changed = True
 
                     # 2. Revoke stale client='t3' ONLY when T3 state is authoritative (never on transient fail / degraded read!)
@@ -2185,6 +2288,8 @@ class TelemetryStore:
                                     meta_updated += cur.rowcount
                                     changed_platforms.add(s_pf)
                                     meta_global_changed = True
+                                    if s_fp:
+                                        attr_mutated_files.add(s_fp)
 
                 claude_reparse_ok = claude_sidecar_targets.issubset(succeeded_parse_paths)
                 pi_reparse_ok = pi_sidecar_targets.issubset(succeeded_parse_paths)
@@ -2287,12 +2392,14 @@ class TelemetryStore:
                     self._bridge_clean_tail.pop(vp, None)
                 self._bridge_clean_tail.update(bridge_clean_set)
 
-                if external_db_gen_advanced or aux_changed or t3_reconcile_needed or t3_calls_mutated or claude_otel_changed or pi_sc_changed:
+                if external_db_gen_advanced or claude_otel_changed or pi_sc_changed:
                     self._tail_parse_cache.clear()
                 else:
-                    for fp_fail in failed_tail_paths:
+                    for fp_fail in failed_tail_paths | attr_mutated_files:
                         self._tail_parse_cache.pop(fp_fail, None)
                     for fp_ok, st_ok in pending_tail_updates.items():
+                        if fp_ok in attr_mutated_files:
+                            continue
                         self._tail_parse_cache[fp_ok] = st_ok
                         self._tail_parse_cache.move_to_end(fp_ok)
                     while len(self._tail_parse_cache) > _TAIL_PARSE_CACHE_MAX:
@@ -2350,6 +2457,11 @@ class TelemetryStore:
                 # Advance aux signature strictly AFTER transaction commit succeeds (and only if T3 read was authoritative)
                 if not t3_failed_this_sync and t3_res.authoritative:
                     self._aux_sig = new_aux_sig
+                    self._last_degraded_aux_sig = None
+                    self._last_reconciled_t3_digest = cur_t3_map_digest
+                elif t3_res.opened_ok and not t3_res.authoritative:
+                    self._last_degraded_aux_sig = new_aux_sig
+                    self._last_reconciled_t3_digest = cur_t3_map_digest
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
                 with self._mem_cache_lock:
@@ -2516,7 +2628,7 @@ class TelemetryStore:
                 ph = ",".join("?" for _ in chunk)
                 for dk_r, fp_r, cid_r, rk_r, ts_r, sid_r in con.execute(
                     f"SELECT dedup_key, file_path, call_id, dedup_rank, ts, session_id "
-                    f"FROM calls WHERE platform = ? AND dedup_key IN ({ph}) AND file_path != ?",
+                    f"FROM calls WHERE platform = ? AND dedup_key != '' AND dedup_key IN ({ph}) AND file_path != ?",
                     (res.platform, *chunk, res.file_path),
                 ).fetchall():
                     other_by_dk.setdefault(str(dk_r), []).append(

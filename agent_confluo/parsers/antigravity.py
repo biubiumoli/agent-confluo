@@ -11,14 +11,17 @@ Reads ONLY:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import stat
 import statistics
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +31,7 @@ from ..pricing import format_model_label
 from .common import (
     classify_and_sanitize_error,
     clean_title,
+    extract_oversized_top_level_type,
     format_reset_countdown,
     is_safe_regular_file,
     iter_jsonl_bounded,
@@ -35,8 +39,13 @@ from .common import (
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
+    sqlite_header_change_counter,
     update_quota_cache_dict,
 )
+
+_AGY_TITLES_CACHE_LOCK = threading.Lock()
+_AGY_TITLES_CACHE: OrderedDict[tuple[Any, ...], dict[str, dict[str, str]]] = OrderedDict()
+_AGY_TITLES_CACHE_MAX = 8
 
 _MAX_VALID_TS = 4_102_444_800.0
 # Tier 1 (hard single-chunk / severe buffered tail flush -> suppress BOTH ttft_sec & decode_sec)
@@ -322,12 +331,16 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
         elif fn == 5 and not error_msg:
             error_msg = val.decode("utf-8", errors="ignore").strip()
 
-    if chat_bytes is None:
+    if chat_bytes is None and not error_msg:
         return None
-    try:
-        sub = _pb_iter_fields(chat_bytes)
-    except ValueError:
-        return None
+    sub: list[tuple[int, int, Any]] = []
+    if chat_bytes is not None:
+        try:
+            sub = _pb_iter_fields(chat_bytes)
+        except ValueError:
+            if not error_msg:
+                return None
+            sub = []
 
     rec: dict[str, Any] = {
         "uncached_in": 0,
@@ -412,6 +425,8 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
         or rec["output_tokens"] > 0
         or rec["uncached_in"] > 0
         or rec["cache_read"] > 0
+        or bool(rec["error_msg"])
+        or rec["retry_count"] > 0
     ):
         return rec
     return None
@@ -424,9 +439,9 @@ def _load_conv_db_metadata(
     include_step_ts: bool = False,
     extra_step_indices: set[int] | None = None,
     include_checkpoint_steps: bool = False,
-) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], dict[int, float], dict[int, dict[str, Any]]]:
+) -> tuple[dict[int, list[dict[str, Any]]], list[dict[str, Any]], dict[int, float], dict[int, dict[str, Any]]]:
     """Read native `gen_metadata` + filtered `steps` (`t1/t6/t7/t8`, `response_id`, `origin_cid`, `p20.11`) via read-only snapshot."""
-    by_step: dict[int, dict[str, Any]] = {}
+    by_step: dict[int, list[dict[str, Any]]] = {}
     ordered: list[dict[str, Any]] = []
     step_ts: dict[int, float] = {}
     step_meta_by_idx: dict[int, dict[str, Any]] = {}
@@ -450,8 +465,9 @@ def _load_conv_db_metadata(
                 ordered.append(rec)
                 lsi = rec.get("last_step_index")
                 if isinstance(lsi, int) and lsi >= 0:
-                    # Antigravity records the step index immediately preceding the PLANNER_RESPONSE step
-                    by_step[lsi + 1] = rec
+                    # Antigravity records the step index immediately preceding the PLANNER_RESPONSE step;
+                    # retain ALL generation attempts sharing the same step index without overwriting earlier retries.
+                    by_step.setdefault(lsi + 1, []).append(rec)
 
             # Inspect `steps` columns once (<0.02ms) so older/minimal DBs without `steps` or `step_payload` work cleanly
             step_cols: set[str] = set()
@@ -481,7 +497,7 @@ def _load_conv_db_metadata(
                         cur = con.execute(f"SELECT {sel_cols} FROM steps WHERE idx IN ({ph})", chunk)
                         for sidx, smeta, spl in cur:
                             sidx_int = safe_int(sidx)
-                            rec = by_step.get(sidx_int)
+                            recs = by_step.get(sidx_int) or []
                             if isinstance(smeta, (bytes, bytearray)) and smeta:
                                 sm = _pb_decode_step_metadata(bytes(smeta))
                                 step_meta_by_idx[sidx_int] = sm
@@ -490,38 +506,59 @@ def _load_conv_db_metadata(
                                 t7 = float(sm["t7"])
                                 if include_step_ts and t1 > 0.0:
                                     step_ts[sidx_int] = t1
-                                if rec is not None:
-                                    if sm["response_id"]:
-                                        rec["response_id"] = sm["response_id"]
+                                if recs:
+                                    # Propagate fork origin_cid to ALL attempts at this step so retries retain fork rank
                                     if sm["origin_cid"]:
-                                        rec["origin_cid"] = sm["origin_cid"]
-                                    ttft_v = rec.get("ttft_sec")
-                                    stm_v = rec.get("stream_sec")
+                                        for r_i in recs:
+                                            r_i["origin_cid"] = sm["origin_cid"]
+                                    # Associate step-level response_id with the committed/final attempt (and any earlier
+                                    # attempt lacking its own distinct request_id only if single-attempt)
+                                    if sm["response_id"]:
+                                        recs[-1]["response_id"] = sm["response_id"]
+                                    final_rec = recs[-1]
+                                    ttft_v = final_rec.get("ttft_sec")
+                                    stm_v = final_rec.get("stream_sec")
                                     if ttft_v is not None and stm_v is not None:
                                         if t1 > 0.0 and t6 > 0.0:
                                             t6_drifts.append(abs((t6 - t1) - float(ttft_v)))
                                         if t1 > 0.0 and t7 > 0.0:
                                             t7_drifts.append(abs((t7 - t1) - (float(ttft_v) + float(stm_v))))
-                            if rec is not None and isinstance(spl, (bytes, bytearray)) and spl:
+                            if recs and isinstance(spl, (bytes, bytearray)) and spl:
                                 te_s = _pb_decode_thinking_end_sec(bytes(spl))
                                 if te_s is not None:
-                                    rec["thinking_end_sec"] = te_s
+                                    if len(recs) == 1:
+                                        recs[0]["thinking_end_sec"] = te_s
+                                    else:
+                                        matched_te = False
+                                        for r_i in reversed(recs):
+                                            tv_i = r_i.get("ttft_sec")
+                                            sv_i = r_i.get("stream_sec")
+                                            if tv_i is not None and sv_i is not None and (float(tv_i) - 0.05) <= te_s <= (float(tv_i) + float(sv_i) + 0.05):
+                                                r_i["thinking_end_sec"] = te_s
+                                                matched_te = True
+                                                break
+                                        if not matched_te:
+                                            recs[-1]["thinking_end_sec"] = te_s
                     except sqlite3.OperationalError:
                         break
 
-            # Standalone DB mode: also capture CHECKPOINT steps (step_type = 23) from `steps.metadata`
+            # Capture ALL CHECKPOINT steps (step_type = 23) from `steps.metadata` (including 0-token compaction markers!)
             if include_checkpoint_steps and has_meta and has_step_type:
                 try:
                     for sidx, smeta in con.execute("SELECT idx, metadata FROM steps WHERE step_type = 23 ORDER BY idx ASC"):
                         sidx_int = safe_int(sidx)
-                        if sidx_int in step_meta_by_idx or not isinstance(smeta, (bytes, bytearray)) or not smeta:
+                        if sidx_int in step_meta_by_idx:
+                            step_meta_by_idx[sidx_int]["is_checkpoint_step"] = True
                             continue
-                        sm = _pb_decode_step_metadata(bytes(smeta))
-                        if (sm["uncached_in"] + sm["cache_read"] + sm["output_tokens"]) > 0:
-                            sm["is_checkpoint_step"] = True
-                            step_meta_by_idx[sidx_int] = sm
-                            if include_step_ts and float(sm["t1"]) > 0.0:
-                                step_ts[sidx_int] = float(sm["t1"])
+                        sm = _pb_decode_step_metadata(bytes(smeta)) if (isinstance(smeta, (bytes, bytearray)) and smeta) else {
+                            "t1": 0.0, "t6": 0.0, "t7": 0.0, "t8": 0.0, "model_enum": 0, "model": "",
+                            "uncached_in": 0, "output_tokens": 0, "cache_read": 0, "thinking_tokens": 0,
+                            "visible_tokens": 0, "response_id": "", "origin_cid": "",
+                        }
+                        sm["is_checkpoint_step"] = True
+                        step_meta_by_idx[sidx_int] = sm
+                        if include_step_ts and float(sm["t1"]) > 0.0:
+                            step_ts[sidx_int] = float(sm["t1"])
                 except sqlite3.OperationalError:
                     pass
 
@@ -685,16 +722,58 @@ def discover_agy_files(root: Path | None = None) -> list[Path]:
 
 
 def load_agy_titles(root: Path | None = None) -> dict[str, dict[str, str]]:
-    """Read conversation titles & parent links from conversation_summaries.db (zero source side effects)."""
+    """Read conversation titles & parent links from conversation_summaries.db (stat/WAL-cached, zero side effects)."""
     agy_root = root or default_agy_root()
     db_path = agy_root / "conversation_summaries.db"
     if not is_safe_regular_file(db_path, root=agy_root):
         return {}
+    try:
+        st_db = db_path.stat()
+        resolved_key = str(db_path.resolve())
+    except OSError:
+        return {}
+    wal_p = db_path.with_name(f"{db_path.name}-wal")
+    shm_p = db_path.with_name(f"{db_path.name}-shm")
+    wal_m = wal_s = shm_m = shm_s = 0
+    wal_hdr = b""
+    try:
+        wst = wal_p.stat()
+        if wst.st_size > 0:
+            wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+            with wal_p.open("rb") as wf:
+                wal_hdr = wf.read(32)
+    except OSError:
+        pass
+    try:
+        sst = shm_p.stat()
+        if sst.st_size > 0:
+            shm_m, shm_s = sst.st_mtime_ns, sst.st_size
+    except OSError:
+        pass
+    cache_sig = (
+        resolved_key,
+        st_db.st_mtime_ns,
+        st_db.st_size,
+        sqlite_header_change_counter(db_path),
+        wal_m,
+        wal_s,
+        wal_hdr,
+        shm_m,
+        shm_s,
+    )
+    with _AGY_TITLES_CACHE_LOCK:
+        hit = _AGY_TITLES_CACHE.get(cache_sig)
+        if hit is not None:
+            _AGY_TITLES_CACHE.move_to_end(cache_sig)
+            return {k: dict(v) for k, v in hit.items()}
+
     out: dict[str, dict[str, str]] = {}
+    opened_ok = False
     try:
         with open_third_party_sqlite_ro(db_path, root=agy_root) as con:
             if con is None:
                 return out
+            opened_ok = True
             rows = con.execute(
                 "SELECT conversation_id, title, preview, parent_conversation_id, workspace_uris, agent_name "
                 "FROM conversation_summaries"
@@ -723,6 +802,12 @@ def load_agy_titles(root: Path | None = None) -> dict[str, dict[str, str]]:
                 pass
     except Exception:
         return out
+    if opened_ok:
+        with _AGY_TITLES_CACHE_LOCK:
+            _AGY_TITLES_CACHE[cache_sig] = {k: dict(v) for k, v in out.items()}
+            _AGY_TITLES_CACHE.move_to_end(cache_sig)
+            while len(_AGY_TITLES_CACHE) > _AGY_TITLES_CACHE_MAX:
+                _AGY_TITLES_CACHE.popitem(last=False)
     return out
 
 
@@ -819,6 +904,13 @@ def _parse_agy_standalone_db(
     _, ordered, step_ts, step_meta_by_idx = _load_conv_db_metadata(
         file_path, root=file_path.parent, include_step_ts=True, include_checkpoint_steps=True
     )
+    cp_step_idxs = sorted(sidx for sidx, sm in step_meta_by_idx.items() if sm.get("is_checkpoint_step"))
+    checkpoint_count = len(cp_step_idxs)
+    error_count = 0
+    pending_error = False
+    pending_error_msg = ""
+    prev_step_idx = -1
+
     calls: list[CallEvent] = []
     seen_rids: set[str] = set()
     prev_end_ts = 0.0
@@ -827,8 +919,17 @@ def _parse_agy_standalone_db(
         uncached_in = safe_int(gm.get("uncached_in"))
         cache_read = safe_int(gm.get("cache_read"))
         out_tok = safe_int(gm.get("output_tokens"))
+        gm_err_msg = str(gm.get("error_msg") or "").strip()
+        gm_retries = safe_int(gm.get("retry_count"))
         if uncached_in == 0 and cache_read == 0 and out_tok == 0:
+            if gm_err_msg or gm_retries > 0:
+                error_count += 1
+                pending_error = True
+                if gm_err_msg:
+                    pending_error_msg = gm_err_msg
             continue
+        if gm_err_msg:
+            error_count += 1
         lsi = gm.get("last_step_index")
         step_key = (lsi + 1) if isinstance(lsi, int) else gm.get("gm_idx", turn_idx)
         ev_ts = 0.0
@@ -836,6 +937,14 @@ def _parse_agy_standalone_db(
             ev_ts = step_ts.get(lsi + 1) or step_ts.get(lsi) or 0.0
         if ev_ts <= 0.0:
             ev_ts = fallback_ts
+
+        # Mark post-checkpoint call with `is_compaction=True` matching transcript.jsonl semantics
+        is_compaction = False
+        if isinstance(lsi, int) and cp_step_idxs:
+            cur_si = lsi + 1
+            if any(prev_step_idx < cp_si < cur_si for cp_si in cp_step_idxs):
+                is_compaction = True
+            prev_step_idx = max(prev_step_idx, cur_si)
 
         model_raw = str(gm.get("model") or last_model_raw)
         if gm.get("model"):
@@ -853,6 +962,14 @@ def _parse_agy_standalone_db(
         orig_cid = str(gm.get("origin_cid") or "")
         drank = 1 if (orig_cid and orig_cid != session_id) else 0
 
+        eff_err_kind, eff_err_sum = ("", "")
+        if pending_error:
+            eff_err_kind, eff_err_sum = classify_and_sanitize_error(
+                pending_error_msg,
+                is_error=False,
+                is_retry=True,
+                platform="Antigravity",
+            )
         ev = CallEvent(
             platform="Antigravity",
             session_id=session_id,
@@ -873,13 +990,17 @@ def _parse_agy_standalone_db(
             gap_sec=round(gap_sec, 1),
             cmd="step",
             is_error=False,
-            is_retry=False,
-            is_compaction=False,
+            is_retry=pending_error,
+            is_compaction=is_compaction,
             has_native_timing=False,
             turn_index=turn_idx,
+            error_kind=eff_err_kind,
+            error_summary=eff_err_sum,
             dedup_key=dkey,
             dedup_rank=drank,
         )
+        pending_error = False
+        pending_error_msg = ""
         _apply_native_gen_metadata(ev, gm)
         calls.append(ev)
         prev_end_ts = ev_ts + (ev.duration_sec or 0.0)
@@ -939,8 +1060,14 @@ def _parse_agy_standalone_db(
         cp_added = True
     if cp_added:
         calls.sort(key=lambda e: (e.ts, e.turn_index))
+        saw_cp_prev = False
         for ti, e in enumerate(calls, start=1):
             e.turn_index = ti
+            if e.cmd == "checkpoint":
+                saw_cp_prev = True
+            elif saw_cp_prev:
+                e.is_compaction = True
+                saw_cp_prev = False
 
     is_cli = "antigravity-cli" in file_path.parts
     originator = "Antigravity ACP (T3)" if is_t3_acp else ("Antigravity CLI" if is_cli else "Antigravity")
@@ -973,8 +1100,8 @@ def _parse_agy_standalone_db(
         size_bytes=eff_size,
         session=session,
         calls=calls,
-        error_count=0,
-        checkpoint_count=0,
+        error_count=error_count,
+        checkpoint_count=checkpoint_count,
     )
 
 
@@ -1015,17 +1142,36 @@ def parse_agy_file(
     title = meta_info.get("title") or t3_map.get(session_id.lower()) or ""
     first_user_text = ""
 
-    import re as _re
-    _completed_re = _re.compile(r"Completed At:\s*([0-9T:\-\.\+Z]+)")
-    _b_type_re = _re.compile(rb'"type"\s*:\s*"([^"]+)"')
-    _b_ts_re = _re.compile(rb'"created_at"\s*:\s*"([^"]+)"')
-    _b_completed_re = _re.compile(rb"Completed At:\s*([0-9T:\-\.\+Z]+)")
-    _b_err_re = _re.compile(rb'"(?:message|error|text)"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
+    _completed_re = re.compile(r"Completed At:\s*([0-9T:\-\.\+Z]+)")
+    _AGY_TOP_TYPES = frozenset((b"GENERIC", b"USER_INPUT", b"ERROR_MESSAGE", b"CHECKPOINT", b"PLANNER_RESPONSE"))
+    _b_top_type_re = re.compile(rb'(?:(?<=^)|(?<=[{,\s]))"type"\s*:\s*"(GENERIC|USER_INPUT|ERROR_MESSAGE|CHECKPOINT|PLANNER_RESPONSE)"')
+    _b_ts_re = re.compile(rb'"created_at"\s*:\s*"([^"]+)"')
+    _b_completed_re = re.compile(rb"Completed At:\s*([0-9T:\-\.\+Z]+)")
+    _b_err_re = re.compile(rb'"(?:message|error|text)"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
+    _b_step_idx_re = re.compile(rb'"step_index"\s*:\s*(\d+)')
+    _b_in_tok_re = re.compile(rb'"input_tokens"\s*:\s*(\d+)')
+    _b_cr_tok_re = re.compile(rb'"cache_read_tokens"\s*:\s*(\d+)')
+    _b_cw_tok_re = re.compile(rb'"cache_write_tokens"\s*:\s*(\d+)')
+    _b_out_tok_re = re.compile(rb'"output_tokens"\s*:\s*(\d+)')
+    _b_thk_tok_re = re.compile(rb'"thinking_tokens"\s*:\s*(\d+)')
+    _b_dur_re = re.compile(rb'"duration_seconds"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+    _b_model_re = re.compile(rb'"model"\s*:\s*"([^"]+)"')
+    _b_tool_name_re = re.compile(rb'"tool_calls"\s*:\s*\[\s*\{[^\}]{0,256}"name"\s*:\s*"([^"]+)"')
+    _b_err_flag_re = re.compile(rb'"error"\s*:\s*(?:true|"[^"]+"|\{)')
     _LARGE_LINE = 262_144
+    _AGY_KEEP_BYTES = 4096
+
+    def _search_ht(pat: re.Pattern[bytes], head_b: bytes, tail_b: bytes) -> re.Match[bytes] | None:
+        return pat.search(head_b) or pat.search(tail_b)
+
+    def _int_ht(pat: re.Pattern[bytes], head_b: bytes, tail_b: bytes, default: int = 0) -> int:
+        m = pat.search(tail_b) or pat.search(head_b)
+        return safe_int(m.group(1).decode("ascii", "ignore"), default=default) if m else default
 
     calls: list[CallEvent] = []
     call_step_indices: list[int | None] = []
     checkpoint_call_indices: set[int] = set()
+    transcript_seen_cp_steps: set[int] = set()
     last_model_raw = "gemini-4-neon-xhigh"
     error_count = 0
     checkpoint_count = 0
@@ -1049,20 +1195,27 @@ def parse_agy_file(
         pending_gen = None
 
     try:
-        for raw_line, _tail_bytes, is_oversized in iter_jsonl_bounded(file_path, max_line_bytes=_LARGE_LINE):
+        for raw_line, tail_bytes, is_oversized in iter_jsonl_bounded(
+            file_path,
+            max_line_bytes=_LARGE_LINE,
+            head_keep=_AGY_KEEP_BYTES,
+            tail_keep=_AGY_KEEP_BYTES,
+        ):
             if not raw_line.strip():
                 continue
 
-            # Fast-path for oversized (>256 KB) lines — never buffers giant base64/tool outputs in RAM!
+            # Fast-path for oversized (>256 KB) lines — extracts PLANNER_RESPONSE & CHECKPOINT tokens without buffering MBs!
             if is_oversized:
-                head = raw_line[:1024]
-                tm = _b_type_re.search(head)
-                stype_b = tm.group(1) if tm else b""
+                head = raw_line
+                stype_b = extract_oversized_top_level_type(head, tail_bytes, allowed=_AGY_TOP_TYPES)
+                if not stype_b:
+                    tm = _search_ht(_b_top_type_re, head, tail_bytes)
+                    stype_b = tm.group(1) if tm else b""
                 if stype_b == b"GENERIC":
                     if pending_gen is not None and pending_gen["gen_count"] < 11:
                         pending_gen["gen_count"] += 1
                         if pending_gen["gen_count"] == 1:
-                            tsm = _b_ts_re.search(head)
+                            tsm = _search_ht(_b_ts_re, head, tail_bytes)
                             nts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
                             if nts > pending_gen["ts"]:
                                 delta = nts - pending_gen["ts"]
@@ -1072,7 +1225,7 @@ def parse_agy_file(
                                     out_t = pending_gen["out_tok"]
                                     if not (delta < 2.0 and out_t > 600) and (out_t / delta) <= 800.0:
                                         pending_gen["call"].duration_sec = delta
-                        for m_ts in _b_completed_re.findall(head):
+                        for m_ts in _b_completed_re.findall(head) + _b_completed_re.findall(tail_bytes):
                             cts = parse_ts(m_ts.decode("utf-8", "ignore"))
                             if cts > pending_gen["max_comp_ts"]:
                                 pending_gen["max_comp_ts"] = cts
@@ -1081,7 +1234,7 @@ def parse_agy_file(
                 if stype_b == b"ERROR_MESSAGE":
                     error_count += 1
                     pending_error = True
-                    em_m = _b_err_re.search(head)
+                    em_m = _search_ht(_b_err_re, head, tail_bytes)
                     if em_m:
                         try:
                             em_txt = str(json.loads(b'"' + em_m.group(1) + b'"')).strip()
@@ -1092,6 +1245,152 @@ def parse_agy_file(
                 elif stype_b == b"CHECKPOINT":
                     checkpoint_count += 1
                     pending_compaction = True
+                    cp_si_int = _int_ht(_b_step_idx_re, head, tail_bytes, default=-1)
+                    if cp_si_int >= 0:
+                        transcript_seen_cp_steps.add(cp_si_int)
+                    cp_in = max(0, _int_ht(_b_in_tok_re, head, tail_bytes))
+                    cp_cr = max(0, _int_ht(_b_cr_tok_re, head, tail_bytes))
+                    cp_cw = max(0, _int_ht(_b_cw_tok_re, head, tail_bytes))
+                    cp_out = max(0, _int_ht(_b_out_tok_re, head, tail_bytes))
+                    if cp_in or cp_cr or cp_cw or cp_out:
+                        turn_idx += 1
+                        tsm = _search_ht(_b_ts_re, head, tail_bytes)
+                        cp_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
+                        mm = _search_ht(_b_model_re, head, tail_bytes)
+                        cp_model = mm.group(1).decode("utf-8", "ignore") if mm else last_model_raw
+                        cp_disp, cp_sub = format_model_label(cp_model, platform="Antigravity")
+                        cp_gap = 0.0
+                        if turn_idx > 1 and prev_planner_end_ts > 0 and cp_ts > prev_planner_end_ts:
+                            cp_gap = min(604800.0, cp_ts - prev_planner_end_ts)
+                        cp_step_key = cp_si_int if cp_si_int >= 0 else turn_idx
+                        cp_ev = CallEvent(
+                            platform="Antigravity",
+                            session_id=session_id,
+                            call_id=f"{session_id}:cp:{cp_step_key}:{turn_idx}",
+                            ts=cp_ts if cp_ts > 0 else st.st_mtime,
+                            model_raw=cp_model,
+                            model_display=cp_disp,
+                            model_sub=cp_sub,
+                            client=client,
+                            uncached_input=cp_in,
+                            cache_read_tokens=cp_cr,
+                            cache_write_tokens=cp_cw,
+                            output_tokens=cp_out,
+                            reasoning_tokens=min(cp_out, max(0, _int_ht(_b_thk_tok_re, head, tail_bytes))),
+                            duration_sec=None,
+                            ttft_sec=None,
+                            tool_sec=0.0,
+                            gap_sec=round(cp_gap, 1),
+                            cmd="checkpoint",
+                            is_error=False,
+                            is_retry=False,
+                            is_compaction=False,
+                            has_native_timing=False,
+                            turn_index=turn_idx,
+                        )
+                        checkpoint_call_indices.add(len(calls))
+                        calls.append(cp_ev)
+                        call_step_indices.append(cp_si_int if cp_si_int >= 0 else None)
+                        if cp_ts > 0:
+                            prev_planner_end_ts = max(prev_planner_end_ts, cp_ts)
+                elif stype_b == b"PLANNER_RESPONSE":
+                    ov_in = max(0, _int_ht(_b_in_tok_re, head, tail_bytes))
+                    ov_cr = max(0, _int_ht(_b_cr_tok_re, head, tail_bytes))
+                    ov_cw = max(0, _int_ht(_b_cw_tok_re, head, tail_bytes))
+                    ov_out = max(0, _int_ht(_b_out_tok_re, head, tail_bytes))
+                    ov_is_err = bool(_search_ht(_b_err_flag_re, head, tail_bytes))
+                    if ov_in == 0 and ov_cr == 0 and ov_cw == 0 and ov_out == 0:
+                        if ov_is_err:
+                            pending_error = True
+                            error_count += 1
+                            em_m = _search_ht(_b_err_re, head, tail_bytes)
+                            if em_m:
+                                pending_error_msg = em_m.group(1).decode("utf-8", "ignore").strip()
+                        continue
+                    turn_idx += 1
+                    tsm = _search_ht(_b_ts_re, head, tail_bytes)
+                    ov_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
+                    mm = _search_ht(_b_model_re, head, tail_bytes)
+                    ov_model = mm.group(1).decode("utf-8", "ignore") if mm else last_model_raw
+                    if mm:
+                        last_model_raw = ov_model
+                    ov_disp, ov_sub = format_model_label(ov_model, platform="Antigravity")
+                    ov_reas = min(ov_out, max(0, _int_ht(_b_thk_tok_re, head, tail_bytes)))
+                    tm_tool = _search_ht(_b_tool_name_re, head, tail_bytes)
+                    ov_cmd = tm_tool.group(1).decode("utf-8", "ignore")[:64] if tm_tool else "final"
+                    dm_dur = _search_ht(_b_dur_re, head, tail_bytes)
+                    ov_dur: float | None = None
+                    ov_has_nat = False
+                    if dm_dur:
+                        try:
+                            dv = float(dm_dur.group(1).decode("ascii"))
+                            if dv > 0:
+                                ov_dur = dv
+                                ov_has_nat = True
+                        except ValueError:
+                            pass
+                    ov_gap = 0.0
+                    if turn_idx > 1 and prev_planner_end_ts > 0 and ov_ts > prev_planner_end_ts:
+                        ov_gap = min(604800.0, ov_ts - prev_planner_end_ts)
+                    ov_comp = pending_compaction
+                    pending_compaction = False
+                    ov_retry = pending_error or ov_is_err
+                    ov_err_raw = pending_error_msg
+                    if ov_is_err:
+                        em_m = _search_ht(_b_err_re, head, tail_bytes)
+                        if em_m:
+                            ov_err_raw = em_m.group(1).decode("utf-8", "ignore").strip() or ov_err_raw
+                    pending_error = False
+                    pending_error_msg = ""
+                    ov_ek, ov_es = classify_and_sanitize_error(
+                        ov_err_raw,
+                        is_error=ov_is_err,
+                        is_retry=ov_retry,
+                        platform="Antigravity",
+                    )
+                    ov_si_int = _int_ht(_b_step_idx_re, head, tail_bytes, default=-1)
+                    ov_step_key = ov_si_int if ov_si_int >= 0 else turn_idx
+                    ov_ev = CallEvent(
+                        platform="Antigravity",
+                        session_id=session_id,
+                        call_id=f"{session_id}:{ov_step_key}:{turn_idx}",
+                        ts=ov_ts if ov_ts > 0 else st.st_mtime,
+                        model_raw=ov_model,
+                        model_display=ov_disp,
+                        model_sub=ov_sub,
+                        client=client,
+                        uncached_input=ov_in,
+                        cache_read_tokens=ov_cr,
+                        cache_write_tokens=ov_cw,
+                        output_tokens=ov_out,
+                        reasoning_tokens=ov_reas,
+                        duration_sec=ov_dur,
+                        ttft_sec=None,
+                        tool_sec=0.0,
+                        gap_sec=round(ov_gap, 1),
+                        cmd=ov_cmd,
+                        is_error=ov_is_err,
+                        is_retry=ov_retry,
+                        is_compaction=ov_comp,
+                        has_native_timing=ov_has_nat,
+                        turn_index=turn_idx,
+                        error_kind=ov_ek,
+                        error_summary=ov_es,
+                    )
+                    calls.append(ov_ev)
+                    call_step_indices.append(ov_si_int if ov_si_int >= 0 else None)
+                    if ov_has_nat:
+                        if ov_ts > 0:
+                            prev_planner_end_ts = ov_ts + (ov_dur if ov_dur is not None else 0.0)
+                    else:
+                        pending_gen = {
+                            "call": ov_ev,
+                            "ts": ov_ts,
+                            "out_tok": ov_out,
+                            "gen_start_ts": 0.0,
+                            "max_comp_ts": 0.0,
+                            "gen_count": 0,
+                        }
                 continue
 
             try:
@@ -1143,6 +1442,10 @@ def parse_agy_file(
             if stype == "CHECKPOINT":
                 checkpoint_count += 1
                 pending_compaction = True
+                cp_raw_si = obj.get("step_index")
+                cp_si_int = safe_int(cp_raw_si, default=-1)
+                if cp_si_int >= 0:
+                    transcript_seen_cp_steps.add(cp_si_int)
                 cp_in = max(0, safe_int(obj.get("input_tokens")))
                 cp_cr = max(0, safe_int(obj.get("cache_read_tokens")))
                 cp_cw = max(0, safe_int(obj.get("cache_write_tokens")))
@@ -1155,8 +1458,6 @@ def parse_agy_file(
                     cp_gap = 0.0
                     if turn_idx > 1 and prev_planner_end_ts > 0 and cp_ts > prev_planner_end_ts:
                         cp_gap = min(604800.0, cp_ts - prev_planner_end_ts)
-                    cp_raw_si = obj.get("step_index")
-                    cp_si_int = safe_int(cp_raw_si, default=-1)
                     cp_step_key = cp_raw_si if cp_raw_si is not None else turn_idx
                     cp_ev = CallEvent(
                         platform="Antigravity",
@@ -1330,19 +1631,21 @@ def parse_agy_file(
         )
 
     # Enrich with native millisecond TTFT, stream_duration, thinking tokens, response_id & fork origin
-    # from sibling conversations/<cid>.db (also recovers genuine `.db` tail calls when transcript stopped early).
+    # from sibling conversations/<cid>.db (also recovers missing CHECKPOINT steps and genuine `.db` tail calls).
     conv_db, conv_dir = _conv_db_for_transcript(file_path)
     if conv_db is not None:
         all_step_idx_set = {si for si in call_step_indices if si is not None}
-        by_step, ordered, _, step_meta_by_idx = _load_conv_db_metadata(
+        by_step, ordered, step_ts_map, step_meta_by_idx = _load_conv_db_metadata(
             conv_db,
             root=conv_dir,
-            include_step_ts=False,
+            include_step_ts=True,
             extra_step_indices=all_step_idx_set,
+            include_checkpoint_steps=True,
         )
         if by_step or ordered or step_meta_by_idx:
             used_gm: set[int] = set()
             unmatched_idx: list[int] = []
+            seen_rids: set[str] = set()
             for ci, ev in enumerate(calls):
                 si = call_step_indices[ci]
                 if ci in checkpoint_call_indices:
@@ -1363,17 +1666,37 @@ def parse_agy_file(
                         rid_v = str(sm.get("response_id") or "")
                         if rid_v:
                             ev.dedup_key = f"ag:{rid_v}"
+                            seen_rids.add(rid_v)
                         oc_v = str(sm.get("origin_cid") or "")
                         if oc_v and oc_v != session_id:
                             ev.dedup_rank = 1
                     continue
-                gm = by_step.get(si) if si is not None else None
+                gm_list = by_step.get(si) if si is not None else None
+                gm: dict[str, Any] | None = None
+                if gm_list:
+                    # Prefer exact token match among unused attempts at this step, else first unused attempt
+                    for cand_g in gm_list:
+                        if cand_g["gm_idx"] in used_gm:
+                            continue
+                        if (
+                            cand_g["output_tokens"] == ev.output_tokens
+                            and cand_g["uncached_in"] == ev.uncached_input
+                            and cand_g["cache_read"] == ev.cache_read_tokens
+                        ):
+                            gm = cand_g
+                            break
+                    if gm is None:
+                        for cand_g in gm_list:
+                            if cand_g["gm_idx"] not in used_gm:
+                                gm = cand_g
+                                break
                 if gm is not None and gm["gm_idx"] not in used_gm:
                     _apply_native_gen_metadata(ev, gm)
                     rid_v = str(gm.get("response_id") or "")
                     req_v = str(gm.get("request_id") or "")
                     if rid_v:
                         ev.dedup_key = f"ag:{rid_v}"
+                        seen_rids.add(rid_v)
                     elif req_v:
                         ev.dedup_key = f"ag_req:{req_v}"
                     oc_v = str(gm.get("origin_cid") or "")
@@ -1404,6 +1727,7 @@ def parse_agy_file(
                             req_v = str(cand.get("request_id") or "")
                             if rid_v:
                                 ev.dedup_key = f"ag:{rid_v}"
+                                seen_rids.add(rid_v)
                             elif req_v:
                                 ev.dedup_key = f"ag_req:{req_v}"
                             oc_v = str(cand.get("origin_cid") or "")
@@ -1424,9 +1748,78 @@ def parse_agy_file(
                     rid_v = str(sm.get("response_id") or "")
                     if rid_v and not ev.dedup_key:
                         ev.dedup_key = f"ag:{rid_v}"
+                        seen_rids.add(rid_v)
                     oc_v = str(sm.get("origin_cid") or "")
                     if oc_v and oc_v != session_id:
                         ev.dedup_rank = 1
+
+            # Recover missing CHECKPOINT steps present in sibling `.db` (`step_type = 23`) but omitted in transcript.jsonl
+            seen_steps = {si for si in call_step_indices if si is not None}
+            db_cp_recovered = 0
+            fallback_model = calls[-1].model_raw if calls else last_model_raw
+            fallback_ts = eff_mtime_ns / 1_000_000_000.0
+            for sidx, sm in sorted(step_meta_by_idx.items()):
+                if not sm.get("is_checkpoint_step"):
+                    continue
+                if sidx in seen_steps or sidx in transcript_seen_cp_steps:
+                    continue
+                rid_cp = str(sm.get("response_id") or "")
+                if rid_cp and rid_cp in seen_rids:
+                    continue
+                seen_steps.add(sidx)
+                checkpoint_count += 1
+                unc_cp = safe_int(sm.get("uncached_in"))
+                cr_cp = safe_int(sm.get("cache_read"))
+                out_cp = safe_int(sm.get("output_tokens"))
+                if unc_cp == 0 and cr_cp == 0 and out_cp == 0:
+                    # 0-token checkpoint marker: mark the first subsequent call after `sidx` as compaction
+                    for ci_next, si_next in enumerate(call_step_indices):
+                        if si_next is not None and si_next > sidx and ci_next not in checkpoint_call_indices:
+                            calls[ci_next].is_compaction = True
+                            break
+                    continue
+                if rid_cp:
+                    seen_rids.add(rid_cp)
+                t1_cp = float(sm.get("t1") or 0.0)
+                t8_cp = float(sm.get("t8") or 0.0)
+                ev_ts_cp = t1_cp if t1_cp > 0.0 else fallback_ts
+                dur_cp = round(t8_cp - t1_cp, 3) if (t1_cp > 0.0 and t8_cp > t1_cp and 0.05 <= (t8_cp - t1_cp) <= 600.0) else None
+                m_cp = str(sm.get("model") or fallback_model)
+                mdisp_cp, msub_cp = format_model_label(m_cp, platform="Antigravity")
+                oc_cp = str(sm.get("origin_cid") or "")
+                drank_cp = 1 if (oc_cp and oc_cp != session_id) else 0
+                checkpoint_call_indices.add(len(calls))
+                calls.append(
+                    CallEvent(
+                        platform="Antigravity",
+                        session_id=session_id,
+                        call_id=f"{session_id}:db:cp:{sidx}",
+                        ts=ev_ts_cp,
+                        model_raw=m_cp,
+                        model_display=mdisp_cp,
+                        model_sub=msub_cp,
+                        client=client,
+                        uncached_input=unc_cp,
+                        cache_read_tokens=cr_cp,
+                        cache_write_tokens=0,
+                        output_tokens=out_cp,
+                        reasoning_tokens=min(out_cp, safe_int(sm.get("thinking_tokens"))),
+                        duration_sec=dur_cp,
+                        ttft_sec=None,
+                        tool_sec=0.0,
+                        gap_sec=0.0,
+                        cmd="checkpoint",
+                        is_error=False,
+                        is_retry=False,
+                        is_compaction=False,
+                        has_native_timing=dur_cp is not None,
+                        turn_index=len(calls) + 1,
+                        dedup_key=f"ag:{rid_cp}" if rid_cp else "",
+                        dedup_rank=drank_cp,
+                    )
+                )
+                call_step_indices.append(sidx)
+                db_cp_recovered += 1
 
             # Recover genuine calls present in `.db` when `brain/transcript.jsonl` stopped appending early
             # (bounded strictly by `len(valid_ordered) - non_checkpoint_calls` + unseen step index so ZERO double-counting!)
@@ -1436,8 +1829,8 @@ def parse_agy_file(
             ]
             non_cp_calls = len(calls) - len(checkpoint_call_indices)
             extra_budget = len(valid_ordered) - non_cp_calls
+            recovered_cnt = db_cp_recovered
             if extra_budget > 0:
-                seen_steps = {si for si in call_step_indices if si is not None}
                 unconsumed = []
                 for g in valid_ordered:
                     if g["gm_idx"] in used_gm:
@@ -1448,11 +1841,7 @@ def parse_agy_file(
                         continue
                     unconsumed.append(g)
                 if unconsumed:
-                    _, _, step_ts_map, _ = _load_conv_db_metadata(conv_db, root=conv_dir, include_step_ts=True)
-                    fallback_model = calls[-1].model_raw if calls else "gemini-4-neon"
                     prev_end_ts = calls[-1].ts + (calls[-1].duration_sec or 0.0) if calls else 0.0
-                    fallback_ts = eff_mtime_ns / 1_000_000_000.0
-                    recovered_cnt = 0
                     for gm in unconsumed[:extra_budget]:
                         unc_in = safe_int(gm.get("uncached_in"))
                         cr_tok = safe_int(gm.get("cache_read"))
@@ -1503,10 +1892,16 @@ def parse_agy_file(
                         calls.append(ev_rec)
                         prev_end_ts = ev_ts + (ev_rec.duration_sec or 0.0)
                         recovered_cnt += 1
-                    if recovered_cnt > 0:
-                        calls.sort(key=lambda e: (e.ts, e.turn_index))
-                        for ti, e in enumerate(calls, start=1):
-                            e.turn_index = ti
+            if recovered_cnt > 0:
+                calls.sort(key=lambda e: (e.ts, e.turn_index))
+                saw_cp_prev = False
+                for ti, e in enumerate(calls, start=1):
+                    e.turn_index = ti
+                    if e.cmd == "checkpoint":
+                        saw_cp_prev = True
+                    elif saw_cp_prev:
+                        e.is_compaction = True
+                        saw_cp_prev = False
 
     final_title = clean_title(
         title or meta_info.get("preview") or first_user_text,

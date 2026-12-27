@@ -182,9 +182,19 @@ async function verifyAccessJwt(request, env) {
     return null;
   }
 
-  if (header.alg !== "RS256" || !header.kid) return null;
+  if (
+    !header ||
+    typeof header !== "object" ||
+    Array.isArray(header) ||
+    !payload ||
+    typeof payload !== "object" ||
+    Array.isArray(payload)
+  ) {
+    return null;
+  }
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) return null;
 
-  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= nowSec) return null;
   if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
   if (String(payload.iss || "").replace(/\/$/, "") !== teamDomain) return null;
 

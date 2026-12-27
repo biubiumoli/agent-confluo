@@ -15,6 +15,7 @@ proxies traffic.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import gzip
 import io
 import json
@@ -32,6 +33,9 @@ MAX_OTLP_JSON_BYTES = 2 * 1024 * 1024  # 2 MB decompressed JSON limit
 _MAX_STORE_BYTES = 4 * 1024 * 1024  # Rotate when > 4 MB
 _KEEP_LINES_ON_ROTATE = 8000
 _WRITE_LOCK = threading.Lock()
+_OTEL_CACHE_LOCK = threading.Lock()
+_OTEL_CACHE: OrderedDict[tuple[str, int, int, int, int], dict[str, Any]] = OrderedDict()
+_OTEL_CACHE_MAX = 16
 
 
 def decode_otlp_body(raw_body: bytes, content_encoding: str = "") -> dict[str, Any]:
@@ -215,11 +219,25 @@ def append_claude_otlp_records(out_path: Path, records: list[dict[str, Any]]) ->
 
 
 def load_claude_otel_timings(path: Path) -> dict[str, Any]:
-    """Load local Claude Code OTLP timing records indexed by `request_id` and `session_id`."""
+    """Load local Claude Code OTLP timing records indexed by `request_id` and `session_id` (stat-cached)."""
+    if not is_safe_regular_file(path, root=path.parent):
+        return {"by_req": {}, "by_sess": {}}
+    try:
+        st = path.stat()
+        cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size, int(st.st_ino), int(st.st_ctime_ns))
+    except OSError:
+        return {"by_req": {}, "by_sess": {}}
+    with _OTEL_CACHE_LOCK:
+        cached = _OTEL_CACHE.get(cache_key)
+        if cached is not None:
+            _OTEL_CACHE.move_to_end(cache_key)
+            return {
+                "by_req": dict(cached["by_req"]),
+                "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
+            }
+
     by_req: dict[str, dict[str, Any]] = {}
     by_sess: dict[str, list[dict[str, Any]]] = {}
-    if not is_safe_regular_file(path, root=path.parent):
-        return {"by_req": by_req, "by_sess": by_sess}
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -250,4 +268,13 @@ def load_claude_otel_timings(path: Path) -> dict[str, Any]:
                     by_sess.setdefault(rec["session_id"], []).append(rec)
     except OSError:
         return {"by_req": {}, "by_sess": {}}
-    return {"by_req": by_req, "by_sess": by_sess}
+    result = {"by_req": by_req, "by_sess": by_sess}
+    with _OTEL_CACHE_LOCK:
+        _OTEL_CACHE[cache_key] = {
+            "by_req": dict(by_req),
+            "by_sess": {k: list(v) for k, v in by_sess.items()},
+        }
+        _OTEL_CACHE.move_to_end(cache_key)
+        while len(_OTEL_CACHE) > _OTEL_CACHE_MAX:
+            _OTEL_CACHE.popitem(last=False)
+    return result

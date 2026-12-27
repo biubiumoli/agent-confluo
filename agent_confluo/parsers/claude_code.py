@@ -25,6 +25,7 @@ from .common import (
     classify_and_sanitize_error,
     clean_title,
     extract_json_object_after_key,
+    extract_oversized_top_level_type,
     format_reset_countdown,
     is_safe_regular_file,
     iter_jsonl_bounded,
@@ -37,7 +38,9 @@ from .common import (
 _CL_LARGE_LINE = 262_144
 _CL_KEEP_BYTES = 4096
 _CL_TS_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
-_CL_TYPE_RE = re.compile(rb'"type"\s*:\s*"([^"]+)"')
+_CL_TOP_TYPES = frozenset((b"assistant", b"user", b"system", b"progress", b"summary", b"custom-title"))
+_CL_TOP_TYPE_RE = re.compile(rb'(?:(?<=^)|(?<=[{,\s]))"type"\s*:\s*"(assistant|user|system|progress|summary|custom-title)"')
+_CL_ROLE_RE = re.compile(rb'"role"\s*:\s*"(assistant|user)"')
 _CL_SUBTYPE_RE = re.compile(rb'"subtype"\s*:\s*"([^"]+)"')
 _CL_SID_RE = re.compile(rb'"sessionId"\s*:\s*"([^"]+)"')
 _CL_CWD_RE = re.compile(rb'"cwd"\s*:\s*"([^"]+)"')
@@ -45,7 +48,10 @@ _CL_MODEL_RE = re.compile(rb'"model"\s*:\s*"([^"]+)"')
 _CL_REQ_ID_RE = re.compile(rb'"requestId"\s*:\s*"([^"]+)"')
 _CL_MSG_ID_RE = re.compile(rb'"message"\s*:\s*\{.{0,512}?"id"\s*:\s*"([^"]+)"', re.S)
 _CL_ANTH_ID_RE = re.compile(rb'"id"\s*:\s*"(msg_[^"]+)"')
-_CL_TOOL_USE_RE = re.compile(rb'"type"\s*:\s*"tool_use"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"')
+_CL_TOOL_USE_RE = re.compile(
+    rb'"type"\s*:\s*"tool_use"\s*,\s*(?:"id"\s*:\s*"[^"]*"\s*,\s*)?"name"\s*:\s*"([^"]+)"'
+    rb'|"name"\s*:\s*"([^"]+)"\s*,\s*"type"\s*:\s*"tool_use"'
+)
 _CL_IS_META_RE = re.compile(rb'"isMeta"\s*:\s*true\b')
 _CL_API_ERR_RE = re.compile(rb'"isApiErrorMessage"\s*:\s*true\b')
 _CL_ERR_STR_RE = re.compile(rb'"error"\s*:\s*"((?:[^"\\]|\\.){1,512})"')
@@ -347,7 +353,7 @@ def parse_claude_file(
         c_write: int,
         c_write_1h: int = 0,
         out_tok: int,
-        reas_est: int,
+        thinking_chars: int = 0,
         cmd: str,
         is_api_err: bool,
         err_msg: str = "",
@@ -390,7 +396,7 @@ def parse_claude_file(
                 "c_write": c_write,
                 "c_write_1h": c_write_1h,
                 "out": out_tok,
-                "reas": min(reas_est, out_tok) if out_tok > 0 else 0,
+                "thinking_chars": max(0, int(thinking_chars)),
                 "cmd": cmd,
                 "is_err": is_api_err,
                 "err_msg": err_msg,
@@ -412,7 +418,7 @@ def parse_claude_file(
             prev["c_write"] = max(prev["c_write"], c_write)
             prev["c_write_1h"] = max(int(prev.get("c_write_1h") or 0), c_write_1h)
             prev["out"] = max(prev["out"], out_tok)
-            prev["reas"] = min(max(prev["reas"], reas_est), prev["out"])
+            prev["thinking_chars"] = int(prev.get("thinking_chars") or 0) + max(0, int(thinking_chars))
             if model_raw and prev["model_raw"] == "claude-sonnet-4-6":
                 prev["model_raw"] = model_raw
             if ts > prev["ts"]:
@@ -441,8 +447,15 @@ def parse_claude_file(
             # Fast-path oversized lines (>256 KB, e.g. pasted screenshots or huge Write/Edit tool_use calls)
             if is_oversized:
                 head = raw_line
-                tm = _CL_TYPE_RE.search(head) or _CL_TYPE_RE.search(tail_bytes)
-                et_b = tm.group(1) if tm else b""
+                et_b = extract_oversized_top_level_type(head, tail_bytes, allowed=_CL_TOP_TYPES)
+                if not et_b:
+                    tm_fb = _CL_TOP_TYPE_RE.search(tail_bytes) or _CL_TOP_TYPE_RE.search(head)
+                    if tm_fb:
+                        et_b = tm_fb.group(1)
+                    else:
+                        rm_fb = _CL_ROLE_RE.search(head) or _CL_ROLE_RE.search(tail_bytes)
+                        if rm_fb:
+                            et_b = rm_fb.group(1)
                 if et_b == b"progress":
                     continue
                 if not cwd:
@@ -460,8 +473,8 @@ def parse_claude_file(
                     elif ov_sid and not saw_primary_entry and not is_subagent_path:
                         session_id = ov_sid
                 if et_b == b"user":
-                    if not _CL_IS_META_RE.search(head):
-                        if _CL_TOOL_RES_RE.search(head):
+                    if not (_CL_IS_META_RE.search(head) or _CL_IS_META_RE.search(tail_bytes)):
+                        if _CL_TOOL_RES_RE.search(head) or _CL_TOOL_RES_RE.search(tail_bytes):
                             turn_has_tool = True
                         else:
                             turn_mids = []
@@ -501,6 +514,7 @@ def parse_claude_file(
                         if in_tok or c_read or c_write or out_tok:
                             mm_id = (
                                 _CL_MSG_ID_RE.search(head)
+                                or _CL_MSG_ID_RE.search(tail_bytes)
                                 or _CL_ANTH_ID_RE.search(head)
                                 or _CL_ANTH_ID_RE.search(tail_bytes)
                                 or _CL_REQ_ID_RE.search(tail_bytes)
@@ -513,8 +527,8 @@ def parse_claude_file(
                             ov_mod = mm_mod.group(1).decode("utf-8", "ignore") if mm_mod else "claude-sonnet-4-6"
                             tsm = _CL_TS_RE.search(head) or _CL_TS_RE.search(tail_bytes)
                             ov_ts = parse_ts(tsm.group(1).decode("utf-8", "ignore")) if tsm else 0.0
-                            tm_tool = _CL_TOOL_USE_RE.search(head)
-                            ov_cmd = tm_tool.group(1).decode("utf-8", "ignore")[:64] if tm_tool else "final"
+                            tm_tool = _CL_TOOL_USE_RE.search(head) or _CL_TOOL_USE_RE.search(tail_bytes)
+                            ov_cmd = (tm_tool.group(1) or tm_tool.group(2)).decode("utf-8", "ignore")[:64] if tm_tool else "final"
                             _record_assistant(
                                 raw_mid=ov_mid,
                                 req_id=ov_req_id,
@@ -525,7 +539,7 @@ def parse_claude_file(
                                 c_write=c_write,
                                 c_write_1h=c_write_1h,
                                 out_tok=out_tok,
-                                reas_est=0,
+                                thinking_chars=0,
                                 cmd=ov_cmd,
                                 is_api_err=is_api_err,
                                 err_msg=ov_err_msg,
@@ -654,7 +668,6 @@ def parse_claude_file(
                     elif btype == "thinking" and isinstance(blk.get("thinking"), str):
                         thinking_chars += len(blk["thinking"])
 
-            reas_est = min(int(thinking_chars / 3.6), int(out_tok * 0.78)) if thinking_chars else 0
             err_msg = _extract_claude_error_msg(obj, msg) if is_api_err else ""
             _record_assistant(
                 raw_mid=raw_mid,
@@ -666,7 +679,7 @@ def parse_claude_file(
                 c_write=c_write,
                 c_write_1h=c_write_1h,
                 out_tok=out_tok,
-                reas_est=reas_est,
+                thinking_chars=thinking_chars,
                 cmd=cmd,
                 is_api_err=is_api_err,
                 err_msg=err_msg,
@@ -794,6 +807,13 @@ def parse_claude_file(
             elif not has_per_turn_fork_markers:
                 is_inherited_copy = True
         drank = 1 if is_inherited_copy else 0
+        thinking_chars_tot = int(rec.get("thinking_chars") or 0)
+        out_tok_final = int(rec["out"])
+        reas_final = (
+            min(int(thinking_chars_tot / 3.6), int(out_tok_final * 0.78))
+            if (thinking_chars_tot > 0 and out_tok_final > 0)
+            else 0
+        )
         calls.append(
             CallEvent(
                 platform="Claude Code",
@@ -807,8 +827,8 @@ def parse_claude_file(
                 uncached_input=rec["uncached"],
                 cache_read_tokens=rec["c_read"],
                 cache_write_tokens=rec["c_write"],
-                output_tokens=rec["out"],
-                reasoning_tokens=rec["reas"],
+                output_tokens=out_tok_final,
+                reasoning_tokens=reas_final,
                 duration_sec=round(dur_sec, 3) if dur_sec is not None else None,
                 ttft_sec=rec.get("ttft"),
                 tool_sec=round(float(rec.get("tool_sec") or 0.0), 2),

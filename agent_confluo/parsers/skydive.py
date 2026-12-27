@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .common import clean_title, open_third_party_sqlite_ro
+from .common import clean_title, is_safe_regular_file, open_third_party_sqlite_ro
 
 _RUN_GAP_SEC = 60.0
 _CACHE_LOCK = threading.Lock()
@@ -69,6 +69,27 @@ def default_skydive_root() -> Path:
     return Path.home() / ".config" / "com.openai.sky.dive"
 
 
+def _macos_skydive_gc_app_support() -> Path:
+    return (
+        Path.home()
+        / "Library"
+        / "Group Containers"
+        / "2DC432GLL2.com.openai.sky.Skydive"
+        / "Library"
+        / "Application Support"
+    )
+
+
+def _is_safe_activity_db(cand: Path, containment_root: Path) -> bool:
+    """Ensure `LocalInputStatistics/activity.sqlite3` cannot escape `containment_root` via directory or file symlinks."""
+    try:
+        if containment_root.is_symlink() or cand.parent.is_symlink() or cand.is_symlink():
+            return False
+    except OSError:
+        return False
+    return is_safe_regular_file(cand, root=containment_root)
+
+
 def default_skydive_activity_db(root: Path | None = None) -> Path | None:
     """Resolve Skydive's `LocalInputStatistics/activity.sqlite3` (isolated when `root` is custom).
 
@@ -80,24 +101,17 @@ def default_skydive_activity_db(root: Path | None = None) -> Path | None:
     """
     if root is not None:
         local_cand = root / "LocalInputStatistics" / "activity.sqlite3"
-        return local_cand if (local_cand.is_file() and not local_cand.is_symlink()) else None
-    cand = default_skydive_root() / "LocalInputStatistics" / "activity.sqlite3"
-    if cand.is_file() and not cand.is_symlink():
+        return local_cand if _is_safe_activity_db(local_cand, root) else None
+    eff_root = default_skydive_root()
+    cand = eff_root / "LocalInputStatistics" / "activity.sqlite3"
+    if _is_safe_activity_db(cand, eff_root):
         return cand
     if sys.platform == "darwin":
         allow_gc = os.environ.get("AGENT_CONFLUO_SKYDIVE_GROUP_CONTAINER", "").strip().lower()
         if allow_gc in ("1", "true", "yes", "on"):
-            gc = (
-                Path.home()
-                / "Library"
-                / "Group Containers"
-                / "2DC432GLL2.com.openai.sky.Skydive"
-                / "Library"
-                / "Application Support"
-                / "LocalInputStatistics"
-                / "activity.sqlite3"
-            )
-            if gc.is_file() and not gc.is_symlink():
+            gc_root = _macos_skydive_gc_app_support()
+            gc = gc_root / "LocalInputStatistics" / "activity.sqlite3"
+            if _is_safe_activity_db(gc, gc_root):
                 return gc
     return None
 
@@ -105,6 +119,8 @@ def default_skydive_activity_db(root: Path | None = None) -> Path | None:
 def discover_skydive_dbs(root: Path | None = None) -> list[Path]:
     """Return all readable Skydive `primary.sqlite3` database files under `Tasks/`."""
     base = root if root is not None else default_skydive_root()
+    if base.is_symlink():
+        return []
     tasks_dir = base / "Tasks"
     if not tasks_dir.is_dir() or tasks_dir.is_symlink():
         return []
@@ -114,7 +130,7 @@ def discover_skydive_dbs(root: Path | None = None) -> list[Path]:
             if child.is_symlink() or not child.is_dir():
                 continue
             db = child / "primary.sqlite3"
-            if db.is_file() and not db.is_symlink():
+            if is_safe_regular_file(db, root=base):
                 out.append(db)
     except OSError:
         return []
@@ -154,11 +170,14 @@ def _percentile_sorted(vals: list[float], p: float) -> float | None:
     return round(vals[idx], 2)
 
 
-def _read_activity_sqlite_ro(adb: Path) -> dict[str, dict[str, float]] | None:
+def _read_activity_sqlite_ro(adb: Path, *, root: Path | None = None) -> dict[str, dict[str, float]] | None:
     """Read `activity.sqlite3` via isolated read-only SQLite helper (zero sidecars in source dir)."""
+    eff_root = root if root is not None else adb.parent.parent
+    if not _is_safe_activity_db(adb, eff_root):
+        return None
     by_hour: dict[str, dict[str, float]] = {}
     try:
-        with open_third_party_sqlite_ro(adb, root=adb.parent) as con:
+        with open_third_party_sqlite_ro(adb, root=eff_root) as con:
             if con is None:
                 return None
             tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -176,6 +195,9 @@ def _read_activity_sqlite_ro(adb: Path) -> dict[str, dict[str, float]] | None:
         return None
 
 
+_ORIG_READ_ACTIVITY_SQLITE_RO = _read_activity_sqlite_ro
+
+
 def _load_skydive_activity_hours(
     root: Path | None = None,
     *,
@@ -188,6 +210,13 @@ def _load_skydive_activity_hours(
     """
     adb = default_skydive_activity_db(root)
     if adb is None:
+        return {}
+    if root is not None:
+        eff_root = root
+    else:
+        default_root = default_skydive_root()
+        eff_root = default_root if _is_safe_activity_db(adb, default_root) else _macos_skydive_gc_app_support()
+    if not _is_safe_activity_db(adb, eff_root):
         return {}
     sig = _db_stat_sig(adb)
     key = str(adb)
@@ -216,7 +245,14 @@ def _load_skydive_activity_hours(
     if spawn_worker:
         def _worker() -> None:
             try:
-                res = _read_activity_sqlite_ro(adb)
+                fn = _read_activity_sqlite_ro
+                if fn is _ORIG_READ_ACTIVITY_SQLITE_RO:
+                    res = fn(adb, root=eff_root)
+                else:
+                    try:
+                        res = fn(adb, root=eff_root)
+                    except TypeError:
+                        res = fn(adb)
                 result_box[0] = res
                 if res is not None and sig is not None:
                     with _CACHE_LOCK:
@@ -679,9 +715,10 @@ def summarize_skydive_for_window(
     now_year = time.localtime(now).tm_year
     act_hours = _load_skydive_activity_hours(root)
 
+    eff_root = root if root is not None else default_skydive_root()
     all_runs: list[dict[str, Any]] = []
     for db in dbs:
-        parsed = _parse_skydive_db(db, root=root)
+        parsed = _parse_skydive_db(db, root=eff_root)
         all_runs.extend(parsed.get("runs") or ())
     if not all_runs:
         return None

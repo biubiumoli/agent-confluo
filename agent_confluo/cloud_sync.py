@@ -37,6 +37,7 @@ import socket
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -47,6 +48,7 @@ from typing import Any
 from . import __version__
 from .aggregator import get_archive_month_sessions, get_session_all_turns, list_archive_months
 from .cache import default_cache_dir
+from .parsers.skydive import discover_skydive_dbs
 from .server import ConfluoContext, create_server, snapshot_cache_slot
 from .updater import load_cached_update_status
 
@@ -760,6 +762,7 @@ def _build_cloud_snapshot_bundle(
         mod_cli_revs = {}
 
     can_cache_cloud = store_obj is not None and not ctx.demo
+    has_skydive = bool(discover_skydive_dbs(getattr(store_obj, "skydive_root", None))) if can_cache_cloud else False
     logical_prefix: tuple[Any, ...] = (
         id(ctx),
         id(store_obj),
@@ -1067,7 +1070,8 @@ def _build_cloud_snapshot_bundle(
         if can_cache_cloud:
             slot = snapshot_cache_slot(rng, now_f)
             base_g = (db_epoch_int, meta_rev_int, aux_rev_int, slot, installed_sig)
-            master_dep_sig = (*base_g, _eff_client_rev(client))
+            sky_q_rev = quota_rev_int if has_skydive else 0
+            master_dep_sig = (*base_g, _eff_client_rev(client), sky_q_rev)
             if is_root_boot:
                 own_dep_sig = (*base_g, rev_int, quota_rev_int)
             elif is_all_client_master:
@@ -1104,7 +1108,7 @@ def _build_cloud_snapshot_bundle(
                         mod is None
                         and pf == "Codex"
                         and client in ("all", "native")
-                        and b'"skydive":' in ms_cur["harnesses"]
+                        and (has_skydive or b'"skydive":' in ms_cur["harnesses"])
                     )
                     if not skip_codex_sky:
                         # Path 2: Own data unchanged; splice fresh shared master sections in ~0.05 ms (0 SQLite!)
@@ -1732,9 +1736,9 @@ class _PooledHTTPSUploader:
 
 
 def _load_pushed_hashes(state_path: Path, endpoint_host: str) -> dict[str, str]:
-    if not state_path.is_file():
-        return {}
     try:
+        if state_path.is_symlink() or state_path.parent.is_symlink() or not state_path.is_file():
+            return {}
         obj = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(obj, dict) and obj.get("host") == endpoint_host and isinstance(obj.get("hashes"), dict):
             return {str(k): str(v) for k, v in obj["hashes"].items()}
@@ -1744,16 +1748,48 @@ def _load_pushed_hashes(state_path: Path, endpoint_host: str) -> dict[str, str]:
 
 
 def _save_pushed_hashes(state_path: Path, endpoint_host: str, hashes: dict[str, str]) -> None:
+    tmp_path: str | None = None
     try:
+        if state_path.is_symlink() or state_path.parent.is_symlink():
+            return
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state_path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps({"host": endpoint_host, "hashes": hashes}, ensure_ascii=False),
-            encoding="utf-8",
+        if state_path.is_symlink() or state_path.parent.is_symlink():
+            return
+        payload = json.dumps({"host": endpoint_host, "hashes": hashes}, ensure_ascii=False).encode("utf-8")
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            dir=str(state_path.parent),
         )
-        os.replace(tmp, state_path)
+        fd_owned = True
+        try:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            f_obj = os.fdopen(fd, "wb")
+            fd_owned = False
+            with f_obj as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+        if state_path.is_symlink():
+            raise OSError("Refusing to overwrite symlink state path")
+        os.replace(tmp_path, state_path)
+        tmp_path = None
     except Exception:
-        pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _upload_single_key(

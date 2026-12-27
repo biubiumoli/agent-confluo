@@ -549,6 +549,145 @@ def extract_json_object_after_key(buf: bytes, key: bytes, *, from_end: bool = Tr
     return None
 
 
+def extract_oversized_top_level_type(
+    head: bytes,
+    tail: bytes,
+    allowed: frozenset[bytes] | None = None,
+) -> bytes:
+    """Extract the top-level JSON `"type"` string from truncated oversized-line head/tail buffers.
+
+    Tracks JSON string escapes and brace/bracket nesting depth so nested `"type"` fields
+    inside `message.content` blocks (e.g. `"type": "text"` / `"tool_use"`) never shadow
+    the outer record `"type"` even when JSON keys are alphabetically sorted or `"type"`
+    appears near the end of the line.
+    """
+    _WS = (32, 9, 10, 13)  # space, tab, LF, CR
+
+    def _scan_head(buf: bytes) -> bytes:
+        n = len(buf)
+        i = 0
+        while i < n and buf[i] in _WS:
+            i += 1
+        if i >= n or buf[i] != 123:  # '{'
+            return b""
+        depth = 0
+        while i < n:
+            b = buf[i]
+            if b == 34:  # '"'
+                j = i + 1
+                while j < n:
+                    c = buf[j]
+                    if c == 92:  # '\\'
+                        j += 2
+                        continue
+                    if c == 34:
+                        break
+                    j += 1
+                if j >= n:
+                    break
+                if depth == 1 and buf[i + 1 : j] == b"type":
+                    k = j + 1
+                    while k < n and buf[k] in _WS:
+                        k += 1
+                    if k < n and buf[k] == 58:  # ':'
+                        m = k + 1
+                        while m < n and buf[m] in _WS:
+                            m += 1
+                        if m < n and buf[m] == 34:
+                            q = m + 1
+                            while q < n:
+                                c = buf[q]
+                                if c == 92:
+                                    q += 2
+                                    continue
+                                if c == 34:
+                                    break
+                                q += 1
+                            if q < n:
+                                val = buf[m + 1 : q]
+                                if allowed is None or val in allowed:
+                                    return val
+                i = j + 1
+            elif b in (123, 91):  # '{', '['
+                depth += 1
+                i += 1
+            elif b in (125, 93):  # '}', ']'
+                depth -= 1
+                i += 1
+                if depth <= 0:
+                    break
+            else:
+                i += 1
+        return b""
+
+    def _find_open_quote(buf: bytes, close_idx: int) -> int:
+        j = close_idx - 1
+        while j >= 0:
+            if buf[j] == 34:
+                bs = 0
+                k = j - 1
+                while k >= 0 and buf[k] == 92:
+                    bs += 1
+                    k -= 1
+                if (bs & 1) == 0:
+                    return j
+            j -= 1
+        return -1
+
+    def _scan_tail(buf: bytes) -> bytes:
+        i = len(buf) - 1
+        while i >= 0 and buf[i] in _WS:
+            i -= 1
+        if i < 0 or buf[i] != 125:  # '}'
+            return b""
+        depth = 0
+        while i >= 0:
+            b = buf[i]
+            if b in (125, 93):  # '}', ']'
+                depth += 1
+                i -= 1
+            elif b in (123, 91):  # '{', '['
+                depth -= 1
+                i -= 1
+                if depth <= 0:
+                    break
+            elif b == 34:  # '"'
+                j = _find_open_quote(buf, i)
+                if j < 0:
+                    break
+                if depth == 1:
+                    val = buf[j + 1 : i]
+                    k = j - 1
+                    while k >= 0 and buf[k] in _WS:
+                        k -= 1
+                    if k >= 0 and buf[k] == 58:  # ':'
+                        m = k - 1
+                        while m >= 0 and buf[m] in _WS:
+                            m -= 1
+                        if m >= 0 and buf[m] == 34:
+                            ko = _find_open_quote(buf, m)
+                            if ko >= 0 and buf[ko + 1 : m] == b"type":
+                                p = ko - 1
+                                while p >= 0 and buf[p] in _WS:
+                                    p -= 1
+                                if p < 0 or buf[p] in (44, 123):  # ',' or '{'
+                                    if allowed is None or val in allowed:
+                                        return val
+                i = j - 1
+            else:
+                i -= 1
+        return b""
+
+    res = _scan_head(head)
+    if res:
+        return res
+    if tail:
+        res = _scan_tail(tail)
+        if res:
+            return res
+    return b""
+
+
 def is_safe_regular_file(path: Path, root: Path | None = None) -> bool:
     """Return True only if `path` is a non-symlink regular file contained within `root`."""
     try:

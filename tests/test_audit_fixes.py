@@ -846,7 +846,7 @@ assert.equal((await r.json()).error, "auth_verification_error");
     def test_11_schema_v19_upgrade_from_v18_and_atomic_migration_rollback(self) -> None:
         from agent_confluo.cache import SCHEMA_VERSION, _APP_ID
 
-        self.assertEqual(SCHEMA_VERSION, 19)
+        self.assertGreaterEqual(SCHEMA_VERSION, 19)
         now = time.time()
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -973,7 +973,7 @@ assert.equal((await r.json()).error, "auth_verification_error");
             store.sync()
             rcon = store._connect(readonly=True)
             try:
-                self.assertEqual(rcon.execute("PRAGMA user_version").fetchone()[0], 19)
+                self.assertEqual(rcon.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 rows = rcon.execute("SELECT session_id, cost_usd, dedup_key FROM calls ORDER BY ts ASC").fetchall()
             finally:
                 rcon.close()

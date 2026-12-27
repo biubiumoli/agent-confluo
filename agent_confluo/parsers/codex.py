@@ -572,6 +572,9 @@ def parse_codex_file(
         tc_calls: list[CallEvent] = list(resume_state["tc_calls"])
         seen_response_ids: set[str] = set(resume_state["seen_response_ids"])
         prev_tc_total = int(resume_state["prev_tc_total"])
+        prev_tc_in = int(resume_state.get("prev_tc_in", 0))
+        prev_tc_out = int(resume_state.get("prev_tc_out", 0))
+        tc_reset_armed = bool(resume_state.get("tc_reset_armed", False))
         latest_rate_limits: dict[str, Any] | None = resume_state["latest_rate_limits"]
         latest_rl_ts = float(resume_state["latest_rl_ts"])
         error_count = int(resume_state["error_count"])
@@ -610,6 +613,9 @@ def parse_codex_file(
         tc_calls = []
         seen_response_ids = set()
         prev_tc_total = 0
+        prev_tc_in = 0
+        prev_tc_out = 0
+        tc_reset_armed = False
 
         latest_rate_limits = None
         latest_rl_ts = 0.0
@@ -722,6 +728,11 @@ def parse_codex_file(
 
             if etype == "session_meta":
                 if seen_first_meta:
+                    # A subsequent session_meta indicates a resumed Codex process whose in-memory
+                    # cumulative token_count accumulator restarts from 0.
+                    tc_reset_armed = True
+                    if ts > 0:
+                        last_event_ts = ts
                     continue
                 seen_first_meta = True
                 # `payload["id"]` is THIS thread's UUID; `payload["session_id"]`
@@ -893,60 +904,87 @@ def parse_codex_file(
                     if isinstance(info, dict):
                         tot_u = info.get("total_token_usage") or {}
                         last_u = info.get("last_token_usage") or {}
-                        tot_val = safe_int(tot_u.get("total_tokens"))
-                        if tot_val > prev_tc_total and isinstance(last_u, dict):
-                            prev_tc_total = tot_val
+                        tot_in = safe_int(tot_u.get("input_tokens")) if isinstance(tot_u, dict) else 0
+                        tot_out = safe_int(tot_u.get("output_tokens")) if isinstance(tot_u, dict) else 0
+                        tot_val = safe_int(tot_u.get("total_tokens")) if isinstance(tot_u, dict) else 0
+                        if tot_val <= 0 and (tot_in > 0 or tot_out > 0):
+                            tot_val = tot_in + tot_out
+                        if tot_val > 0 and isinstance(last_u, dict):
                             in_tok = safe_int(last_u.get("input_tokens"))
-                            c_read = min(in_tok, safe_int(last_u.get("cached_input_tokens")))
-                            c_write = min(max(0, in_tok - c_read), safe_int(last_u.get("cache_write_input_tokens")))
                             out_tok = safe_int(last_u.get("output_tokens"))
-                            reas_tok = min(out_tok, safe_int(last_u.get("reasoning_output_tokens")))
-                            uncached = max(0, in_tok - c_read - c_write)
-                            if in_tok > 0 or out_tok > 0:
-                                tc_ts = ts if ts > 0 else st.st_mtime
-                                tc_gap = 0.0
-                                if tc_last_call_ts > 0 and tc_ts > tc_last_call_ts:
-                                    tc_gap = max(0.0, min(604800.0, tc_ts - tc_last_call_ts))
-                                mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
-                                if cur_service_tier in ("priority", "fast") and "fast" not in msub.lower():
-                                    msub = f"{msub} · fast" if msub and msub != "std" else "fast"
-                                tc_err_kind, tc_err_sum = classify_and_sanitize_error(
-                                    tc_pending_error_msg,
-                                    is_error=False,
-                                    is_retry=tc_pending_retry,
-                                    platform="Codex",
-                                )
-                                tc_calls.append(
-                                    CallEvent(
-                                        platform="Codex",
-                                        session_id=session_id,
-                                        call_id=f"{session_id}:tc:{tot_val}:{len(tc_calls) + 1}",
-                                        ts=tc_ts,
-                                        model_raw=cur_model,
-                                        model_display=mdisp,
-                                        model_sub=msub,
-                                        client="native",
-                                        uncached_input=uncached,
-                                        cache_read_tokens=c_read,
-                                        cache_write_tokens=c_write,
-                                        output_tokens=out_tok,
-                                        reasoning_tokens=reas_tok,
-                                        duration_sec=None,
-                                        gap_sec=round(tc_gap, 1),
-                                        cmd=tc_pending_cmd,
-                                        is_retry=tc_pending_retry,
-                                        is_compaction=tc_pending_compaction,
-                                        service_tier=cur_service_tier,
-                                        turn_index=len(tc_calls) + 1,
-                                        error_kind=tc_err_kind,
-                                        error_summary=tc_err_sum,
+                            last_tot = safe_int(last_u.get("total_tokens")) or (in_tok + out_tok)
+                            tc_ts = ts if ts > 0 else st.st_mtime
+                            is_monotonic_advance = tot_val > prev_tc_total
+                            is_explicit_reset = tc_reset_armed and (tot_val < prev_tc_total or (last_tot > 0 and tot_val == last_tot))
+                            is_implicit_reset = (
+                                prev_tc_total > 0
+                                and tot_val < prev_tc_total
+                                and last_tot > 0
+                                and (
+                                    tot_val == last_tot
+                                    or (
+                                        (
+                                            (prev_tc_in == 0 and prev_tc_out == 0)
+                                            or tot_in < prev_tc_in
+                                            or tot_out < prev_tc_out
+                                        )
+                                        and (tc_last_call_ts <= 0.0 or tc_ts >= tc_last_call_ts)
                                     )
                                 )
-                                tc_last_call_ts = tc_ts
-                                tc_pending_cmd = "exec"
-                                tc_pending_retry = False
-                                tc_pending_error_msg = ""
-                                tc_pending_compaction = False
+                            )
+                            if is_monotonic_advance or is_explicit_reset or is_implicit_reset:
+                                prev_tc_total = tot_val
+                                prev_tc_in = tot_in
+                                prev_tc_out = tot_out
+                                tc_reset_armed = False
+                                c_read = min(in_tok, safe_int(last_u.get("cached_input_tokens")))
+                                c_write = min(max(0, in_tok - c_read), safe_int(last_u.get("cache_write_input_tokens")))
+                                reas_tok = min(out_tok, safe_int(last_u.get("reasoning_output_tokens")))
+                                uncached = max(0, in_tok - c_read - c_write)
+                                if in_tok > 0 or out_tok > 0:
+                                    tc_gap = 0.0
+                                    if tc_last_call_ts > 0 and tc_ts > tc_last_call_ts:
+                                        tc_gap = max(0.0, min(604800.0, tc_ts - tc_last_call_ts))
+                                    mdisp, msub = format_model_label(cur_model, "Codex", cur_effort)
+                                    if cur_service_tier in ("priority", "fast") and "fast" not in msub.lower():
+                                        msub = f"{msub} · fast" if msub and msub != "std" else "fast"
+                                    tc_err_kind, tc_err_sum = classify_and_sanitize_error(
+                                        tc_pending_error_msg,
+                                        is_error=False,
+                                        is_retry=tc_pending_retry,
+                                        platform="Codex",
+                                    )
+                                    tc_calls.append(
+                                        CallEvent(
+                                            platform="Codex",
+                                            session_id=session_id,
+                                            call_id=f"{session_id}:tc:{tot_val}:{len(tc_calls) + 1}",
+                                            ts=tc_ts,
+                                            model_raw=cur_model,
+                                            model_display=mdisp,
+                                            model_sub=msub,
+                                            client="native",
+                                            uncached_input=uncached,
+                                            cache_read_tokens=c_read,
+                                            cache_write_tokens=c_write,
+                                            output_tokens=out_tok,
+                                            reasoning_tokens=reas_tok,
+                                            duration_sec=None,
+                                            gap_sec=round(tc_gap, 1),
+                                            cmd=tc_pending_cmd,
+                                            is_retry=tc_pending_retry,
+                                            is_compaction=tc_pending_compaction,
+                                            service_tier=cur_service_tier,
+                                            turn_index=len(tc_calls) + 1,
+                                            error_kind=tc_err_kind,
+                                            error_summary=tc_err_sum,
+                                        )
+                                    )
+                                    tc_last_call_ts = tc_ts
+                                    tc_pending_cmd = "exec"
+                                    tc_pending_retry = False
+                                    tc_pending_error_msg = ""
+                                    tc_pending_compaction = False
                 continue
 
             if etype == "token_usage_record":
@@ -1091,6 +1129,9 @@ def parse_codex_file(
                         "tc_calls": list(tc_calls),
                         "seen_response_ids": set(seen_response_ids),
                         "prev_tc_total": prev_tc_total,
+                        "prev_tc_in": prev_tc_in,
+                        "prev_tc_out": prev_tc_out,
+                        "tc_reset_armed": tc_reset_armed,
                         "latest_rate_limits": latest_rate_limits,
                         "latest_rl_ts": latest_rl_ts,
                         "error_count": error_count,

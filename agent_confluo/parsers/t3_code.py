@@ -15,6 +15,7 @@ import json
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -239,16 +240,17 @@ class T3LoadResult:
 
 
 _T3_CACHE_LOCK = threading.Lock()
-_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, bytes], ...], T3LoadResult] = OrderedDict()
+_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, int, int, bytes], ...], tuple[float, T3LoadResult]] = OrderedDict()
 _T3_MAP_CACHE_MAX = 8
+_T3_DEGRADED_RETRY_COOLDOWN_SEC = 30.0
 
 
 def t3_db_paths_signature(
     db_paths: list[Path] | None = None,
-) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, bytes], ...]]:
-    """Resolve safe T3 SQLite DB paths and compute a lightweight `(mtime_ns, size, wal, change_counter)` signature."""
+) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, int, int, bytes], ...]]:
+    """Resolve safe T3 SQLite DB paths and compute a lightweight `(db, wal, shm, change_counter)` signature."""
     paths = default_t3_db_paths() if db_paths is None else [p for p in db_paths if is_safe_regular_file(p)]
-    sig_parts: list[tuple[str, int, int, int, int, bytes]] = []
+    sig_parts: list[tuple[str, int, int, int, int, int, int, bytes]] = []
     valid_paths: list[Path] = []
     for db_path in paths:
         try:
@@ -264,6 +266,15 @@ def t3_db_paths_signature(
             wal_size = wst.st_size
         except OSError:
             pass
+        shm_path = db_path.with_name(f"{db_path.name}-shm")
+        shm_mtime = 0
+        shm_size = 0
+        try:
+            sst = shm_path.stat()
+            shm_mtime = sst.st_mtime_ns
+            shm_size = sst.st_size
+        except OSError:
+            pass
         valid_paths.append(db_path)
         sig_parts.append(
             (
@@ -272,6 +283,8 @@ def t3_db_paths_signature(
                 st.st_size,
                 wal_mtime,
                 wal_size,
+                shm_mtime,
+                shm_size,
                 sqlite_header_change_counter(db_path),
             )
         )
@@ -281,27 +294,30 @@ def t3_db_paths_signature(
 def load_t3_session_state(db_paths: list[Path] | None = None) -> T3LoadResult:
     """Load T3 Code session mappings with explicit `(db_present, opened_ok, authoritative)` state.
 
-    Performs a 2-pass read over isolated/zero-copy read-only SQLite snapshots (mtime/size cached
-    only for clean authoritative reads):
-      1. Collects `thread_id -> title` from thread tables (e.g. `orchestration_v2_projection_threads`).
-      2. Extracts provider session IDs from direct columns AND JSON cursor/payload columns
-         (e.g. `orchestration_v2_projection_provider_sessions`, `resume_cursor_json`), joining
-         thread titles via `thread_id` so normalized v2 schemas preserve both attribution and titles.
+    Performs a 2-pass read over isolated/zero-copy read-only SQLite snapshots:
+      - Clean authoritative reads are cached indefinitely while `(db, wal, shm, change_counter)` matches.
+      - Degraded / failed reads are cached under the same stat signature for a bounded retry cooldown
+        (`_T3_DEGRADED_RETRY_COOLDOWN_SEC`), preserving `authoritative=False` anti-overwrite semantics
+        while avoiding repeated full-DB scans on unchanged oversized orphan WAL files.
     """
     paths, sig = t3_db_paths_signature(db_paths)
     if not paths:
         return T3LoadResult(db_present=False, opened_ok=False, authoritative=True, mapping={})
 
+    now_mono = time.monotonic()
     with _T3_CACHE_LOCK:
-        cached = _T3_MAP_CACHE.get(sig)
-        if cached is not None:
-            _T3_MAP_CACHE.move_to_end(sig)
-            return T3LoadResult(
-                db_present=cached.db_present,
-                opened_ok=cached.opened_ok,
-                authoritative=cached.authoritative,
-                mapping=dict(cached.mapping),
-            )
+        entry = _T3_MAP_CACHE.get(sig)
+        if entry is not None:
+            cached_at, cached = entry
+            if cached.authoritative or (now_mono - cached_at) < _T3_DEGRADED_RETRY_COOLDOWN_SEC:
+                _T3_MAP_CACHE.move_to_end(sig)
+                return T3LoadResult(
+                    db_present=cached.db_present,
+                    opened_ok=cached.opened_ok,
+                    authoritative=cached.authoritative,
+                    mapping=dict(cached.mapping),
+                )
+            _T3_MAP_CACHE.pop(sig, None)
 
     mapping: dict[str, str] = {}
     opened_any = False
@@ -470,17 +486,19 @@ def load_t3_session_state(db_paths: list[Path] | None = None) -> T3LoadResult:
         authoritative=bool(opened_any and all_authoritative),
         mapping=mapping,
     )
-    if result.opened_ok and result.authoritative:
-        with _T3_CACHE_LOCK:
-            _T3_MAP_CACHE[sig] = T3LoadResult(
-                db_present=True,
-                opened_ok=True,
-                authoritative=True,
+    with _T3_CACHE_LOCK:
+        _T3_MAP_CACHE[sig] = (
+            time.monotonic(),
+            T3LoadResult(
+                db_present=result.db_present,
+                opened_ok=result.opened_ok,
+                authoritative=result.authoritative,
                 mapping=dict(mapping),
-            )
-            _T3_MAP_CACHE.move_to_end(sig)
-            while len(_T3_MAP_CACHE) > _T3_MAP_CACHE_MAX:
-                _T3_MAP_CACHE.popitem(last=False)
+            ),
+        )
+        _T3_MAP_CACHE.move_to_end(sig)
+        while len(_T3_MAP_CACHE) > _T3_MAP_CACHE_MAX:
+            _T3_MAP_CACHE.popitem(last=False)
     return result
 
 
