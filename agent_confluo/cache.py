@@ -1413,7 +1413,7 @@ class TelemetryStore:
                         next_otel_unscoped = False
                     else:
                         if claude_discovered:
-                            claude_otel_loaded = load_claude_otel_timings(self.claude_otel_path)
+                            claude_otel_loaded = load_claude_otel_timings(self.claude_otel_path, bypass_cache=True)
                         prev_off = (
                             self._claude_otel_offset
                             if (was_synced and not db_reloaded_this_sync)
@@ -1522,7 +1522,7 @@ class TelemetryStore:
                     unscoped_pi_ts: list[float] = []
                     need_pi_native_fallback = False
                     if pi_sc_size > 0 and pi_discovered:
-                        pi_sidecars_loaded = load_pi_sidecar_timings(self.pi_root)
+                        pi_sidecars_loaded = load_pi_sidecar_timings(self.pi_root, bypass_cache=True)
                     # Handle deleted Pi sidecars
                     for sp, pinfo in prev_pi_files.items():
                         if sp not in cur_pi_files:
@@ -2037,6 +2037,14 @@ class TelemetryStore:
                     if stale_bridge_sids:
                         _ensure_write_tx()
                     for stale_sid in stale_bridge_sids:
+                        row_min_b = con.execute(
+                            "SELECT MIN(ts) FROM calls WHERE platform = 'Codex' AND session_id = ? AND file_path LIKE 'codex-bridge:%'",
+                            (stale_sid,),
+                        ).fetchone()
+                        if row_min_b is not None and row_min_b[0] is not None:
+                            b_ts_v = float(row_min_b[0])
+                            if min_mutated_ts is None or b_ts_v < min_mutated_ts:
+                                min_mutated_ts = b_ts_v
                         c1 = con.execute(
                             "DELETE FROM calls WHERE platform = 'Codex' AND session_id = ? AND file_path LIKE 'codex-bridge:%'",
                             (stale_sid,),
@@ -2052,41 +2060,46 @@ class TelemetryStore:
                 bridge_clean_set: dict[str, tuple[int, int, int]] = {}
                 bridge_clean_del: set[str] = set()
                 if parsed_bridge_files:
-                    for bkind, vpath, bm, bs, bino, bres in parsed_bridge_files:
-                        _ensure_write_tx()
-                        old_bridge_sids = [
-                            (str(r[0]), str(r[1]))
-                            for r in con.execute(
-                                "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
-                                (bres.file_path,),
-                            ).fetchall()
-                        ]
-                        con.execute("SAVEPOINT sp_bridge")
-                        try:
-                            bridge_data_changed = self._upsert_file_result(con, bres)
-                        except Exception:
-                            con.execute("ROLLBACK TO SAVEPOINT sp_bridge")
-                            con.execute("RELEASE SAVEPOINT sp_bridge")
-                            continue
-                        else:
-                            con.execute("RELEASE SAVEPOINT sp_bridge")
-                        if bkind == "agy_transcript" and not bres.calls and bres.session is None and not bres.extra_sessions:
-                            bridge_clean_set[vpath] = (bino, bm, bs)
-                            bridge_clean_del.discard(vpath)
-                        else:
-                            bridge_clean_del.add(vpath)
-                            bridge_clean_set.pop(vpath, None)
-                        parsed_count += 1
-                        if bridge_data_changed:
-                            changed_platforms.add("Codex")
-                            changed_dims.add(("Codex", "*", "*"))
-                            touched_turn_keys.update(old_bridge_sids)
-                            if bres.session is not None:
-                                touched_turn_keys.add((bres.session.platform, bres.session.session_id))
-                            for xs in bres.extra_sessions:
-                                touched_turn_keys.add((xs.platform, xs.session_id))
-                            for c in bres.calls:
-                                touched_turn_keys.add((c.platform, c.session_id))
+                    self._pending_min_mutated_ts = min_mutated_ts
+                    try:
+                        for bkind, vpath, bm, bs, bino, bres in parsed_bridge_files:
+                            _ensure_write_tx()
+                            old_bridge_sids = [
+                                (str(r[0]), str(r[1]))
+                                for r in con.execute(
+                                    "SELECT DISTINCT platform, session_id FROM calls WHERE file_path = ?",
+                                    (bres.file_path,),
+                                ).fetchall()
+                            ]
+                            con.execute("SAVEPOINT sp_bridge")
+                            try:
+                                bridge_data_changed = self._upsert_file_result(con, bres)
+                            except Exception:
+                                con.execute("ROLLBACK TO SAVEPOINT sp_bridge")
+                                con.execute("RELEASE SAVEPOINT sp_bridge")
+                                continue
+                            else:
+                                con.execute("RELEASE SAVEPOINT sp_bridge")
+                            if bkind == "agy_transcript" and not bres.calls and bres.session is None and not bres.extra_sessions:
+                                bridge_clean_set[vpath] = (bino, bm, bs)
+                                bridge_clean_del.discard(vpath)
+                            else:
+                                bridge_clean_del.add(vpath)
+                                bridge_clean_set.pop(vpath, None)
+                            parsed_count += 1
+                            if bridge_data_changed:
+                                changed_platforms.add("Codex")
+                                changed_dims.add(("Codex", "*", "*"))
+                                touched_turn_keys.update(old_bridge_sids)
+                                if bres.session is not None:
+                                    touched_turn_keys.add((bres.session.platform, bres.session.session_id))
+                                for xs in bres.extra_sessions:
+                                    touched_turn_keys.add((xs.platform, xs.session_id))
+                                for c in bres.calls:
+                                    touched_turn_keys.add((c.platform, c.session_id))
+                    finally:
+                        min_mutated_ts = self._pending_min_mutated_ts
+                        self._pending_min_mutated_ts = None
 
                 meta_updated = bridge_pruned
                 attr_mutated_files: set[str] = set()

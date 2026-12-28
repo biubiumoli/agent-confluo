@@ -5936,6 +5936,10 @@ function _targetQuotaRev() {
   return ST.observedQuotaRev !== null ? ST.observedQuotaRev : ST.appliedQuotaRev;
 }
 
+function _targetAuxRev() {
+  return ST.observedAuxRev !== null ? ST.observedAuxRev : ST.appliedAuxRev;
+}
+
 function _targetCloudSyncedAt() {
   return ST.observedCloudSyncedAt || ST.appliedCloudSyncedAt || 0;
 }
@@ -6315,12 +6319,14 @@ function _putSnapMemCache(scopeKey, data, etag = null, metaFallback = null) {
   const nowMs = Date.now();
   const rev = _normRev(data?.meta?.revision ?? data?.meta?.cloud?.revision ?? metaFallback?.revision) ?? _extractSnapRev(data);
   const quotaRev = _normQuotaRev(data?.meta?.quotaRev ?? data?.meta?.cloud?.quotaRev ?? metaFallback?.quotaRev) ?? _extractSnapQuotaRev(data);
+  const auxRev = _normRev(data?.meta?.auxRev ?? metaFallback?.auxRev) ?? _targetAuxRev();
   const cloudSyncedAt = _normSyncedAt(data?.meta?.cloud?.syncedAt ?? metaFallback?.syncedAt) || _targetCloudSyncedAt();
   _snapMemCache.set(scopeKey, {
     data,
     etag: etag || prev?.etag || null,
     rev,
     quotaRev,
+    auxRev,
     cloudSyncedAt,
     slot: _snapSlotBucket(rng, nowMs),
     savedAt: nowMs
@@ -6395,6 +6401,7 @@ function _isSnapEntryFresh(entry, rng) {
   if (ST.serverMode === 'demo') return true;
   const targetRev = _targetRev();
   const targetQRev = _targetQuotaRev();
+  const targetAuxRev = _targetAuxRev();
   const targetSync = _targetCloudSyncedAt();
   if (ST.isCloud) {
     return _normRev(entry.rev) === targetRev
@@ -6404,6 +6411,7 @@ function _isSnapEntryFresh(entry, rng) {
   const ttlMs = (rng === '1h' || rng === 'today') ? 30000 : 60000;
   return _normRev(entry.rev) === targetRev
     && entry.quotaRev === targetQRev
+    && (targetAuxRev === null || _normRev(entry.auxRev) === targetAuxRev)
     && entry.slot === _snapSlotBucket(rng)
     && (Date.now() - entry.savedAt) < ttlMs;
 }
@@ -6456,6 +6464,7 @@ function _prefetchLocalRangeSlice(rng, pf, client, mod, modPf, gen) {
         existing.etag = resp.headers?.get?.('etag') || existing.etag;
         existing.rev = _targetRev() ?? _normRev(existing.rev);
         existing.quotaRev = _targetQuotaRev() ?? existing.quotaRev;
+        existing.auxRev = _targetAuxRev() ?? _normRev(existing.auxRev);
         existing.slot = _snapSlotBucket(rng, nowMs);
         existing.savedAt = nowMs;
         return true;
@@ -7152,6 +7161,7 @@ async function fetchSnapshot(opts = {}) {
       existingEntry.etag = resp.headers?.get?.('etag') || existingEntry.etag;
       existingEntry.rev = _targetRev() ?? _normRev(existingEntry.rev);
       existingEntry.quotaRev = _targetQuotaRev() ?? existingEntry.quotaRev;
+      existingEntry.auxRev = _targetAuxRev() ?? _normRev(existingEntry.auxRev);
       existingEntry.slot = _snapSlotBucket(ST.rng, nowMs);
       existingEntry.savedAt = nowMs;
       _lastFullRenderMs = nowMs;
@@ -7167,11 +7177,15 @@ async function fetchSnapshot(opts = {}) {
       } else {
         if (existingEntry.rev !== null) { ST.appliedRev = existingEntry.rev; ST.lastRev = existingEntry.rev; }
         if (existingEntry.quotaRev !== null) { ST.appliedQuotaRev = existingEntry.quotaRev; ST.lastQuotaRev = existingEntry.quotaRev; }
-        if (ST.observedRev === null || ST.appliedRev === ST.observedRev) {
-          if (ST.observedQuotaRev === null || ST.appliedQuotaRev === ST.observedQuotaRev) {
-            ST.pendingRefresh = false;
-            ST.pendingQuotaChanged = false;
-          }
+        if (ST.observedAuxRev !== null) { ST.appliedAuxRev = ST.observedAuxRev; }
+        else if (existingEntry.auxRev !== null) { ST.appliedAuxRev = existingEntry.auxRev; }
+        if (
+          (ST.observedRev === null || ST.appliedRev === ST.observedRev) &&
+          (ST.observedQuotaRev === null || ST.appliedQuotaRev === ST.observedQuotaRev) &&
+          (ST.observedAuxRev === null || ST.appliedAuxRev === ST.observedAuxRev)
+        ) {
+          ST.pendingRefresh = false;
+          ST.pendingQuotaChanged = false;
         }
         _clearScopeNotice();
         _commitCurrentScope();
@@ -7236,7 +7250,7 @@ async function fetchSnapshot(opts = {}) {
       existingEntry &&
       existingEntry.data &&
       ((respEtag && existingEntry.etag && respEtag === existingEntry.etag) ||
-       (nextRev !== null && _normRev(existingEntry.rev) === nextRev && existingEntry.quotaRev === nextQuotaRev && existingEntry.slot === nextSlot && existingEntry.data?.meta?.rng === data?.meta?.rng))
+       (nextRev !== null && _normRev(existingEntry.rev) === nextRev && existingEntry.quotaRev === nextQuotaRev && (_targetAuxRev() === null || _normRev(existingEntry.auxRev) === _targetAuxRev()) && existingEntry.slot === nextSlot && existingEntry.data?.meta?.rng === data?.meta?.rng))
     );
     _putSnapMemCache(scopeKey, data, respEtag);
     if (isSameAsRendered) {
@@ -7253,7 +7267,14 @@ async function fetchSnapshot(opts = {}) {
         ST.lastQuotaRev = nextQuotaRev;
         if (ST.observedQuotaRev === null || !ST.pendingRefresh) ST.observedQuotaRev = nextQuotaRev;
       }
-      if ((ST.observedRev === null || ST.appliedRev === ST.observedRev) && (ST.observedQuotaRev === null || ST.appliedQuotaRev === ST.observedQuotaRev)) {
+      if (ST.observedAuxRev !== null) {
+        ST.appliedAuxRev = ST.observedAuxRev;
+      }
+      if (
+        (ST.observedRev === null || ST.appliedRev === ST.observedRev) &&
+        (ST.observedQuotaRev === null || ST.appliedQuotaRev === ST.observedQuotaRev) &&
+        (ST.observedAuxRev === null || ST.appliedAuxRev === ST.observedAuxRev)
+      ) {
         ST.pendingRefresh = false;
         ST.pendingQuotaChanged = false;
       }
@@ -8902,10 +8923,15 @@ async function openArchiveModal() {
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
   };
 
-  const loadMonth = async () => {
-    if (!aState.month) return;
-    if (ST.isCloud && _archCache.byMonth[aState.month]) {
-      aState.monthData = _archCache.byMonth[aState.month];
+  let _archReqSeq = 0;
+
+  const loadMonth = async (targetMonth = aState.month) => {
+    const reqMonth = targetMonth;
+    if (!reqMonth) return;
+    const reqSeq = ++_archReqSeq;
+    if (ST.isCloud && _archCache.byMonth[reqMonth]) {
+      if (!isStillActive() || reqSeq !== _archReqSeq) return;
+      aState.monthData = _archCache.byMonth[reqMonth];
       aState.loading = false;
       aState.error = '';
       renderArchiveBody();
@@ -8916,18 +8942,18 @@ async function openArchiveModal() {
     renderArchiveBody();
     try {
       const qs = ST.isCloud
-        ? new URLSearchParams({ month: aState.month })
-        : new URLSearchParams({ month: aState.month, pf: aState.pf, q: aState.q, page: String(aState.page), page_size: String(aState.pageSize) });
+        ? new URLSearchParams({ month: reqMonth })
+        : new URLSearchParams({ month: reqMonth, pf: aState.pf, q: aState.q, page: String(aState.page), page_size: String(aState.pageSize) });
       const resp = await fetch(`/api/sessions/archive?${qs.toString()}`, { cache: 'no-cache' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      if (!isStillActive()) return;
-      if (ST.isCloud) _archCache.byMonth[aState.month] = data;
+      if (ST.isCloud) _archCache.byMonth[reqMonth] = data;
+      if (!isStillActive() || reqSeq !== _archReqSeq) return;
       aState.monthData = data;
       aState.loading = false;
       renderArchiveBody();
     } catch (err) {
-      if (!isStillActive()) return;
+      if (!isStillActive() || reqSeq !== _archReqSeq) return;
       aState.loading = false;
       aState.error = L(`归档加载失败 (${err?.message || 'error'})`, `Failed to load archive (${err?.message || 'error'})`);
       renderArchiveBody();
@@ -11590,10 +11616,11 @@ function renderSessionsOnly() {
     return;
   }
   hideAllFixedTips();
-  const { sessDispMap, sessFullMap, sessGapMap } = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: false });
+  const maps = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: false });
+  _lastSessMaps = maps;
   if (LAST_CTX) {
-    LAST_CTX.sessFullMap = sessFullMap;
-    LAST_CTX.sessGapMap = sessGapMap;
+    LAST_CTX.sessFullMap = maps.sessFullMap;
+    LAST_CTX.sessGapMap = maps.sessGapMap;
   }
   const sfSlot = document.getElementById('sess-foot-slot');
   if (sfSlot) {
@@ -13659,6 +13686,11 @@ async function pollVersionHeartbeat() {
     }
     if (ST.appliedAuxRev === null && vAuxRev !== null) {
       ST.appliedAuxRev = vAuxRev;
+      for (const entry of _snapMemCache.values()) {
+        if (entry && _normRev(entry.auxRev) === null) {
+          entry.auxRev = vAuxRev;
+        }
+      }
     }
     if (v.cloud && ST.appliedCloudSyncedAt === 0 && vSyncedAt > 0) {
       ST.appliedCloudSyncedAt = vSyncedAt;
@@ -13677,6 +13709,13 @@ async function pollVersionHeartbeat() {
     const curUnavailable = _isScopeUnavailableForCurRev(curScopeKey);
     if ((changed || ST.pendingRefresh) && !curUnavailable) {
       ST.pendingRefresh = true;
+      if (!ST.isCloud && auxChanged && _snapMemCache.size > 0) {
+        for (const [ck, entry] of _snapMemCache.entries()) {
+          if (!entry || _normRev(entry.auxRev) !== vAuxRev) {
+            if (ck !== curScopeKey) _snapMemCache.delete(ck);
+          }
+        }
+      }
       if (ST.isCloud) {
         if (changed && _snapMemCache.size > 0) {
           const hasStale = Array.from(_snapMemCache.values()).some(e =>
@@ -13772,6 +13811,7 @@ function restoreBootSnapshot() {
       etag: null,
       rev: ST.appliedRev,
       quotaRev: ST.appliedQuotaRev,
+      auxRev: ST.appliedAuxRev,
       cloudSyncedAt: ST.appliedCloudSyncedAt || 0,
       slot: _snapSlotBucket(ST.rng, bootSavedAt),
       savedAt: bootSavedAt

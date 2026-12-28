@@ -813,6 +813,105 @@ console.log('FRONTEND_BG_LRU_OK');
             self.assertEqual(res_fast["gapBins"], legacy_gap)
             self.assertEqual(SCHEMA_VERSION, 20, "Wave B must NOT bump SCHEMA_VERSION")
 
+    # ------------------------------------------------------------------
+    # Wave B Final Polish: 6 regressions (e3e936f1, ad77ddf5, 2cfe289f,
+    #                      91cdf5d9, 87b4c104, de445dad)
+    # ------------------------------------------------------------------
+    def test_14_wave_b_polish_regressions(self) -> None:
+        now = time.time()
+        html = (Path(__file__).resolve().parent.parent / "agent_confluo" / "web" / "index.html").read_text(encoding="utf-8")
+
+        # 1. e3e936f1: auxRev tracked in _snapMemCache, _isSnapEntryFresh, 304 branch & heartbeat
+        self.assertIn("function _targetAuxRev()", html)
+        self.assertIn("existingEntry.auxRev = _targetAuxRev() ?? _normRev(existingEntry.auxRev);", html)
+        self.assertIn("if (ST.observedAuxRev !== null) { ST.appliedAuxRev = ST.observedAuxRev; }", html)
+        self.assertIn("(targetAuxRev === null || _normRev(entry.auxRev) === targetAuxRev)", html)
+
+        # 4. 91cdf5d9: archive modal monotonic _archReqSeq & captured reqMonth caching
+        self.assertIn("let _archReqSeq = 0;", html)
+        self.assertIn("const reqMonth = targetMonth;", html)
+        self.assertIn("if (ST.isCloud) _archCache.byMonth[reqMonth] = data;", html)
+        self.assertIn("if (!isStillActive() || reqSeq !== _archReqSeq) return;", html)
+
+        # 5. 87b4c104: renderSessionsOnly updates _lastSessMaps
+        m_rso = re.search(r"function renderSessionsOnly\(\)\s*\{(.*?)\n\}", html, re.S)
+        self.assertIsNotNone(m_rso)
+        self.assertIn("_lastSessMaps = maps;", m_rso.group(1))
+
+        # 2. ad77ddf5: ConfluoContext shares _MOD_FIT_CACHE_LOCK & evicts real scope/fallback30d keys by platform
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TelemetryStore(
+                cache_dir=root / "cache",
+                agy_root=root / "na", codex_root=root / "codex", claude_root=root / "claude", pi_root=root / "np",
+                t3_db_paths=[],
+            )
+            ctx = ConfluoContext(store=store, demo=False)
+            self.assertIs(ctx._snap_fit_lock, agg_mod._MOD_FIT_CACHE_LOCK)
+            fit_c = ctx._get_snap_fit_cache()
+            k_cdx_sc = ("scope", 0, 0, 0, "7d", 10, "all", "Codex", "GPT-6.2 Astra")
+            k_cdx_fb = ("fallback30d", 0, 0, 0, "all", "Codex", "GPT-6.2 Astra", 10)
+            k_cl_sc = ("scope", 0, 0, 0, "7d", 10, "all", "Claude Code", "Claude Opus 4.6")
+            k_cl_fb = ("fallback30d", 0, 0, 0, "all", "Claude Code", "Claude Opus 4.6", 10)
+            with agg_mod._MOD_FIT_CACHE_LOCK:
+                fit_c[k_cdx_sc] = {"otps": 90.0}
+                fit_c[k_cdx_fb] = ([], [], {"otps": 90.0})
+                fit_c[k_cl_sc] = {"otps": 60.0}
+                fit_c[k_cl_fb] = ([], [], {"otps": 60.0})
+            store.platform_revisions["Codex"] += 1
+            fit_after = ctx._get_snap_fit_cache()
+            self.assertNotIn(k_cdx_sc, fit_after)
+            self.assertNotIn(k_cdx_fb, fit_after)
+            self.assertIn(k_cl_sc, fit_after)
+            self.assertIn(k_cl_fb, fit_after)
+
+            # 6. de445dad: historical codex-bridge ledger write advances _archive_hist_epoch & updates list_archive_months
+            store.sync()
+            ep_before = store._archive_hist_epoch
+            hist_ts = datetime(2025, 3, 10, 12, 0, tzinfo=timezone.utc).timestamp()
+            (root / "codex").mkdir(parents=True, exist_ok=True)
+            (root / "codex" / "antigravity_bridge_usage.jsonl").write_text(
+                json.dumps(
+                    {
+                        "timestamp": _iso(hist_ts),
+                        "thread_id": "11111111-2222-3333-4444-555555555555",
+                        "model": "gpt-6.2-astra",
+                        "usage": {
+                            "input_tokens": 5000,
+                            "cached_input_tokens": 2000,
+                            "output_tokens": 300,
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            store.sync()
+            self.assertGreater(store._archive_hist_epoch, ep_before, "Historical codex-bridge upsert must advance _archive_hist_epoch")
+            months = agg_mod.list_archive_months(store)
+            self.assertTrue(any(m["month"] == "2025-03" for m in months))
+            store.close()
+
+        # 3. 2cfe289f: _pack_turns_into_buckets avoids per-item gzip.compress on small sessions & batches spillover
+        import gzip as _gz
+
+        cs_mod._PRECOMPRESSED_GZ_CACHE.clear()
+        small_entries = [
+            (f"turn:Codex|sm-{i:03d}", (f'{{"ok":true,"sid":"sm-{i:03d}","p":"' + chr(65 + i % 26) * 800 + '"}').encode(), f"h-{i:03d}")
+            for i in range(40)
+        ]
+        with mock.patch("agent_confluo.cloud_sync.gzip.compress", wraps=_gz.compress) as m_gz:
+            kept, packs, _ = cs_mod._pack_turns_into_buckets(
+                small_entries,
+                bucket_max_raw=9000,
+                bucket_max_gz=9000,
+                max_buckets=4,
+            )
+        self.assertGreater(len(kept), 25)
+        self.assertIn("pack:turns", packs)
+        # 40 small entries across 4 buckets must NOT trigger 40+ per-entry gzip.compress calls!
+        self.assertLessEqual(m_gz.call_count, 10, f"Too many gzip.compress calls ({m_gz.call_count}) during sharded turn packing")
+
 
 if __name__ == "__main__":
     unittest.main()

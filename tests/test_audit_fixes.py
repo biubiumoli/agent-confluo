@@ -418,8 +418,9 @@ class TestStitchAuditFixes(unittest.TestCase):
 
         now = time.time()
         with tempfile.TemporaryDirectory() as td:
-            # Include ?, #, % in directory name to verify RFC-3986 URI safety
-            sky_root = Path(td) / "sky#1?v=2%20test"
+            # Include special URI chars (Windows NTFS forbids '?') to verify RFC-3986 URI safety
+            sky_dir_name = "sky#1%20test" if os.name == "nt" else "sky#1?v=2%20test"
+            sky_root = Path(td) / sky_dir_name
             task_dir = sky_root / "Tasks" / "thread-1"
             act_dir = sky_root / "LocalInputStatistics"
             task_dir.mkdir(parents=True)

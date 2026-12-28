@@ -1014,15 +1014,16 @@ console.log("WORKER_JWT_401_OK");
                 self.assertEqual(r1.mapping, r2.mapping)
                 self.assertEqual(open_calls, 1, "Unchanged degraded T3 WAL must hit cooldown cache (0 extra DB opens)")
 
-                # Changing -shm immediately invalidates the cache without waiting for cooldown!
+                # Cooldown expiry triggers retry even with unchanged orphan-WAL files
+                with mock.patch.object(t3_mod, "_T3_DEGRADED_RETRY_COOLDOWN_SEC", -1.0):
+                    r_retry = t3_mod.load_t3_session_state([t3_db])
+                self.assertFalse(r_retry.authoritative)
+                self.assertEqual(open_calls, 2, "Expired cooldown must retry degraded read")
+
+                # Changing -shm immediately invalidates the degraded cache without waiting for cooldown!
                 shm_p.write_bytes(b"\x00" * 32768)
                 t3_mod.load_t3_session_state([t3_db])
-                self.assertEqual(open_calls, 2, "-shm change must invalidate degraded T3 cache immediately")
-
-                # Cooldown expiry triggers retry even with unchanged files
-                with mock.patch.object(t3_mod, "_T3_DEGRADED_RETRY_COOLDOWN_SEC", 0.0):
-                    t3_mod.load_t3_session_state([t3_db])
-                self.assertEqual(open_calls, 3)
+                self.assertEqual(open_calls, 3, "-shm change must invalidate degraded T3 cache immediately")
 
             # Part B: Selective _tail_parse_cache invalidation in TelemetryStore.sync()
             cdx_dir = root / "codex" / "sessions" / "2026" / "12" / "20"

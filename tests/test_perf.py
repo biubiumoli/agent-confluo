@@ -1501,20 +1501,24 @@ assert.equal((await r.json()).error, "scope_unavailable");
             self.assertEqual(snapshot_cache_slot("1d", base_600), snapshot_cache_slot("1d", base_600 + 599.9))
             self.assertEqual(snapshot_cache_slot("1d", base_600) + 1, snapshot_cache_slot("1d", base_600 + 600.0))
 
-            ny = ZoneInfo("America/New_York")
-            dst_now_dt = datetime(2026, 11, 1, 23, 55, 0, tzinfo=ny)  # Fall-back 25-hour day in America/New_York
-            dst_now_ts = dst_now_dt.timestamp()
-            with (
-                mock.patch("agent_confluo.aggregator._local_dt", side_effect=lambda ts: datetime.fromtimestamp(ts, tz=ny)),
-                mock.patch("agent_confluo.aggregator._local_midnight", side_effect=lambda d: datetime(d.year, d.month, d.day, tzinfo=ny)),
-            ):
-                s_ts, e_ts, starts, labels = _build_time_grid("today", dst_now_ts)
-                self.assertEqual(e_ts - s_ts, 25 * 3600.0)
-                self.assertEqual(len(starts), 150)
-                self.assertGreater(len(labels), 144)
-                snap_dst = build_live_snapshot(store, rng="today", now_ts=dst_now_ts)
-                self.assertEqual(len(snap_dst["series"]["labels"]), 150)
-                self.assertIn("150", snap_dst["series"]["unitNote"])
+            try:
+                ny = ZoneInfo("America/New_York")
+            except Exception:
+                ny = None
+            if ny is not None:
+                dst_now_dt = datetime(2026, 11, 1, 23, 55, 0, tzinfo=ny)  # Fall-back 25-hour day in America/New_York
+                dst_now_ts = dst_now_dt.timestamp()
+                with (
+                    mock.patch("agent_confluo.aggregator._local_dt", side_effect=lambda ts: datetime.fromtimestamp(ts, tz=ny)),
+                    mock.patch("agent_confluo.aggregator._local_midnight", side_effect=lambda d: datetime(d.year, d.month, d.day, tzinfo=ny)),
+                ):
+                    s_ts, e_ts, starts, labels = _build_time_grid("today", dst_now_ts)
+                    self.assertEqual(e_ts - s_ts, 25 * 3600.0)
+                    self.assertEqual(len(starts), 150)
+                    self.assertGreater(len(labels), 144)
+                    snap_dst = build_live_snapshot(store, rng="today", now_ts=dst_now_ts)
+                    self.assertEqual(len(snap_dst["series"]["labels"]), 150)
+                    self.assertIn("150", snap_dst["series"]["unitNote"])
 
     # ------------------------------------------------------------------
     # Category 3a: Outer BEGIN IMMEDIATE atomicity, multi-instance DB

@@ -218,7 +218,7 @@ def append_claude_otlp_records(out_path: Path, records: list[dict[str, Any]]) ->
     return len(records)
 
 
-def load_claude_otel_timings(path: Path) -> dict[str, Any]:
+def load_claude_otel_timings(path: Path, *, bypass_cache: bool = False) -> dict[str, Any]:
     """Load local Claude Code OTLP timing records indexed by `request_id` and `session_id` (stat-cached)."""
     if not is_safe_regular_file(path, root=path.parent):
         return {"by_req": {}, "by_sess": {}}
@@ -227,14 +227,15 @@ def load_claude_otel_timings(path: Path) -> dict[str, Any]:
         cache_key = (str(path.resolve()), st.st_mtime_ns, st.st_size, int(st.st_ino), int(st.st_ctime_ns))
     except OSError:
         return {"by_req": {}, "by_sess": {}}
-    with _OTEL_CACHE_LOCK:
-        cached = _OTEL_CACHE.get(cache_key)
-        if cached is not None:
-            _OTEL_CACHE.move_to_end(cache_key)
-            return {
-                "by_req": dict(cached["by_req"]),
-                "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
-            }
+    if not bypass_cache:
+        with _OTEL_CACHE_LOCK:
+            cached = _OTEL_CACHE.get(cache_key)
+            if cached is not None:
+                _OTEL_CACHE.move_to_end(cache_key)
+                return {
+                    "by_req": dict(cached["by_req"]),
+                    "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
+                }
 
     by_req: dict[str, dict[str, Any]] = {}
     by_sess: dict[str, list[dict[str, Any]]] = {}

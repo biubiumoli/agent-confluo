@@ -590,9 +590,13 @@ def _pack_turns_into_buckets(
 
     def _can_fit_single(entry: tuple[str, bytes, str]) -> bool:
         k, pl, _ = entry
-        if len(pl) + len(k.encode("utf-8")) + 24 > bucket_max_raw:
-            if _estimate_pack_raw_bytes({k: pl}) > bucket_max_raw:
-                return False
+        est_raw = len(pl) + len(k.encode("utf-8")) + 64
+        # Fast path: an entry whose uncompressed size is already <= both raw and gzip caps
+        # is guaranteed to fit without calling gzip.compress or polluting `_PRECOMPRESSED_GZ_CACHE`.
+        if est_raw <= bucket_max_raw and est_raw <= bucket_max_gz:
+            return True
+        if est_raw > bucket_max_raw and _estimate_pack_raw_bytes({k: pl}) > bucket_max_raw:
+            return False
         blob_s = pack_binary_entries({k: pl})
         return len(blob_s) <= bucket_max_raw and _gzip_len(blob_s) <= bucket_max_gz
 
@@ -657,20 +661,34 @@ def _pack_turns_into_buckets(
             for extra_e in valid_cands:
                 spilled.append((s_idx, extra_e))
 
-    # 3. Deterministic spillover to sibling overflow shards if one shard filled while others have budget left
+    # 3. Batched spillover to sibling overflow shards (estimate raw headroom first, then pack once per modified shard)
     if spilled and n_overflow > 1:
+        shard_raw_est = [
+            len(shard_blobs[s_i]) if shard_blobs[s_i] is not None else 10
+            for s_i in range(n_overflow)
+        ]
+        shard_spill_batches: list[list[tuple[str, bytes, str]]] = [[] for _ in range(n_overflow)]
         for pref_s, entry in spilled:
+            ent_est = len(entry[1]) + len(entry[0].encode("utf-8")) + 24
             for step in range(1, n_overflow):
                 alt_s = (pref_s + step) % n_overflow
-                trial_list = shard_kept[alt_s] + [entry]
-                trial_items = {k: pl for k, pl, _ in trial_list}
-                if _estimate_pack_raw_bytes(trial_items) > bucket_max_raw:
-                    continue
-                trial_blob = pack_binary_entries(trial_items)
-                if len(trial_blob) <= bucket_max_raw and _gzip_len(trial_blob) <= bucket_max_gz:
-                    shard_kept[alt_s] = trial_list
-                    shard_blobs[alt_s] = trial_blob
+                if shard_raw_est[alt_s] + ent_est <= bucket_max_raw:
+                    shard_spill_batches[alt_s].append(entry)
+                    shard_raw_est[alt_s] += ent_est
                     break
+        for alt_s in range(n_overflow):
+            batch = shard_spill_batches[alt_s]
+            if not batch:
+                continue
+            combined = shard_kept[alt_s] + batch
+            k_new, b_new = _fit_turns_within_budgets(
+                combined,
+                max_raw=bucket_max_raw,
+                max_gz=bucket_max_gz,
+            )
+            if k_new and b_new is not None and len(k_new) > len(shard_kept[alt_s]):
+                shard_kept[alt_s] = list(k_new)
+                shard_blobs[alt_s] = b_new
 
     # 4. Finalize non-empty overflow shards
     for s_idx in range(n_overflow):

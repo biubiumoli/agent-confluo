@@ -1583,8 +1583,12 @@ class TestParsersAndReconciliation(unittest.TestCase):
         )
 
         # 1. Port conflict triggers callback + auto-fallback to next free port (both library and CLI)
+        import os as _os
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if _os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", 0))
         blocker.listen(1)
         busy_port = int(blocker.getsockname()[1])

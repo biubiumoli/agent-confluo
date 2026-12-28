@@ -277,7 +277,7 @@ def _apply_pi_native_timing(
     return True
 
 
-def load_pi_sidecar_timings(root: Path | None = None) -> dict[str, Any]:
+def load_pi_sidecar_timings(root: Path | None = None, *, bypass_cache: bool = False) -> dict[str, Any]:
     """Load optional Pi native timing records from confluo-timing.jsonl & pi-tps exports (stat-cached)."""
     paths = pi_sidecar_paths(root)
     sig_parts: list[tuple[str, int, int, int, int]] = []
@@ -292,15 +292,16 @@ def load_pi_sidecar_timings(root: Path | None = None) -> dict[str, Any]:
     if not valid_paths:
         return {"by_entry": {}, "by_sess": {}, "global": []}
     cache_key = tuple(sig_parts)
-    with _PI_SIDECAR_CACHE_LOCK:
-        cached = _PI_SIDECAR_CACHE.get(cache_key)
-        if cached is not None:
-            _PI_SIDECAR_CACHE.move_to_end(cache_key)
-            return {
-                "by_entry": dict(cached["by_entry"]),
-                "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
-                "global": list(cached["global"]),
-            }
+    if not bypass_cache:
+        with _PI_SIDECAR_CACHE_LOCK:
+            cached = _PI_SIDECAR_CACHE.get(cache_key)
+            if cached is not None:
+                _PI_SIDECAR_CACHE.move_to_end(cache_key)
+                return {
+                    "by_entry": dict(cached["by_entry"]),
+                    "by_sess": {k: list(v) for k, v in cached["by_sess"].items()},
+                    "global": list(cached["global"]),
+                }
 
     by_entry: dict[tuple[str, str], dict[str, Any]] = {}
     by_sess: dict[str, list[dict[str, Any]]] = {}

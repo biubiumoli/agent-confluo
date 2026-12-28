@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .aggregator import (
+    _MOD_FIT_CACHE_LOCK,
     build_live_snapshot,
     get_archive_month_sessions,
     get_session_all_turns,
@@ -299,7 +300,7 @@ class ConfluoContext:
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._fit_lock = threading.Lock()
-        self._snap_fit_lock = threading.Lock()
+        self._snap_fit_lock = _MOD_FIT_CACHE_LOCK
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
         self._quota_rev: int = 0
@@ -490,11 +491,23 @@ class ConfluoContext:
         assert self.store is not None
         return ("all", self.store.revision, self.store.meta_revision, self.store.aux_revision)
 
-    def _get_snap_fit_cache(self) -> dict[tuple[str, str], dict[str, Any] | None]:
+    @staticmethod
+    def _fit_cache_key_platform(key: Any) -> str | None:
+        if not isinstance(key, tuple) or not key:
+            return None
+        tag = key[0]
+        if tag == "scope" and len(key) >= 8:
+            return str(key[7])
+        if tag == "fallback30d" and len(key) >= 6:
+            return str(key[5])
+        return str(tag)
+
+    def _get_snap_fit_cache(self) -> dict[tuple[Any, ...], Any]:
         """Return a platform-scoped `mod_fit_cache` dict shared across all time ranges.
 
-        Only evicts cached 30d regression fits for platforms whose `platform_revisions` actually
-        advanced, preserving unaffected platforms' fits across single-platform incremental syncs.
+        Synchronized on `_MOD_FIT_CACHE_LOCK` (the exact lock `aggregator.py` holds during reads
+        and updates) and evicts only keys whose platform matches `changed_pfs`, supporting
+        `("scope", ..., mpf, mdisp)`, `("fallback30d", ..., mpf, mdisp, bucket)`, and `(mpf, mdisp)`.
         """
         if self.store is None:
             return {}
@@ -512,7 +525,7 @@ class ConfluoContext:
                     if cur_pf_revs.get(pf_id) != self._snap_fit_pf_revs.get(pf_id)
                 }
                 if changed_pfs:
-                    for ck in [k for k in self._snap_fit_cache if k[0] in changed_pfs]:
+                    for ck in [k for k in self._snap_fit_cache if self._fit_cache_key_platform(k) in changed_pfs]:
                         self._snap_fit_cache.pop(ck, None)
                 self._snap_fit_pf_revs = cur_pf_revs
             return self._snap_fit_cache

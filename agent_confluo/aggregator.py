@@ -3747,11 +3747,18 @@ def _build_live_snapshot_attempt(
                 if ts_arr:
                     rolling_fit_pool[key] = (ts_arr, pts_arr)
 
+                pf_revs_map_fit = getattr(store, "platform_revisions", None)
+                pf_rev_fit = (
+                    int(pf_revs_map_fit.get(key[0], pinned_rev))
+                    if isinstance(pf_revs_map_fit, dict)
+                    else pinned_rev
+                )
+                db_epoch_fit = int(getattr(store, "db_epoch", pinned_db_gen))
                 scope_key: tuple[Any, ...] = (
                     "scope",
-                    pinned_rev,
+                    pf_rev_fit,
                     pinned_meta_rev,
-                    pinned_db_gen,
+                    db_epoch_fit,
                     rng,
                     scope_slot,
                     client,
@@ -3782,12 +3789,19 @@ def _build_live_snapshot_attempt(
                 fb_start_ts = fb_bucket * 600.0
                 fb_end_ts = fb_start_ts + 600.0
                 fb_cut30 = fb_start_ts - 30 * 86400.0
+                pf_revs_map_fb = getattr(store, "platform_revisions", None)
+                db_epoch_fb = int(getattr(store, "db_epoch", pinned_db_gen))
                 for mpf, mdisp in missing_fit_keys:
+                    pf_rev_fb = (
+                        int(pf_revs_map_fb.get(mpf, pinned_rev))
+                        if isinstance(pf_revs_map_fb, dict)
+                        else pinned_rev
+                    )
                     fb_key: tuple[Any, ...] = (
                         "fallback30d",
-                        pinned_rev,
+                        pf_rev_fb,
                         pinned_meta_rev,
-                        pinned_db_gen,
+                        db_epoch_fb,
                         client,
                         mpf,
                         mdisp,
