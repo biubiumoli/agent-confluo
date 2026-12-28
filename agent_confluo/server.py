@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import errno
 import gzip
@@ -289,6 +290,7 @@ class ConfluoContext:
         self._warm_pending: tuple[tuple[int, int, int], tuple[str, ...]] | None = None
         self._warm_thread: threading.Thread | None = None
         self._last_30d_warm_ts: float = 0.0
+        self._last_active_rng: str = "7d"
         self._interactive_lock = threading.Lock()
         self._interactive_inflight: int = 0
         self._interactive_idle = threading.Event()
@@ -309,7 +311,8 @@ class ConfluoContext:
         self._archive_cache: OrderedDict[tuple[Any, ...], tuple[bytes, bytes | None, str, bool]] = OrderedDict()
         self._model_fit_rev: dict[str, tuple[Any, ...]] = {}
         self._model_fit_cache: dict[str, dict[tuple[str, str, int], dict[str, Any] | None]] = {}
-        self._snap_fit_rev: tuple[int, int] = (-1, -1)
+        self._snap_fit_meta: tuple[int, int] = (-1, -1)
+        self._snap_fit_pf_revs: dict[str, int] = {}
         self._snap_fit_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
         self._html_cache: tuple[int, int, bytes, bytes, str, str] | None = None
         self._html_etag: str = ""
@@ -384,7 +387,7 @@ class ConfluoContext:
         return bundle[1] if bundle is not None else ""
 
     def get_version_info(self) -> dict[str, Any]:
-        """Ultra-lightweight (~140B) change-detection heartbeat for near-real-time UI updates."""
+        """Ultra-lightweight (~150B) change-detection heartbeat for near-real-time UI updates."""
         html_etag = self.get_html_etag()
         if self.demo or self.store is None:
             return {
@@ -393,6 +396,7 @@ class ConfluoContext:
                 "version": __version__,
                 "htmlEtag": html_etag,
                 "revision": 0,
+                "auxRev": 0,
                 "quotaRev": 0,
                 "scanMs": 0.0,
                 "lastScanTs": time.time(),
@@ -404,6 +408,7 @@ class ConfluoContext:
             "version": __version__,
             "htmlEtag": html_etag,
             "revision": self.store.revision,
+            "auxRev": self.store.aux_revision,
             "quotaRev": self._quota_rev,
             "scanMs": self.store.last_scan_ms,
             "lastScanTs": self.store.last_scan_ts,
@@ -476,19 +481,40 @@ class ConfluoContext:
             self._model_fit_rev.clear()
             self._model_fit_cache.clear()
         with self._snap_fit_lock:
-            self._snap_fit_rev = (-1, -1)
+            self._snap_fit_meta = (-1, -1)
+            self._snap_fit_pf_revs = {}
             self._snap_fit_cache = {}
         return res
 
+    def _cur_rev_scope(self) -> tuple[str, int, int, int]:
+        assert self.store is not None
+        return ("all", self.store.revision, self.store.meta_revision, self.store.aux_revision)
+
     def _get_snap_fit_cache(self) -> dict[tuple[str, str], dict[str, Any] | None]:
-        """Return a revision-scoped `mod_fit_cache` dict shared across all time ranges."""
+        """Return a platform-scoped `mod_fit_cache` dict shared across all time ranges.
+
+        Only evicts cached 30d regression fits for platforms whose `platform_revisions` actually
+        advanced, preserving unaffected platforms' fits across single-platform incremental syncs.
+        """
         if self.store is None:
             return {}
-        rev_sig = (self.store.revision, self.store.meta_revision)
+        meta_sig = (int(self.store.meta_revision), int(getattr(self.store, "db_epoch", 0)))
+        cur_pf_revs = dict(self.store.platform_revisions)
         with self._snap_fit_lock:
-            if self._snap_fit_rev != rev_sig:
-                self._snap_fit_rev = rev_sig
+            if self._snap_fit_meta != meta_sig:
+                self._snap_fit_meta = meta_sig
+                self._snap_fit_pf_revs = cur_pf_revs
                 self._snap_fit_cache = {}
+            elif self._snap_fit_pf_revs != cur_pf_revs:
+                changed_pfs = {
+                    pf_id
+                    for pf_id in (set(cur_pf_revs.keys()) | set(self._snap_fit_pf_revs.keys()))
+                    if cur_pf_revs.get(pf_id) != self._snap_fit_pf_revs.get(pf_id)
+                }
+                if changed_pfs:
+                    for ck in [k for k in self._snap_fit_cache if k[0] in changed_pfs]:
+                        self._snap_fit_cache.pop(ck, None)
+                self._snap_fit_pf_revs = cur_pf_revs
             return self._snap_fit_cache
 
     @staticmethod
@@ -496,13 +522,14 @@ class ConfluoContext:
         key: Any,
         cur_rev: int,
         cur_meta_rev: int,
+        cur_aux_rev: int,
         cur_qrev: int,
     ) -> bool:
         """Protect current-revision primary local range slices from eviction by CloudSyncWorker."""
         return (
             isinstance(key, tuple)
             and len(key) == 9
-            and key[0] == ("all", cur_rev, cur_meta_rev)
+            and key[0] == ("all", cur_rev, cur_meta_rev, cur_aux_rev)
             and key[1] == cur_qrev
             and key[3] in _PRIMARY_RANGES
             and key[4] == "all"
@@ -534,17 +561,18 @@ class ConfluoContext:
     def _evict_snap_cache_locked(self) -> None:
         cur_rev = self.store.revision if self.store is not None else 0
         cur_meta_rev = self.store.meta_revision if self.store is not None else 0
+        cur_aux_rev = self.store.aux_revision if self.store is not None else 0
         cur_qrev = self._quota_rev
         # Drop stale-revision snapshot entries immediately so background log writes never bloat RAM
         if self.store is not None:
-            cur_scope = ("all", cur_rev, cur_meta_rev)
+            cur_scope = ("all", cur_rev, cur_meta_rev, cur_aux_rev)
             stale_keys = [
                 k
                 for k in self._snap_cache
                 if isinstance(k, tuple)
                 and len(k) == 9
                 and isinstance(k[0], tuple)
-                and len(k[0]) == 3
+                and len(k[0]) == 4
                 and k[0] != cur_scope
             ]
             for sk in stale_keys:
@@ -552,7 +580,7 @@ class ConfluoContext:
         while len(self._snap_cache) > _SNAPSHOT_CACHE_MAX:
             evict_key = None
             for cand in self._snap_cache:
-                if not self._is_protected_primary_key(cand, cur_rev, cur_meta_rev, cur_qrev):
+                if not self._is_protected_primary_key(cand, cur_rev, cur_meta_rev, cur_aux_rev, cur_qrev):
                     evict_key = cand
                     break
             if evict_key is None:
@@ -560,11 +588,25 @@ class ConfluoContext:
             else:
                 del self._snap_cache[evict_key]
 
+    def _select_incremental_warm_ranges(self) -> tuple[str, ...]:
+        """Select hot range(s) to pre-warm on live incremental updates while strictly throttling 30d to >=45s."""
+        now_w = time.time()
+        allow_30d = self._last_30d_warm_ts <= 0.0 or (now_w - self._last_30d_warm_ts) >= 45.0
+        active_rng = self._last_active_rng if self._last_active_rng in _PRIMARY_RANGES else "7d"
+        rngs: list[str] = []
+        if active_rng != "30d" or allow_30d:
+            rngs.append(active_rng)
+        if "7d" not in rngs:
+            rngs.append("7d")
+        if allow_30d and "30d" not in rngs:
+            rngs.append("30d")
+        return tuple(rngs)
+
     def warm_primary_ranges_async(self, *, ranges: tuple[str, ...] = _PRIMARY_RANGES) -> None:
         """Coalesced single-flight background warmer for primary local time ranges (`include_turns=False`)."""
         if self.demo or self.store is None:
             return
-        target_rev = (self.store.revision, self.store.meta_revision, self._quota_rev)
+        target_rev = (self.store.revision, self.store.meta_revision, self.store.aux_revision, self._quota_rev)
         with self._warm_lock:
             self._warm_pending = (target_rev, ranges)
             if self._warm_running:
@@ -589,12 +631,21 @@ class ConfluoContext:
                                 self._warm_running = False
                                 completed_cleanly = True
                             return
-                        cur_rev = (self.store.revision, self.store.meta_revision, self._quota_rev)
+                        cur_rev = (
+                            self.store.revision,
+                            self.store.meta_revision,
+                            self.store.aux_revision,
+                            self._quota_rev,
+                        )
                         if cur_rev != work_rev:
+                            # Respect 45s 30d cooldown & hot active range instead of restarting all 5 ranges blindly
+                            next_rngs = self._select_incremental_warm_ranges()
                             with self._warm_lock:
                                 if self._warm_pending is None:
-                                    self._warm_pending = (cur_rev, _PRIMARY_RANGES)
+                                    self._warm_pending = (cur_rev, next_rngs)
                             break
+                        if rng == "30d" and self._last_30d_warm_ts > 0.0 and (time.time() - self._last_30d_warm_ts) < 45.0:
+                            continue
                         try:
                             self.yield_for_interactive(max_wait_sec=0.5)
                             self.get_snapshot_entry(
@@ -652,9 +703,9 @@ class ConfluoContext:
             try:
                 with self._sync_lock:
                     if self.store is not None and (time.time() - self.store.last_scan_ts) >= max_age_sec:
-                        prev_rev = (self.store.revision, self.store.meta_revision)
+                        prev_rev = (self.store.revision, self.store.meta_revision, self.store.aux_revision)
                         self.store.sync()
-                        cur_rev = (self.store.revision, self.store.meta_revision)
+                        cur_rev = (self.store.revision, self.store.meta_revision, self.store.aux_revision)
                         rev_changed = cur_rev != prev_rev
             except Exception:
                 pass
@@ -662,13 +713,7 @@ class ConfluoContext:
                 with self._bg_sync_lock:
                     self._bg_sync_running = False
             if rev_changed:
-                now_w = time.time()
-                warm_rngs = (
-                    _PRIMARY_RANGES
-                    if (self._last_30d_warm_ts <= 0.0 or (now_w - self._last_30d_warm_ts) >= 45.0)
-                    else _FAST_PRIMARY_RANGES
-                )
-                self.warm_primary_ranges_async(ranges=warm_rngs)
+                self.warm_primary_ranges_async(ranges=self._select_incremental_warm_ranges())
 
         try:
             t = threading.Thread(target=_bg_worker, name="confluo-bg-sync", daemon=True)
@@ -698,11 +743,13 @@ class ConfluoContext:
             return _pack_snapshot_entry(raw)
 
         if not skip_sync:
+            if rng in _PRIMARY_RANGES:
+                self._last_active_rng = rng
             self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
-        # Full snapshots always include global harnesses, sources, actDays, quotas, and meta.revision,
-        # so ALL platform scopes must key on global (revision, meta_revision).
-        rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
+        # Full snapshots always include global harnesses, sources, actDays, quotas, Skydive, and meta.revision,
+        # so ALL platform scopes must key on global (revision, meta_revision, aux_revision).
+        rev_scope: tuple[Any, ...] = self._cur_rev_scope()
         qrev = self._quota_rev
         key = (
             rev_scope,
@@ -793,9 +840,11 @@ class ConfluoContext:
         """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
         if not cache_store and not self.demo and self.store is not None:
             if not skip_sync:
+                if rng in _PRIMARY_RANGES:
+                    self._last_active_rng = rng
                 self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
             now = time.time()
-            rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
+            rev_scope: tuple[Any, ...] = self._cur_rev_scope()
             qrev = self._quota_rev
             key = (
                 rev_scope,
@@ -855,9 +904,11 @@ class ConfluoContext:
         if self.demo or self.store is None:
             return build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
         if not skip_sync:
+            if rng in _PRIMARY_RANGES:
+                self._last_active_rng = rng
             self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
-        rev_scope: tuple[Any, ...] = ("all", self.store.revision, self.store.meta_revision)
+        rev_scope: tuple[Any, ...] = self._cur_rev_scope()
         qrev = self._quota_rev
         key = (
             rev_scope,
@@ -974,7 +1025,11 @@ class ConfluoContext:
         return self.get_session_turns_entry(pf, sid, blocking_sync=blocking_sync)[0]
 
     def _put_archive_cache_locked(self, key: tuple[Any, ...], val: tuple[bytes, bytes | None, str, bool]) -> None:
-        cur_rev = (self.store.revision, self.store.meta_revision) if self.store is not None else (0, 0)
+        cur_rev = (
+            (self.store.revision, self.store.meta_revision, self.store.aux_revision)
+            if self.store is not None
+            else (0, 0, 0)
+        )
         stale_keys = [k for k in self._archive_cache if k[0] != cur_rev]
         for sk in stale_keys:
             self._archive_cache.pop(sk, None)
@@ -987,7 +1042,7 @@ class ConfluoContext:
         if self.demo or self.store is None:
             raw_demo = json.dumps({"ok": True, "months": []}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             return _pack_cached_json_entry(raw_demo)
-        rev_sig = (self.store.revision, self.store.meta_revision)
+        rev_sig = (self.store.revision, self.store.meta_revision, self.store.aux_revision)
         key: tuple[Any, ...] = (rev_sig, "months")
         with self._cache_lock:
             cached = self._archive_cache.get(key)
@@ -1019,7 +1074,7 @@ class ConfluoContext:
             raw_demo = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             raw_b, gz_b, etag = _pack_cached_json_entry(raw_demo)
             return raw_b, gz_b, etag, True
-        rev_sig = (self.store.revision, self.store.meta_revision)
+        rev_sig = (self.store.revision, self.store.meta_revision, self.store.aux_revision)
         key: tuple[Any, ...] = (rev_sig, "month", month, pf, client, q, page, page_size)
         with self._cache_lock:
             cached = self._archive_cache.get(key)
@@ -1118,29 +1173,44 @@ class ConfluoContext:
             return {"status": "skipped_manual", "synced": False, "refreshed": False, "syncedTs": 0.0}
         cooldown = min_cooldown_sec if min_cooldown_sec is not None else (600 if policy == "active10m" else 900)
         installed, _ = self.store.get_source_summary()
+        cdx_installed = bool(installed.get("Codex"))
+        jsonl_rl: dict[str, Any] | None = None
+        jsonl_ts = 0.0
+        if cdx_installed:
+            jsonl_rl, jsonl_ts = self.store.get_latest_codex_rate_limits()
         with self._quota_lock:
-            cols, agy_ts, agy_note = sync_agy_quota(
-                self.store.quota_cache_path,
-                force=force,
-                min_cooldown_sec=cooldown,
-            )
             cdx_ts = 0.0
             cdx_note = "not_installed"
-            if installed.get("Codex"):
-                jsonl_rl, jsonl_ts = self.store.get_latest_codex_rate_limits()
-                _, cdx_ts, cdx_note = sync_codex_quota(
+            if cdx_installed:
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="confluo-quota") as pool:
+                    fut_agy = pool.submit(
+                        sync_agy_quota,
+                        self.store.quota_cache_path,
+                        force=force,
+                        min_cooldown_sec=cooldown,
+                    )
+                    fut_cdx = pool.submit(
+                        sync_codex_quota,
+                        self.store.quota_cache_path,
+                        force=force,
+                        min_cooldown_sec=cooldown,
+                        local_jsonl_ts=jsonl_ts,
+                        local_jsonl_rl=jsonl_rl,
+                    )
+                    cols, agy_ts, agy_note = fut_agy.result()
+                    _, cdx_ts, cdx_note = fut_cdx.result()
+            else:
+                cols, agy_ts, agy_note = sync_agy_quota(
                     self.store.quota_cache_path,
                     force=force,
                     min_cooldown_sec=cooldown,
-                    local_jsonl_ts=jsonl_ts,
-                    local_jsonl_rl=jsonl_rl,
                 )
             did_refresh = (agy_note == "synced") or (cdx_note == "synced")
             if did_refresh:
                 self._quota_rev += 1
         if did_refresh:
-            with self._sync_lock:
-                self.store.sync()
+            # Quota CLIs update `quota_cache.json` directly (zero SQLite log mutations), so bumping
+            # `_quota_rev` and clearing stale snapshot entries refreshes quotas without blocking on `store.sync()`.
             with self._cache_lock:
                 self._snap_cache.clear()
         agy_ok = agy_note in ("synced", "cached", "cooldown_15s")

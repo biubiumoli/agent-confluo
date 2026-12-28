@@ -12,6 +12,7 @@ Privacy & security invariants:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Callable
 import http.client
 from importlib import metadata as importlib_metadata
@@ -22,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +32,13 @@ from typing import Any
 from . import __version__
 from .cache import default_cache_dir
 from .parsers.common import is_safe_regular_file
+
+_INSTALL_INFO_CACHE_LOCK = threading.Lock()
+_INSTALL_INFO_CACHE: OrderedDict[tuple[Any, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+_INSTALL_INFO_CACHE_MAX = 16
+_GIT_INSTALL_INFO_TTL_SEC = 10.0
+_GIT_ANCESTOR_CACHE: OrderedDict[tuple[str, str, str], bool] = OrderedDict()
+_GIT_ANCESTOR_CACHE_MAX = 64
 
 
 GITHUB_REPO = "biubiumoli/agent-confluo"
@@ -373,6 +382,55 @@ def _read_pep610_commit() -> str:
     return str(_read_pep610_origin().get("commit") or "")
 
 
+def _resolve_git_dir(repo_root: Path) -> Path | None:
+    dot_git = repo_root / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            txt = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt.lower().startswith("gitdir:"):
+                raw = txt.split(":", 1)[1].strip()
+                p = Path(raw)
+                return p if p.is_absolute() else (repo_root / p).resolve()
+    except OSError:
+        pass
+    return None
+
+
+def _git_repo_stat_sig(repo_root: Path) -> tuple[Any, ...] | None:
+    """Fast stat signature of `.git/HEAD`, active branch ref, `packed-refs`, and `index` (zero subprocesses)."""
+    git_dir = _resolve_git_dir(repo_root)
+    if git_dir is None:
+        return None
+    head_p = git_dir / "HEAD"
+    try:
+        hst = head_p.stat()
+        head_txt = head_p.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return (str(git_dir), 0, 0, "")
+    ref_m = ref_s = pr_m = pr_s = idx_m = idx_s = 0
+    if head_txt.startswith("ref:"):
+        ref_rel = head_txt[4:].strip()
+        if ref_rel and not ref_rel.startswith("/") and ".." not in Path(ref_rel).parts:
+            try:
+                rst = (git_dir / ref_rel).stat()
+                ref_m, ref_s = rst.st_mtime_ns, rst.st_size
+            except OSError:
+                pass
+    try:
+        pst = (git_dir / "packed-refs").stat()
+        pr_m, pr_s = pst.st_mtime_ns, pst.st_size
+    except OSError:
+        pass
+    try:
+        ist = (git_dir / "index").stat()
+        idx_m, idx_s = ist.st_mtime_ns, ist.st_size
+    except OSError:
+        pass
+    return (str(git_dir), hst.st_mtime_ns, hst.st_size, head_txt, ref_m, ref_s, pr_m, pr_s, idx_m, idx_s)
+
+
 def detect_install_info(
     *,
     pkg_file: Path | None = None,
@@ -387,11 +445,28 @@ def detect_install_info(
     res_exe_str = str(raw_exe_path.resolve()).replace("\\", "/").lower()
     pkg_str = str(pkg_path).replace("\\", "/").lower()
 
+    git_sig = _git_repo_stat_sig(repo_root)
+    is_git_repo = git_sig is not None or (repo_root / ".git").exists()
+    du_sig = (
+        json.dumps(direct_url_obj, sort_keys=True, separators=(",", ":"))
+        if direct_url_obj is not None
+        else None
+    )
+    cache_key: tuple[Any, ...] = (str(pkg_path), raw_exe_str, du_sig, git_sig, is_git_repo)
+    now_mono = time.monotonic()
+    with _INSTALL_INFO_CACHE_LOCK:
+        hit = _INSTALL_INFO_CACHE.get(cache_key)
+        if hit is not None:
+            cached_at, cached_info = hit
+            if (not is_git_repo) or (now_mono - cached_at) < _GIT_INSTALL_INFO_TTL_SEC:
+                _INSTALL_INFO_CACHE.move_to_end(cache_key)
+                return dict(cached_info)
+            _INSTALL_INFO_CACHE.pop(cache_key, None)
+
     method = "pip"
     local_commit = ""
     branch = ""
     dirty = False
-    is_git_repo = (repo_root / ".git").exists()
     origin = _read_pep610_origin(pkg_file=pkg_file, direct_url_obj=direct_url_obj)
     source_kind = str(origin.get("sourceKind") or "")
     editable = bool(origin.get("editable"))
@@ -442,7 +517,7 @@ def detect_install_info(
         target=GITHUB_GIT_INSTALL_URL,
     )
 
-    return {
+    result = {
         "method": method,
         "repoRoot": str(repo_root) if method == "git" else "",
         "commit": local_commit,
@@ -455,6 +530,12 @@ def detect_install_info(
         "upgradeCommand": cli_cmd,
         "rawCommand": raw_cmd,
     }
+    with _INSTALL_INFO_CACHE_LOCK:
+        _INSTALL_INFO_CACHE[cache_key] = (time.monotonic(), dict(result))
+        _INSTALL_INFO_CACHE.move_to_end(cache_key)
+        while len(_INSTALL_INFO_CACHE) > _INSTALL_INFO_CACHE_MAX:
+            _INSTALL_INFO_CACHE.popitem(last=False)
+    return result
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -551,8 +632,20 @@ def _reconcile_cached_status(
         elif latest_full.startswith(cur_sha) or cur_sha.startswith(latest_full):
             out["hasUpdate"] = False
         elif install_info["method"] == "git" and install_info.get("repoRoot"):
-            rc, _ = _run_git(Path(install_info["repoRoot"]), ["merge-base", "--is-ancestor", latest_full, "HEAD"])
-            out["hasUpdate"] = rc != 0
+            anc_key = (str(install_info["repoRoot"]), cur_sha, latest_full)
+            with _INSTALL_INFO_CACHE_LOCK:
+                is_anc = _GIT_ANCESTOR_CACHE.get(anc_key)
+                if is_anc is not None:
+                    _GIT_ANCESTOR_CACHE.move_to_end(anc_key)
+            if is_anc is None:
+                rc, _ = _run_git(Path(install_info["repoRoot"]), ["merge-base", "--is-ancestor", latest_full, "HEAD"])
+                is_anc = rc == 0
+                with _INSTALL_INFO_CACHE_LOCK:
+                    _GIT_ANCESTOR_CACHE[anc_key] = is_anc
+                    _GIT_ANCESTOR_CACHE.move_to_end(anc_key)
+                    while len(_GIT_ANCESTOR_CACHE) > _GIT_ANCESTOR_CACHE_MAX:
+                        _GIT_ANCESTOR_CACHE.popitem(last=False)
+            out["hasUpdate"] = not is_anc
         else:
             out["hasUpdate"] = True
     else:

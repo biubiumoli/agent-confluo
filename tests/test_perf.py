@@ -2430,7 +2430,7 @@ vm.runInContext(`
             ctx.get_snapshot_entry(rng="1h", pf="all", client="all", mod=None, include_turns=False, skip_sync=True, cache_store=True)
             self.assertEqual(len(ctx._snap_cache), 1)
             only_key = next(iter(ctx._snap_cache.keys()))
-            self.assertEqual(only_key[0], ("all", store.revision, store.meta_revision))
+            self.assertEqual(only_key[0], ("all", store.revision, store.meta_revision, store.aux_revision))
 
 
 if __name__ == "__main__":

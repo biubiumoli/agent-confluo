@@ -795,10 +795,17 @@ def _build_annual_activity(
     cur_rev, _, cur_db_gen = _read_store_state(store)
     rev_use = int(pinned_rev) if pinned_rev is not None else cur_rev
     db_gen_use = int(pinned_db_gen) if pinned_db_gen is not None else cur_db_gen
+    # Scope assembled annual activity cache key by client revision so native-only writes preserve T3 annual grid!
+    client_revs_map = getattr(store, "client_revisions", None)
+    if pinned_rev is None and isinstance(client_revs_map, dict) and client_filter in client_revs_map:
+        cli_rev_use = max(int(getattr(store, "_dim_rev_floor", 0)), int(client_revs_map[client_filter]))
+    else:
+        cli_rev_use = rev_use
+    today_iso = today.isoformat()
     cache_key: tuple[Any, ...] = (
-        rev_use,
+        cli_rev_use,
         client_filter,
-        today.isoformat(),
+        today_iso,
         store.codex_hist_file_sig() if client_filter != "t3" else (),
         store.claude_hist_file_sig() if client_filter != "t3" else (),
     )
@@ -814,39 +821,109 @@ def _build_annual_activity(
     start_epoch = _local_midnight(grid_start).timestamp()
     end_epoch = _local_midnight(today + timedelta(days=1)).timestamp()
 
-    own_con = con is None
-    if con is None:
-        con = store._connect(readonly=True)
-    try:
-        sql = (
-            "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, platform, SUM(total_tokens) AS tot "
-            "FROM calls WHERE ts >= ? AND ts < ?"
-        )
-        params: list[Any] = [start_epoch, end_epoch]
-        if client_filter in ("native", "t3"):
-            sql += " AND client = ?"
-            params.append(client_filter)
-        sql += " GROUP BY d_iso, platform"
-        rows = con.execute(sql, params).fetchall()
-        codex_sids = {
-            str(r[0])
-            for r in con.execute("SELECT DISTINCT session_id FROM calls WHERE platform = 'Codex'")
-        }
-    finally:
-        if own_con:
-            con.close()
-
+    # Platform-scoped daily SQL cache: when 1 platform updates, re-query ONLY that platform instead of all 4!
+    pf_revs_map = getattr(store, "platform_revisions", None)
+    get_pf_sql = getattr(store, "get_cached_annual_pf_sql", None)
+    put_pf_sql = getattr(store, "put_cached_annual_pf_sql", None)
+    use_pf_sql_cache = (
+        pinned_rev is None
+        and isinstance(pf_revs_map, dict)
+        and callable(get_pf_sql)
+        and callable(put_pf_sql)
+    )
+    all_pf_ids = [h["id"] for h in HARNESS_REGISTRY]
     by_day_pf: dict[tuple[int, int, int], dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for r in rows:
-        d_iso = r["d_iso"]
-        if not d_iso:
-            continue
+    missing_pfs: list[str] = []
+    if use_pf_sql_cache:
+        for pf_id in all_pf_ids:
+            pf_rev_i = int(pf_revs_map.get(pf_id, 0))
+            hit_pf = get_pf_sql((pf_id, client_filter, today_iso, pf_rev_i))
+            if hit_pf is not None:
+                for dk, tok_v in hit_pf.items():
+                    if tok_v:
+                        by_day_pf[dk][pf_id] += tok_v
+            else:
+                missing_pfs.append(pf_id)
+
+    get_cdx_sids = getattr(store, "get_cached_codex_sids", None)
+    put_cdx_sids = getattr(store, "put_cached_codex_sids", None)
+    cdx_rev_cur = int(pf_revs_map.get("Codex", rev_use)) if isinstance(pf_revs_map, dict) else rev_use
+    db_epoch_cur = int(getattr(store, "db_epoch", 0))
+    codex_sids: set[str] | None = None
+    if client_filter == "t3":
+        codex_sids = set()
+    elif pinned_rev is None and callable(get_cdx_sids):
+        codex_sids = get_cdx_sids(cdx_rev_cur, db_epoch_cur)
+
+    need_sql = (not use_pf_sql_cache) or bool(missing_pfs) or (codex_sids is None)
+    if need_sql:
+        own_con = con is None
+        if con is None:
+            con = store._connect(readonly=True)
         try:
-            dt = date.fromisoformat(str(d_iso))
-        except ValueError:
-            continue
-        if dt <= today:
-            by_day_pf[(dt.year, dt.month, dt.day)][r["platform"]] += int(r["tot"] or 0)
+            if not use_pf_sql_cache:
+                sql = (
+                    "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, platform, SUM(total_tokens) AS tot "
+                    "FROM calls WHERE ts >= ? AND ts < ?"
+                )
+                params: list[Any] = [start_epoch, end_epoch]
+                if client_filter in ("native", "t3"):
+                    sql += " AND client = ?"
+                    params.append(client_filter)
+                sql += " GROUP BY d_iso, platform"
+                for r in con.execute(sql, params).fetchall():
+                    d_iso = r[0]
+                    if not d_iso:
+                        continue
+                    try:
+                        dt = date.fromisoformat(str(d_iso))
+                    except ValueError:
+                        continue
+                    if dt <= today:
+                        by_day_pf[(dt.year, dt.month, dt.day)][str(r[1])] += int(r[2] or 0)
+            elif missing_pfs:
+                for pf_id in missing_pfs:
+                    pf_rev_i = int(pf_revs_map.get(pf_id, 0))
+                    pf_days: dict[tuple[int, int, int], int] = {}
+                    if client_filter in ("native", "t3"):
+                        q_rows = con.execute(
+                            "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, SUM(total_tokens) AS tot "
+                            "FROM calls WHERE platform = ? AND client = ? AND ts >= ? AND ts < ? "
+                            "GROUP BY d_iso",
+                            (pf_id, client_filter, start_epoch, end_epoch),
+                        ).fetchall()
+                    else:
+                        q_rows = con.execute(
+                            "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, SUM(total_tokens) AS tot "
+                            "FROM calls WHERE platform = ? AND ts >= ? AND ts < ? "
+                            "GROUP BY d_iso",
+                            (pf_id, start_epoch, end_epoch),
+                        ).fetchall()
+                    for r in q_rows:
+                        d_iso = r[0]
+                        if not d_iso:
+                            continue
+                        try:
+                            dt = date.fromisoformat(str(d_iso))
+                        except ValueError:
+                            continue
+                        if dt <= today:
+                            dk = (dt.year, dt.month, dt.day)
+                            tv = int(r[1] or 0)
+                            pf_days[dk] = pf_days.get(dk, 0) + tv
+                            by_day_pf[dk][pf_id] += tv
+                    put_pf_sql((pf_id, client_filter, today_iso, pf_rev_i), pf_days)
+            if codex_sids is None:
+                codex_sids = {
+                    str(r[0])
+                    for r in con.execute("SELECT DISTINCT session_id FROM calls WHERE platform = 'Codex'")
+                }
+                if pinned_rev is None and callable(put_cdx_sids):
+                    put_cdx_sids(cdx_rev_cur, db_epoch_cur, codex_sids)
+        finally:
+            if own_con:
+                con.close()
+    assert codex_sids is not None
 
     # Merge pruned historical Codex threads (state_5.sqlite) & Claude Code history (stats-cache.json) when viewing all/native
     has_pruned_history = False
@@ -1666,6 +1743,180 @@ def _build_turn_list(
     return turns_out, 0
 
 
+def _build_turn_list_t(
+    rows: list[tuple[Any, ...]],
+    now: float,
+    fit_map: dict[tuple[str, str], dict[str, Any] | None] | None = None,
+    now_year: int | None = None,
+    prev_seed_by_sid: dict[str, tuple[str, float]] | None = None,
+    cm_by_id: dict[int, tuple[str, float | None]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Tuple-native per-turn serializer eliminating per-row `dict(r)` allocations & repeated date formatting."""
+    turns_out: list[dict[str, Any]] = []
+    append_turn = turns_out.append
+    fmap = fit_map or {}
+    ny = now_year if now_year is not None else time.localtime(now).tm_year
+    prev_by_sid: dict[str, tuple[str, float]] = dict(prev_seed_by_sid) if prev_seed_by_sid else {}
+    cm_get = cm_by_id.get if cm_by_id is not None else None
+    localtime = time.localtime
+
+    # Cache minute-level local date/hour/minute prefix across consecutive turns
+    cached_min_epoch = -1
+    cached_short_pfx = ""
+    cached_full_pfx = ""
+
+    for r in rows:
+        in_t = r[_I_TIN]
+        cr_t = r[_I_CR]
+        out_t = r[_I_OUT]
+        reas_t = r[_I_REAS]
+        t_cache = round((cr_t / in_t) * 100.0, 1) if in_t > 0 else 0.0
+        gap_f = float(r[_I_GAP]) if r[_I_GAP] is not None else 0.0
+        gap = round(gap_f, 0)
+        is_comp = bool(r[_I_COMP])
+        vo = r[_I_VIS_OUT]
+        to = r[_I_TOT_OUT]
+        d_meas = r[_I_MEAS_DUR]
+        rd = r[_I_RAW_DEC]
+        vt = round(vo / d_meas, 1) if d_meas > 0.0 else 0.0
+        et = r[_I_E2E_TPS] if d_meas > 0.0 else 0.0
+        rt: float | None = round(to / rd, 1) if (rd is not None and rd > 0.0) else None
+        raw_ttft = r[_I_TTFT]
+        t_ttft: float | None = round(float(raw_ttft), 2) if raw_ttft is not None else None
+        t_ttft_est = False
+        t_raw_est = False
+
+        has_native_row = bool(r[_I_NATIVE])
+        cur_model = str(r[_I_MODEL] or "")
+        if not has_native_row and t_ttft is None and rt is None and d_meas > 0.0 and out_t > 0:
+            mfit = fmap.get((r[_I_PF], cur_model)) or fmap.get(("*", "*"))
+            if mfit:
+                fit_otps = float(mfit["otps"])
+                fit_ttft = float(mfit["ttft"])
+                est_dec = max(0.15, out_t / fit_otps)
+                if d_meas > est_dec + 0.15:
+                    t_ttft = round(d_meas - est_dec, 2)
+                    rt = round(max(et, out_t / max(0.15, d_meas - t_ttft)), 1)
+                else:
+                    ttft_share = max(0.05, min(0.50, fit_ttft / max(0.2, fit_ttft + est_dec)))
+                    t_ttft = round(max(0.10, min(fit_ttft, d_meas * ttft_share)), 2)
+                    rt = round(max(et, out_t / max(0.15, d_meas - t_ttft)), 1)
+                t_ttft_est = True
+                t_raw_est = True
+
+        tool_s = round(float(r[_I_TOOL] or 0.0), 2)
+        has_dur = d_meas > 0.0
+        r_native = False
+        if has_dur:
+            p_s = round(min(d_meas, max(0.0, float(t_ttft))), 2) if t_ttft is not None else 0.0
+            rem_s = max(0.0, d_meas - p_s)
+            raw_think_s = r[_I_THINK]
+            if has_native_row and t_ttft is not None and raw_think_s is not None:
+                r_s = round(min(rem_s, max(0.0, float(raw_think_s))), 2)
+                d_s = round(max(0.0, rem_s - r_s), 2)
+                r_native = True
+            else:
+                r_frac = (reas_t / max(1, out_t)) if out_t > 0 else 0.0
+                r_s = round(rem_s * min(0.95, r_frac), 2)
+                d_s = round(max(0.0, rem_s - r_s), 2)
+        else:
+            p_s, r_s, d_s = 0.0, 0.0, 0.0
+
+        turn_ts = float(r[_I_TS])
+        unc_t = r[_I_UNC]
+        retry_cnt_i = int(r[_I_RCNT] or 0)
+        is_err_b = bool(r[_I_ERR])
+        is_ret_b = bool(r[_I_IS_RETRY_EFF])
+        ek_raw = r[_I_ERR_KIND]
+        ek_val = ek_raw.strip() if ek_raw else ""
+        es_raw = r[_I_ERR_SUM]
+        es_val = es_raw.strip() if es_raw else ""
+        if not ek_val and (is_err_b or is_ret_b):
+            ek_val = "retry_recovered" if (is_ret_b and not is_err_b) else "other_error"
+        sid_k = str(r[_I_SID] or "")
+        if turn_ts > 0.0:
+            ts_int = int(turn_ts)
+            min_bucket = ts_int // 60
+            if min_bucket != cached_min_epoch:
+                lt = localtime(ts_int)
+                yr, mo, dy, hr, mi = lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min
+                cached_short_pfx = (
+                    f"{yr:04d}/{mo:02d}/{dy:02d} {hr:02d}:{mi:02d}:"
+                    if yr != ny
+                    else f"{mo:02d}/{dy:02d} {hr:02d}:{mi:02d}:"
+                )
+                cached_full_pfx = f"{yr:04d}-{mo:02d}-{dy:02d} {hr:02d}:{mi:02d}:"
+                cached_min_epoch = min_bucket
+            sec_s = f"{ts_int % 60:02d}"
+            ts_str = cached_short_pfx + sec_s
+            ts_full = cached_full_pfx + sec_s
+        else:
+            ts_str = ""
+            ts_full = "—"
+        tidx_i = int(r[_I_TIDX])
+        turn_obj: dict[str, Any] = {
+            "n": tidx_i,
+            "ts": round(turn_ts, 3),
+            "model": cur_model,
+            "client": str(r[_I_CLIENT] or "native"),
+            "ageH": round(max(0.0, (now - turn_ts) / 3600.0), 2),
+            "tsStr": ts_str,
+            "tsFull": ts_full,
+            "cmd": str(r[_I_CMD] or "step"),
+            "gap": int(gap),
+            "inK": round(in_t / 1000.0, 1),
+            "uncK": round(unc_t / 1000.0, 1),
+            "cache": t_cache,
+            "out": out_t,
+            "reas": reas_t,
+            "ttft": t_ttft if t_ttft is not None else "-",
+            "ttftEst": t_ttft_est,
+            "raw": rt if rt is not None else "-",
+            "rawEst": t_raw_est,
+            "e2e": et,
+            "vis": vt,
+            "hasDur": has_dur,
+            "durSec": round(d_meas, 2) if has_dur else None,
+            "p": p_s,
+            "r": r_s,
+            "rNative": r_native,
+            "d": d_s,
+            "t": tool_s,
+            "cpt": round(float(r[_I_COST]), 3),
+            "miss": False,
+            "compaction": is_comp,
+            "err": is_err_b,
+            "retry": is_ret_b,
+            "retryCount": retry_cnt_i,
+        }
+        if ek_val:
+            turn_obj["errKind"] = ek_val
+        if es_val:
+            turn_obj["errSum"] = es_val
+        if cr_t == 0 and in_t > 0:
+            pre_cm = cm_get(id(r)) if cm_get is not None else None
+            if pre_cm is not None:
+                cmr, cm_gap = pre_cm
+            else:
+                cmr, cm_gap = _classify_cache_miss(
+                    turn_index=tidx_i,
+                    is_compaction=is_comp,
+                    cur_model=cur_model,
+                    cur_ts=turn_ts,
+                    stored_gap=gap_f if r[_I_GAP] is not None else None,
+                    is_error=is_err_b,
+                    is_retry=bool(r[_I_RETRY]),
+                    retry_count=retry_cnt_i,
+                    prev_in_sess=prev_by_sid.get(sid_k),
+                )
+            turn_obj["cmr"] = cmr
+            if cm_gap is not None:
+                turn_obj["cmGap"] = cm_gap
+        prev_by_sid[sid_k] = (cur_model, turn_ts)
+        append_turn(turn_obj)
+    return turns_out, 0
+
+
 def get_session_all_turns(
     store: TelemetryStore,
     platform: str,
@@ -1676,7 +1927,7 @@ def get_session_all_turns(
     fit_lock: Any = None,
     con: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    """On-demand fast query returning 100% ALL turns for a main or child session."""
+    """On-demand fast query returning 100% ALL turns for a main or child session (zero per-row dicts)."""
     now = time.time() if now_ts is None else now_ts
     own_con: sqlite3.Connection | None = None
     c = con
@@ -1689,27 +1940,26 @@ def get_session_all_turns(
     try:
         if own_con is not None:
             c.execute("BEGIN")
-        if c.row_factory is not sqlite3.Row:
-            c.row_factory = sqlite3.Row
+        c.row_factory = None
         rows_raw = c.execute(
-            "SELECT * FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
+            f"SELECT {_CALL_COLS_FULL} FROM calls WHERE platform = ? AND session_id = ? ORDER BY ts ASC, turn_index ASC",
             (platform, session_id),
         ).fetchall()
-        rows = [dict(r) for r in rows_raw]
-        rows_by_mod: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        rows_t = _enrich_call_tuples(rows_raw, has_turn_cols=True)
+        rows_by_mod: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
         needs_fit_mods: set[str] = set()
-        for r in rows:
-            md = str(r["model_display"])
+        for r in rows_t:
+            md = str(r[_I_MODEL])
             rows_by_mod[md].append(r)
             # Only fit/query 30d fallback for models that actually have calls lacking native TTFT/decode timing
-            if not r.get("has_native_timing") and r.get("ttft_sec") is None and r.get("decode_sec") is None:
+            if not r[_I_NATIVE] and r[_I_TTFT] is None and r[_I_DEC] is None:
                 needs_fit_mods.add(md)
-        ref_end_ts = float(rows[-1]["ts"]) + 60.0 if rows else now
+        ref_end_ts = float(rows_t[-1][_I_TS]) + 60.0 if rows_t else now
         cut30 = ref_end_ts - 30 * 86400
         fit_bucket = int(ref_end_ts // 300)
         for md in needs_fit_mods:
             m_sess_rows = rows_by_mod[md]
-            mfit = estimate_ttft_otps(m_sess_rows)
+            mfit = _estimate_ttft_otps_pts(_extract_fit_pts_t(m_sess_rows))
             if mfit is None:
                 fk = (platform, md, fit_bucket)
                 hit = False
@@ -1720,18 +1970,13 @@ def get_session_all_turns(
                         mfit = cached_mfit
                         hit = True
                 if not hit:
-                    prev_rf = c.row_factory
-                    c.row_factory = None
-                    try:
-                        ref_raw = c.execute(
-                            "SELECT ts, output_tokens, duration_sec FROM calls "
-                            "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
-                            "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
-                            "ORDER BY ts ASC",
-                            (platform, md, cut30, ref_end_ts),
-                        ).fetchall()
-                    finally:
-                        c.row_factory = prev_rf
+                    ref_raw = c.execute(
+                        "SELECT ts, output_tokens, duration_sec FROM calls "
+                        "WHERE platform = ? AND model_display = ? AND ts >= ? AND ts < ? "
+                        "AND duration_sec IS NOT NULL AND is_retry = 0 AND is_error = 0 "
+                        "ORDER BY ts ASC",
+                        (platform, md, cut30, ref_end_ts),
+                    ).fetchall()
                     ref_ts: list[float] = []
                     ref_pts: list[tuple[int, float]] = []
                     for r_ts, o_x, d_x in ref_raw:
@@ -1760,11 +2005,11 @@ def get_session_all_turns(
             c.row_factory = prev_outer_rf
 
     now_year = time.localtime(now).tm_year
-    turns, _ = _build_turn_list(rows, now, fit_map=fit_map, now_year=now_year)
-    turns_ver = _compute_turns_ver_from_dicts(rows)
-    gap_bins = _build_session_gap_bins(rows)
-    first_ts = float(rows[0]["ts"]) if rows else 0.0
-    last_ts = float(rows[-1]["ts"]) if rows else 0.0
+    turns, _ = _build_turn_list_t(rows_t, now, fit_map=fit_map, now_year=now_year)
+    turns_ver = _compute_turns_ver_from_enriched(rows_t)
+    gap_bins = _build_session_gap_bins_t(rows_t)
+    first_ts = float(rows_t[0][_I_TS]) if rows_t else 0.0
+    last_ts = float(rows_t[-1][_I_TS]) if rows_t else 0.0
     started_at, started_full = _fmt_short_and_full_dt(first_ts, now_year)
     last_active_at, last_active_full = _fmt_short_and_full_dt(last_ts, now_year)
     return {
@@ -4728,15 +4973,13 @@ def _build_live_snapshot_attempt(
                             if len(c_win_rows) > 40:
                                 for px in c_win_rows[:-40]:
                                     c_seed[px[_I_SID]] = (px[_I_MODEL], float(px[_I_TS]))
-                            c_disp_dicts = [
-                                _tuple_to_turn_dict(x, cm_override=cm_get(id(x))) for x in c_win_rows[-40:]
-                            ]
-                            c_turns, _ = _build_turn_list(
-                                c_disp_dicts,
+                            c_turns, _ = _build_turn_list_t(
+                                c_win_rows[-40:],
                                 now,
                                 fit_map=c_fit_map,
                                 now_year=now_year,
                                 prev_seed_by_sid=c_seed,
+                                cm_by_id=cm_by_id,
                             )
                             c_truncated = c_total_calls > len(c_turns)
                         else:
@@ -4827,19 +5070,17 @@ def _build_live_snapshot_attempt(
                             for px in disp_source[:-60]:
                                 s_seed[px[_I_SID]] = (px[_I_MODEL], float(px[_I_TS]))
                         use_cm_override = not (is_cross and main_full and not mod)
-                        disp_dicts = [
-                            _tuple_to_turn_dict(x, cm_override=(cm_get(id(x)) if use_cm_override else None))
-                            for x in disp_source[-60:]
-                        ]
-                        turns_out, _ = _build_turn_list(
-                            disp_dicts,
+                        disp_slice = disp_source[-60:]
+                        turns_out, _ = _build_turn_list_t(
+                            disp_slice,
                             now,
                             fit_map=s_fit_map,
                             now_year=now_year,
                             prev_seed_by_sid=s_seed,
+                            cm_by_id=(cm_by_id if use_cm_override else None),
                         )
                         sess_gap_bins = _build_session_gap_bins_t(disp_source)
-                        s_truncated = main_calls_cnt > len(disp_dicts)
+                        s_truncated = main_calls_cnt > len(disp_slice)
                     else:
                         if is_cross:
                             fb = filtered_root_bounds.get((spf, root_sid))
@@ -5215,19 +5456,99 @@ def _parse_archive_month_bounds(month: str) -> tuple[float, float] | None:
         return None
 
 
+def _aggregate_archive_month_rows(rows: list[Any]) -> list[dict[str, Any]]:
+    by_month: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        ym = str(r[0] or "").strip()
+        if len(ym) != 7:
+            continue
+        entry = by_month.setdefault(
+            ym,
+            {"month": ym, "sessions": 0, "calls": 0, "totTok": 0, "costUsd": 0.0, "byPf": {}},
+        )
+        pf_name = str(r[1] or "")
+        calls_v = int(r[2] or 0)
+        sess_v = int(r[3] or 0)
+        tot_v = int(r[4] or 0)
+        cost_v = float(r[5] or 0.0)
+        entry["calls"] += calls_v
+        entry["sessions"] += sess_v
+        entry["totTok"] += tot_v
+        entry["costUsd"] += cost_v
+        if pf_name:
+            entry["byPf"][pf_name] = entry["byPf"].get(pf_name, 0) + sess_v
+    out: list[dict[str, Any]] = []
+    for ym in sorted(by_month.keys(), reverse=True):
+        e = by_month[ym]
+        out.append(
+            {
+                "month": ym,
+                "sessions": e["sessions"],
+                "calls": e["calls"],
+                "totTokM": round(e["totTok"] / 1_000_000.0, 2),
+                "costUsd": round(e["costUsd"], 2),
+                "byPf": e["byPf"],
+            }
+        )
+    return out
+
+
 def list_archive_months(
     store: TelemetryStore,
     *,
     con: sqlite3.Connection | None = None,
 ) -> list[dict[str, Any]]:
-    """List all calendar months (`YYYY-MM`) present in local SQLite history with compact stats."""
+    """List all calendar months (`YYYY-MM`) present in local SQLite history with closed-month caching.
+
+    Closed historical months (`ts < current_local_month_start`) are cached keyed by
+    `(db_epoch, archive_hist_epoch, current_ym, local_tz_sig)`; routine calls only scan
+    the current calendar month (`ts >= cur_month_start_ts`) using `idx_calls_ts_turn`.
+    """
+    now_dt = datetime.now().astimezone()
+    cur_ym = now_dt.strftime("%Y-%m")
+    cur_month_start_ts = datetime(now_dt.year, now_dt.month, 1).timestamp()
+    utc_off = now_dt.utcoffset()
+    tz_sig = (time.tzname, int(utc_off.total_seconds()) if utc_off is not None else 0)
+
+    get_hist = getattr(store, "get_cached_archive_hist", None)
+    put_hist = getattr(store, "put_cached_archive_hist", None)
+    can_cache_hist = callable(get_hist) and callable(put_hist)
+    hist_key: tuple[Any, ...] = (
+        int(getattr(store, "db_epoch", 0)),
+        int(getattr(store, "_archive_hist_epoch", 0)),
+        cur_ym,
+        tz_sig,
+    )
+    hist_months = get_hist(hist_key) if can_cache_hist else None
+
     own_con: sqlite3.Connection | None = None
     c = con
     try:
         if c is None:
             own_con = store._connect(readonly=True)
             c = own_con
-        rows = c.execute(
+        if hist_months is None:
+            hist_rows = c.execute(
+                """
+                SELECT strftime('%Y-%m', c.ts, 'unixepoch', 'localtime') AS ym,
+                       c.platform,
+                       COUNT(*) AS calls,
+                       COUNT(DISTINCT COALESCE(NULLIF(s.parent_session_id, ''), c.session_id)) AS sess,
+                       SUM(c.total_tokens) AS tot_tok,
+                       SUM(c.cost_usd) AS cost_usd
+                FROM calls c
+                LEFT JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
+                WHERE c.ts > 86400 AND c.ts < ?
+                GROUP BY ym, c.platform
+                ORDER BY ym DESC, c.platform ASC
+                """,
+                (cur_month_start_ts,),
+            ).fetchall()
+            hist_months = _aggregate_archive_month_rows(hist_rows)
+            if can_cache_hist:
+                put_hist(hist_key, hist_months)
+
+        cur_rows = c.execute(
             """
             SELECT strftime('%Y-%m', c.ts, 'unixepoch', 'localtime') AS ym,
                    c.platform,
@@ -5237,45 +5558,19 @@ def list_archive_months(
                    SUM(c.cost_usd) AS cost_usd
             FROM calls c
             LEFT JOIN sessions s ON s.platform = c.platform AND s.session_id = c.session_id
-            WHERE c.ts > 86400
+            WHERE c.ts >= ?
             GROUP BY ym, c.platform
             ORDER BY ym DESC, c.platform ASC
-            """
+            """,
+            (cur_month_start_ts,),
         ).fetchall()
-        by_month: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            ym = str(r[0] or "").strip()
-            if len(ym) != 7:
-                continue
-            entry = by_month.setdefault(
-                ym,
-                {"month": ym, "sessions": 0, "calls": 0, "totTok": 0, "costUsd": 0.0, "byPf": {}},
-            )
-            pf_name = str(r[1] or "")
-            calls_v = int(r[2] or 0)
-            sess_v = int(r[3] or 0)
-            tot_v = int(r[4] or 0)
-            cost_v = float(r[5] or 0.0)
-            entry["calls"] += calls_v
-            entry["sessions"] += sess_v
-            entry["totTok"] += tot_v
-            entry["costUsd"] += cost_v
-            if pf_name:
-                entry["byPf"][pf_name] = entry["byPf"].get(pf_name, 0) + sess_v
-        out: list[dict[str, Any]] = []
-        for ym in sorted(by_month.keys(), reverse=True):
-            e = by_month[ym]
-            out.append(
-                {
-                    "month": ym,
-                    "sessions": e["sessions"],
-                    "calls": e["calls"],
-                    "totTokM": round(e["totTok"] / 1_000_000.0, 2),
-                    "costUsd": round(e["costUsd"], 2),
-                    "byPf": e["byPf"],
-                }
-            )
-        return out
+        cur_months = _aggregate_archive_month_rows(cur_rows)
+        if not cur_months:
+            return hist_months
+        merged_by_ym: dict[str, dict[str, Any]] = {m["month"]: m for m in hist_months}
+        for cm in cur_months:
+            merged_by_ym[cm["month"]] = cm
+        return [merged_by_ym[ym] for ym in sorted(merged_by_ym.keys(), reverse=True)]
     finally:
         if own_con is not None:
             try:

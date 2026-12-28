@@ -7,6 +7,7 @@ Stores normalized CallEvents and SessionMeta under ~/.cache/agent-confluo/index.
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -188,6 +189,10 @@ class TelemetryStore:
         self._annual_activity_cache: OrderedDict[
             tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]
         ] = OrderedDict()
+        self._annual_pf_sql_cache: OrderedDict[tuple[str, str, str, int], dict[tuple[int, int, int], int]] = OrderedDict()
+        self._codex_sids_cache: tuple[tuple[int, int], set[str]] | None = None
+        self._archive_hist_epoch: int = 0
+        self._archive_hist_cache: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
         self._turns_ver_cache: dict[tuple[str, str], str] = {}
         self._turns_ver_sig: tuple[int, Any] | None = None
         self._source_summary_cache: tuple[tuple[Any, ...], dict[str, bool], list[dict[str, Any]]] | None = None
@@ -223,6 +228,9 @@ class TelemetryStore:
                 pass
         with self._mem_cache_lock:
             self._annual_activity_cache.clear()
+            self._annual_pf_sql_cache.clear()
+            self._codex_sids_cache = None
+            self._archive_hist_cache = None
             self._turns_ver_cache.clear()
             self._turns_ver_sig = None
             self._source_summary_cache = None
@@ -427,6 +435,7 @@ class TelemetryStore:
             candidates.append(tp)
             candidates.append(tp.with_name(f"{tp.name}-wal"))
             candidates.append(tp.with_name(f"{tp.name}-shm"))
+            candidates.append(tp.with_name(f"{tp.name}-journal"))
         for sdb in discover_skydive_dbs(self.skydive_root):
             candidates.append(sdb)
             candidates.append(sdb.with_name(f"{sdb.name}-wal"))
@@ -1921,6 +1930,9 @@ class TelemetryStore:
                 self._pending_tail_committed: dict[str, tuple[Any, Any, Any]] = {}
                 self._pending_displaced_turn_keys: set[tuple[str, str]] = set()
                 self._pending_changed_dims: set[tuple[str, str, str]] = set()
+                self._pending_min_mutated_ts: float | None = None
+                min_mutated_ts: float | None = None
+                parent_edges_mutated = False
                 try:
                     for pf, path, res, resume_st, out_st in parsed_files:
                         _ensure_write_tx()
@@ -1988,10 +2000,12 @@ class TelemetryStore:
                         touched_turn_keys.update(self._pending_displaced_turn_keys)
                     if self._pending_changed_dims:
                         changed_dims.update(self._pending_changed_dims)
+                    min_mutated_ts = self._pending_min_mutated_ts
                     self._active_tail_hints = {}
                     self._pending_tail_committed = {}
                     self._pending_displaced_turn_keys = set()
                     self._pending_changed_dims = set()
+                    self._pending_min_mutated_ts = None
 
                 # Reconcile & index ephemeral `codex-bridge` fallback sources strictly AFTER real Codex rollouts
                 # so authoritative `~/.codex/sessions/` files always win by `thread_id` with zero double-counting.
@@ -2117,6 +2131,7 @@ class TelemetryStore:
                         )
                         if cur.rowcount:
                             meta_updated += cur.rowcount
+                            parent_edges_mutated = True
                             changed_platforms.add("Codex")
                             for rf_row in con.execute(
                                 "SELECT file_path FROM sessions WHERE platform = 'Codex' AND session_id = ?",
@@ -2522,7 +2537,44 @@ class TelemetryStore:
 
                         if cur_installed is not None:
                             self._known_installed_pfs = cur_installed
-                        self._annual_activity_cache.clear()
+                        if global_dim_bump:
+                            self._annual_activity_cache.clear()
+                            self._annual_pf_sql_cache.clear()
+                            self._codex_sids_cache = None
+                        else:
+                            # Platform-scoped & client-scoped invalidation: preserve untouched platforms/clients!
+                            for ak in [k for k in self._annual_pf_sql_cache if k[0] in changed_platforms]:
+                                self._annual_pf_sql_cache.pop(ak, None)
+                            if "Codex" in changed_platforms:
+                                self._codex_sids_cache = None
+                            touched_clients = {"all"}
+                            if changed_dims:
+                                for _dpf, _dmod, dcli in changed_dims:
+                                    if dcli == "*":
+                                        touched_clients.update(("native", "t3"))
+                                    else:
+                                        touched_clients.add(dcli)
+                            else:
+                                touched_clients.update(("native", "t3"))
+                            for ak in [
+                                k for k in self._annual_activity_cache
+                                if len(k) < 2 or k[1] in touched_clients
+                            ]:
+                                self._annual_activity_cache.pop(ak, None)
+                        now_dt_m = datetime.fromtimestamp(time.time())
+                        cur_month_start_ts = datetime(now_dt_m.year, now_dt_m.month, 1).timestamp()
+                        if (
+                            external_db_gen_advanced
+                            or db_file_replaced
+                            or removed
+                            or bridge_pruned > 0
+                            or t3_calls_mutated
+                            or parent_edges_mutated
+                            or not was_synced
+                            or (min_mutated_ts is not None and min_mutated_ts < cur_month_start_ts)
+                        ):
+                            self._archive_hist_epoch += 1
+                            self._archive_hist_cache = None
                         self._source_summary_cache = None
                     elif cur_installed is not None and self._known_installed_pfs is None:
                         self._known_installed_pfs = cur_installed
@@ -2533,6 +2585,9 @@ class TelemetryStore:
                         self.aux_revision += 1
                     if not was_synced:
                         self._annual_activity_cache.clear()
+                        self._annual_pf_sql_cache.clear()
+                        self._codex_sids_cache = None
+                        self._archive_hist_cache = None
                         self._source_summary_cache = None
                     prev_db_gen = int(self._last_db_gen)
                     if (
@@ -2872,14 +2927,22 @@ class TelemetryStore:
                 return False
 
             # Apply minimal differential deletes & upserts (no full DELETE + re-INSERT of unchanged rows!)
+            def _note_mutated_ts(ts_val: float) -> None:
+                cur_m = getattr(self, "_pending_min_mutated_ts", None)
+                if cur_m is None or ts_val < cur_m:
+                    self._pending_min_mutated_ts = ts_val
+
             dims_out = getattr(self, "_pending_changed_dims", None)
-            if displaced_other_rows and isinstance(dims_out, set):
-                dims_out.add((res.platform, "*", "*"))
+            if displaced_other_rows:
+                _note_mutated_ts(0.0)
+                if isinstance(dims_out, set):
+                    dims_out.add((res.platform, "*", "*"))
             del_call_pks = [pk for pk in old_calls_by_pk if pk not in call_cmp_by_pk]
             if del_call_pks:
-                if isinstance(dims_out, set):
-                    for dpk in del_call_pks:
-                        oc = old_calls_by_pk[dpk]
+                for dpk in del_call_pks:
+                    oc = old_calls_by_pk[dpk]
+                    _note_mutated_ts(float(oc[3]))
+                    if isinstance(dims_out, set):
                         dims_out.add((str(oc[0]), str(oc[5]), str(oc[7])))
                 con.executemany(
                     "DELETE FROM calls WHERE platform = ? AND call_id = ? AND file_path = ?",
@@ -2887,6 +2950,7 @@ class TelemetryStore:
                 )
             del_sess_pks = [pk for pk in old_sess_by_pk if pk not in sess_by_pk]
             if del_sess_pks:
+                _note_mutated_ts(0.0)
                 if isinstance(dims_out, set):
                     for dspk in del_sess_pks:
                         os_r = old_sess_by_pk[dspk]
@@ -2920,6 +2984,8 @@ class TelemetryStore:
                     # normal updated_ts bumps from appended calls are already covered by exact call diffs below!
                     if old_sv is None or old_sv[:6] != sval[:6] or old_sv[7:] != sval[7:]:
                         sess_meta_changed = True
+                        if old_sv is None or old_sv[8] != sval[8]:
+                            _note_mutated_ts(0.0)
                         if isinstance(dims_out, set):
                             dims_out.add((str(sval[0]), "*", str(sval[3])))
                             if old_sv is not None and old_sv[3] != sval[3]:
@@ -2946,6 +3012,9 @@ class TelemetryStore:
                 old_cc = old_calls_by_pk.get(cpk)
                 if old_cc != ccmp:
                     diff_call_rows.append(insert_call_by_pk[cpk])
+                    _note_mutated_ts(float(ccmp[3]))
+                    if old_cc is not None:
+                        _note_mutated_ts(float(old_cc[3]))
                     if isinstance(dims_out, set):
                         dims_out.add((str(ccmp[0]), str(ccmp[5]), str(ccmp[7])))
                         if old_cc is not None and (old_cc[5] != ccmp[5] or old_cc[7] != ccmp[7]):
@@ -2958,6 +3027,15 @@ class TelemetryStore:
             return True
 
         # New file not yet in indexed_files
+        cur_min_ts = getattr(self, "_pending_min_mutated_ts", None)
+        if displaced_other_rows:
+            cur_min_ts = 0.0
+        for ccmp in call_cmp_by_pk.values():
+            cts = float(ccmp[3])
+            if cur_min_ts is None or cts < cur_min_ts:
+                cur_min_ts = cts
+        if cur_min_ts is not None:
+            self._pending_min_mutated_ts = cur_min_ts
         dims_out = getattr(self, "_pending_changed_dims", None)
         if isinstance(dims_out, set):
             if displaced_other_rows:
@@ -3088,11 +3166,15 @@ class TelemetryStore:
                 self._last_db_gen = obs
                 self.revision += 1
                 self.db_epoch += 1
+                self._archive_hist_epoch += 1
+                self._archive_hist_cache = None
                 self._dim_rev_floor = self.revision
                 self.client_revisions["all"] = self.revision
                 self.client_revisions["native"] = self.revision
                 self.client_revisions["t3"] = self.revision
                 self._annual_activity_cache.clear()
+                self._annual_pf_sql_cache.clear()
+                self._codex_sids_cache = None
                 self._turns_ver_cache.clear()
                 self._turns_ver_sig = None
                 self._source_summary_cache = None
@@ -3166,6 +3248,56 @@ class TelemetryStore:
             return True
 
     set_cached_annual_activity = put_cached_annual_activity
+
+    def get_cached_annual_pf_sql(
+        self,
+        key: tuple[str, str, str, int],
+    ) -> dict[tuple[int, int, int], int] | None:
+        with self._mem_cache_lock:
+            hit = self._annual_pf_sql_cache.get(key)
+            if hit is not None:
+                self._annual_pf_sql_cache.move_to_end(key)
+                return dict(hit)
+            return None
+
+    def put_cached_annual_pf_sql(
+        self,
+        key: tuple[str, str, str, int],
+        value: dict[tuple[int, int, int], int],
+    ) -> None:
+        with self._mem_cache_lock:
+            self._annual_pf_sql_cache[key] = dict(value)
+            self._annual_pf_sql_cache.move_to_end(key)
+            while len(self._annual_pf_sql_cache) > 32:
+                self._annual_pf_sql_cache.popitem(last=False)
+
+    def get_cached_codex_sids(self, cdx_rev: int, db_epoch: int) -> set[str] | None:
+        with self._mem_cache_lock:
+            hit = self._codex_sids_cache
+            if hit is not None and hit[0] == (cdx_rev, db_epoch):
+                return set(hit[1])
+            return None
+
+    def put_cached_codex_sids(self, cdx_rev: int, db_epoch: int, sids: set[str]) -> None:
+        with self._mem_cache_lock:
+            self._codex_sids_cache = ((cdx_rev, db_epoch), set(sids))
+
+    def get_cached_archive_hist(self, key: tuple[Any, ...]) -> list[dict[str, Any]] | None:
+        with self._mem_cache_lock:
+            hit = self._archive_hist_cache
+            if hit is not None and hit[0] == key:
+                return [
+                    {**m, "byPf": dict(m.get("byPf") or {})}
+                    for m in hit[1]
+                ]
+            return None
+
+    def put_cached_archive_hist(self, key: tuple[Any, ...], months: list[dict[str, Any]]) -> None:
+        with self._mem_cache_lock:
+            self._archive_hist_cache = (
+                key,
+                [{**m, "byPf": dict(m.get("byPf") or {})} for m in months],
+            )
 
     def get_codex_historical_daily_tokens(self, existing_session_ids: set[str]) -> dict[tuple[int, int, int], int]:
         """Cached zero-side-effect read of pruned Codex historical daily tokens (decoupled from non-Codex revisions)."""

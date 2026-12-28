@@ -1673,10 +1673,28 @@ def parse_agy_file(
                     continue
                 gm_list = by_step.get(si) if si is not None else None
                 gm: dict[str, Any] | None = None
+                ev_is_err_or_zero = bool(
+                    ev.is_error or (ev.uncached_input == 0 and ev.cache_read_tokens == 0 and ev.output_tokens == 0)
+                )
+
+                def _is_zero_token_err_gm(cand_obj: dict[str, Any]) -> bool:
+                    has_tok = (
+                        safe_int(cand_obj.get("uncached_in")) > 0
+                        or safe_int(cand_obj.get("cache_read")) > 0
+                        or safe_int(cand_obj.get("output_tokens")) > 0
+                    )
+                    return (not has_tok) and (
+                        bool(str(cand_obj.get("error_msg") or "").strip())
+                        or safe_int(cand_obj.get("retry_count")) > 0
+                    )
+
                 if gm_list:
-                    # Prefer exact token match among unused attempts at this step, else first unused attempt
+                    # Prefer exact token match among unused attempts at this step; fallback skips 0-token error rows
+                    # for successful transcript turns so an earlier failed retry never overwrites a completed call.
                     for cand_g in gm_list:
                         if cand_g["gm_idx"] in used_gm:
+                            continue
+                        if _is_zero_token_err_gm(cand_g) and not ev_is_err_or_zero:
                             continue
                         if (
                             cand_g["output_tokens"] == ev.output_tokens
@@ -1687,9 +1705,12 @@ def parse_agy_file(
                             break
                     if gm is None:
                         for cand_g in gm_list:
-                            if cand_g["gm_idx"] not in used_gm:
-                                gm = cand_g
-                                break
+                            if cand_g["gm_idx"] in used_gm:
+                                continue
+                            if _is_zero_token_err_gm(cand_g) and not ev_is_err_or_zero:
+                                continue
+                            gm = cand_g
+                            break
                 if gm is not None and gm["gm_idx"] not in used_gm:
                     _apply_native_gen_metadata(ev, gm)
                     rid_v = str(gm.get("response_id") or "")

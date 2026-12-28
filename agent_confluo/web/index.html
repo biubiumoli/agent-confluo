@@ -2729,7 +2729,7 @@ const ST = {
   installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:null,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
-  connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, observedRev:null, observedQuotaRev:null, observedCloudSyncedAt:0, appliedRev:null, appliedQuotaRev:null, appliedCloudSyncedAt:0, pendingRefresh:false, pendingQuotaChanged:false, unavailableScopes:new Map(), scopeNotice:null, lastCheckTs:0, lastCheckScanMs:null, serverVersion:null, serverHtmlEtag:null, uiUpgradeAvailable:false, uiUpgradeVer:'', extThemesDir:'', extThemeCount:0,
+  connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, observedRev:null, observedQuotaRev:null, observedAuxRev:null, observedCloudSyncedAt:0, appliedRev:null, appliedQuotaRev:null, appliedAuxRev:null, appliedCloudSyncedAt:0, pendingRefresh:false, pendingQuotaChanged:false, unavailableScopes:new Map(), scopeNotice:null, lastCheckTs:0, lastCheckScanMs:null, serverVersion:null, serverHtmlEtag:null, uiUpgradeAvailable:false, uiUpgradeVer:'', extThemesDir:'', extThemeCount:0,
   committedScope:{ rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, sessPage:1 },
   openSids:new Set(), sessSub:{}, sessScope:{},
   foldBatchOneTurn:true, openBatchGroups:new Set(), batchGroupPage:{},
@@ -3303,10 +3303,50 @@ function applyThemeTokens(t) {
 let _lastArtRenderKey = null;
 let _dynArtSlots = { quotaMid: '', quotaPadL: 0, verMid: '', sessFoot: '' };
 const _bgDecodeCache = new Map();
+const _BG_DECODE_CACHE_MAX = 4;
 let _bgImgLoadBound = false;
 let _bgSwapSeq = 0;
 let _themeRafId = 0;
 const _prewarmedGroups = new Set();
+
+function _shouldPrewarmImages() {
+  try {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn && (conn.saveData || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g')) return false;
+  } catch (_) {}
+  return true;
+}
+
+function _releaseDecodedBgImage(img) {
+  if (!img) return;
+  try {
+    if (typeof img.close === 'function') {
+      img.close();
+      return;
+    }
+    img.onload = null;
+    img.onerror = null;
+    img.src = '';
+  } catch (_) {}
+}
+
+function _evictBgDecodeCache() {
+  if (_bgDecodeCache.size <= _BG_DECODE_CACHE_MAX) return;
+  const activeSrc = document.getElementById('ambient-bg-img')?.dataset?.bgOrigSrc || '';
+  for (const [k, v] of _bgDecodeCache.entries()) {
+    if (_bgDecodeCache.size <= _BG_DECODE_CACHE_MAX) break;
+    if (activeSrc && k === activeSrc) continue;
+    _bgDecodeCache.delete(k);
+    _releaseDecodedBgImage(v);
+  }
+  while (_bgDecodeCache.size > _BG_DECODE_CACHE_MAX) {
+    const oldestKey = _bgDecodeCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestImg = _bgDecodeCache.get(oldestKey);
+    _bgDecodeCache.delete(oldestKey);
+    _releaseDecodedBgImage(oldestImg);
+  }
+}
 
 function getThemeBgSrc(t) {
   if (!t || !t.art) return '';
@@ -3315,24 +3355,36 @@ function getThemeBgSrc(t) {
 
 function prewarmImageSrc(src, highPriority = false) {
   if (!src) return null;
+  if (!highPriority && !_shouldPrewarmImages()) return null;
   if (_bgDecodeCache.has(src)) {
     const cached = _bgDecodeCache.get(src);
-    if (cached && !(cached.complete && cached.naturalWidth === 0)) return cached;
+    if (cached && !(cached.complete && cached.naturalWidth === 0)) {
+      // Refresh LRU recency
+      _bgDecodeCache.delete(src);
+      _bgDecodeCache.set(src, cached);
+      return cached;
+    }
     _bgDecodeCache.delete(src);
+    _releaseDecodedBgImage(cached);
   }
   const img = new Image();
   img.decoding = 'async';
   if ('fetchPriority' in img) img.fetchPriority = highPriority ? 'high' : 'low';
   img.addEventListener('error', () => {
-    if (_bgDecodeCache.get(src) === img) _bgDecodeCache.delete(src);
+    if (_bgDecodeCache.get(src) === img) {
+      _bgDecodeCache.delete(src);
+      _releaseDecodedBgImage(img);
+    }
   }, { once: true });
   img.src = src;
   if (img.decode) img.decode().catch(() => {});
   _bgDecodeCache.set(src, img);
+  _evictBgDecodeCache();
   return img;
 }
 
 function prewarmThemeAssets(themeId, highPriority = false) {
+  if (!highPriority && !_shouldPrewarmImages()) return;
   const t = THEMES[themeId];
   if (!t || !t.art) return;
   const bg = getThemeBgSrc(t);
@@ -3350,16 +3402,18 @@ function prewarmThemeAssets(themeId, highPriority = false) {
   }
 }
 
-function prewarmThemeGroup(grp) {
+function prewarmThemeGroup(grp, force = false) {
   if (!grp || _prewarmedGroups.has(grp)) return;
+  if (!_shouldPrewarmImages()) return;
+  if (!force && !ST.themeBarOpen) return;
   const ids = GROUPS[grp] || [];
-  const artIds = ids.filter(id => id !== ST.theme && THEMES[id] && THEMES[id].art);
+  const artIds = ids.filter(id => id !== ST.theme && THEMES[id] && THEMES[id].art).slice(0, _BG_DECODE_CACHE_MAX - 1);
   if (!artIds.length) return;
   _prewarmedGroups.add(grp);
-  // Prewarm wallpapers strictly sequentially (1-by-1) so mobile/cloud links are never saturated
+  // Prewarm up to bounded LRU budget sequentially (1-by-1) only after explicit user interaction
   let idx = 0;
   const loadNext = () => {
-    if (idx >= artIds.length) return;
+    if (idx >= artIds.length || !_shouldPrewarmImages()) return;
     if (document.visibilityState === 'hidden') {
       setTimeout(loadNext, 2000);
       return;
@@ -5654,6 +5708,7 @@ function setThemeBarOpen(open) {
         tb.scrollLeft = Math.max(0, rLeft - (tb.clientWidth - actBtn.offsetWidth) / 2);
       }
     }
+    prewarmThemeGroup(ST.tgrp, false);
   }
 }
 
@@ -5696,7 +5751,6 @@ function renderThemeBar() {
     b.ontouchstart = () => prewarmThemeAssets(b.dataset.th, true);
     b.onclick = () => switchThemeFast(b.dataset.th, false);
   });
-  prewarmThemeGroup(ST.tgrp);
 }
 
 function applyExternalThemesPayload(data, allowRender = true) {
@@ -6390,7 +6444,7 @@ function _prefetchLocalRangeSlice(rng, pf, client, mod, modPf, gen) {
   const params = new URLSearchParams({ rng, pf, client, mod: mod || '', mod_pf: modPf || '' });
   const headers = {};
   if (existing?.etag) headers['If-None-Match'] = existing.etag;
-  const fetchOpts = { cache: 'no-store', redirect: 'manual' };
+  const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
   if (Object.keys(headers).length) fetchOpts.headers = headers;
   if (ctrl) fetchOpts.signal = ctrl.signal;
   const p = (async () => {
@@ -6581,12 +6635,33 @@ function invalidateSnapshotMemCache() {
 async function prefetchCloudBundle(force = false, applyCurrent = false) {
   if ((!ST.isCloud && !isLikelyCloudHost()) || window.location.protocol === 'file:') return false;
   const revTag = `${_targetRev() ?? ''}|${_targetCloudSyncedAt()}`;
-  if (!force && _cloudBundleRev === revTag) return true;
-  if (_cloudBundlePromise) return _cloudBundlePromise;
+  if (!force && _cloudBundleRev === revTag) {
+    if (applyCurrent) {
+      const curKey = _currentScopeKey();
+      const curEntry = _snapMemCache.get(curKey);
+      const curCheck = curEntry?.data ? _validateReturnedScope(curEntry.data, { rng: ST.rng, pf: ST.pf, client: ST.client, mod: ST.mod, modPf: ST.modPf }) : null;
+      if (curEntry?.data && curCheck?.exactMatch && !_isCloudSliceUnhydrated(curEntry.data)) {
+        _applySnapshotData(curEntry.data, { skipBundlePrefetch: true, _fromCache: true });
+      }
+    }
+    return true;
+  }
+  if (_cloudBundlePromise) {
+    const ok = await _cloudBundlePromise;
+    if (ok && applyCurrent) {
+      const curKey = _currentScopeKey();
+      const curEntry = _snapMemCache.get(curKey);
+      const curCheck = curEntry?.data ? _validateReturnedScope(curEntry.data, { rng: ST.rng, pf: ST.pf, client: ST.client, mod: ST.mod, modPf: ST.modPf }) : null;
+      if (curEntry?.data && curCheck?.exactMatch && !_isCloudSliceUnhydrated(curEntry.data) && ST.snap !== curEntry.data) {
+        _applySnapshotData(curEntry.data, { skipBundlePrefetch: true, _fromCache: true });
+      }
+    }
+    return ok;
+  }
   const bundleEpoch = _snapCacheEpoch;
   _cloudBundlePromise = (async () => {
     try {
-      const resp = await fetch('/api/cloud/bundle', { cache: 'no-store', redirect: 'manual' });
+      const resp = await fetch('/api/cloud/bundle', { cache: 'no-cache', redirect: 'manual' });
       if (resp.type === 'opaqueredirect' || resp.status === 401 || resp.status === 403) {
         ST.authExpired = true;
         ST.connectionError = true;
@@ -6708,6 +6783,9 @@ function _applySnapshotData(rawData, opts = {}) {
       ST.lastQuotaRev = metaQuotaRev;
       if (ST.observedQuotaRev === null || !ST.pendingRefresh) ST.observedQuotaRev = metaQuotaRev;
     }
+    if (ST.observedAuxRev !== null) {
+      ST.appliedAuxRev = ST.observedAuxRev;
+    }
     if (_currentRevTag() !== prevRevTag && ST.unavailableScopes) {
       ST.unavailableScopes.clear();
     }
@@ -6791,7 +6869,8 @@ function _applySnapshotData(rawData, opts = {}) {
     });
   }
   if (ST.isCloud) {
-    if (!opts.skipBundlePrefetch) {
+    const curBundleRevTag = `${_targetRev() ?? ''}|${_targetCloudSyncedAt()}`;
+    if (!opts.skipBundlePrefetch && !_cloudBundlePromise && _cloudBundleRev !== curBundleRevTag) {
       setTimeout(() => prefetchCloudBundle(false, false), 120);
     }
     _registerCloudSwIfNeeded();
@@ -6803,7 +6882,7 @@ function _applySnapshotData(rawData, opts = {}) {
 async function _fetchCloudHydrationBase(reqRng, reqClient, ctrl, seq) {
   const baseRng = reqRng || ST.rng;
   const baseClient = reqClient || ST.client || 'all';
-  const fetchOpts = { cache: 'no-store', redirect: 'manual' };
+  const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
   if (ctrl) fetchOpts.signal = ctrl.signal;
 
   const fetchRawBase = async (rngArg, clientArg) => {
@@ -6993,6 +7072,30 @@ async function fetchSnapshot(opts = {}) {
       _abortLocalRangePrefetch();
     }
   }
+  // Coalesce onto an already-in-flight cloud bundle fetch so cold-start & heartbeat never double-fetch slices
+  if ((ST.isCloud || isLikelyCloudHost()) && _cloudBundlePromise) {
+    _snapInFlightKind = isBg ? 'bg' : 'user';
+    _snapInFlightSeq = seq;
+    try {
+      await _cloudBundlePromise;
+    } catch (_) {
+      // fall through to single-slice fallback
+    } finally {
+      if (_snapInFlightSeq === seq) {
+        _snapInFlightKind = null;
+        _snapInFlightSeq = 0;
+      }
+    }
+    if (seq !== _fetchSeq) return { ok: false, applied: false, aborted: true };
+    const fromBundle = _snapMemCache.get(scopeKey);
+    if (fromBundle && _isSnapEntryFresh(fromBundle, ST.rng) && _validateReturnedScope(fromBundle.data, reqScope).exactMatch && !_isCloudSliceUnhydrated(fromBundle.data)) {
+      if (opts.skipIfModalOpen && document.getElementById('modal-mask')?.classList.contains('open')) {
+        return { ok: true, applied: false };
+      }
+      _applySnapshotData(fromBundle.data, { ...opts, skipBundlePrefetch: true, _fromCache: true });
+      return { ok: true, applied: true, fromCache: true };
+    }
+  }
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   _snapAbortCtrl = ctrl;
   _snapInFlightKind = isBg ? 'bg' : 'user';
@@ -7008,7 +7111,7 @@ async function fetchSnapshot(opts = {}) {
   if (!opts.noEtag && !ST.isCloud && existingEntry?.etag) {
     fetchHeaders['If-None-Match'] = existingEntry.etag;
   }
-  const fetchOpts = { cache: 'no-store', redirect: 'manual' };
+  const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
   if (Object.keys(fetchHeaders).length) fetchOpts.headers = fetchHeaders;
   if (ctrl) fetchOpts.signal = ctrl.signal;
   try {
@@ -7392,7 +7495,7 @@ async function ensureFullTurns(pf, rawId, cacheKey, opts = {}) {
   const fetchP = (async () => {
     try {
       const qs = new URLSearchParams({ pf, sid: rawId });
-      const fetchOpts = { cache: 'no-store', redirect: 'manual' };
+      const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
       if (ctrl) fetchOpts.signal = ctrl.signal;
       const resp = await fetch(`/api/session/turns?${qs.toString()}`, fetchOpts);
       if (reqSeq !== _turnsReqSeq.get(cacheKey) || epoch !== ST.turnsEpoch) {
@@ -7983,12 +8086,30 @@ function fmtCallPointReadoutHtml(pt, idx, totalShown, kpiKey, tpsMetric, rng, hB
     + (errSumLine ? `<div class="m-tip-sample" style="color:var(--w-tx);margin-top:2px;">${errSumLine}</div>` : '');
 }
 
+let _viewportResizeGen = 0;
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('resize', () => { _viewportResizeGen++; }, { passive: true });
+}
+
+function _createCachedRectGetter(el) {
+  let cachedRect = null;
+  let cachedGen = -1;
+  const refresh = () => {
+    cachedRect = el.getBoundingClientRect();
+    cachedGen = _viewportResizeGen;
+    return cachedRect;
+  };
+  el.addEventListener('pointerenter', refresh, { passive: true });
+  return () => (cachedRect && cachedGen === _viewportResizeGen) ? cachedRect : refresh();
+}
+
 function bindContinuousSvgHover(svgEl, W, H, pL, pR, count, showFn, resetFn) {
   if (!svgEl || count <= 0) return;
   let lastIdx = -1;
   let tapStart = null;
+  const getRect = _createCachedRectGetter(svgEl);
   const idxFromClientX = clientX => {
-    const rect = svgEl.getBoundingClientRect();
+    const rect = getRect();
     const boxW = rect.width || W, boxH = rect.height || H;
     const sc = Math.min(boxW / W, boxH / H);
     const offX = (boxW - W * sc) / 2;
@@ -8562,11 +8683,72 @@ async function openArchiveModal() {
   };
   const fmtArchTok = k => k >= 1000 ? `${(k / 1000).toFixed(2)}M` : `${Number(k || 0).toFixed(1)}k`;
 
+  let shellRenderedKey = '';
+  let searchDebounceTimer = null;
+
   const renderArchiveBody = () => {
     if (!isStillActive()) return;
     const isCloud = !!ST.isCloud;
     const curM = aState.months.find(m => m.month === aState.month);
     const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi'].filter(p => p === 'all' || ST.installed[p]);
+    const shellKey = `${isCloud ? 1 : 0}|${aState.months.map(m => `${m.month}:${m.sessions}`).join(',')}|${allPfs.join(',')}`;
+
+    if (shellKey !== shellRenderedKey || !document.getElementById('arch-rows-host')) {
+      shellRenderedKey = shellKey;
+      box.innerHTML = `
+        <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
+          <div>
+            <div id="modal-title" class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
+            <div class="p-lbl mt-0.5">${isCloud
+              ? L('按自然月只读归档历史会话（超出 30 天热窗依然随时可查）', 'Read-only monthly historical archives (browse older sessions beyond the 30d hot window)')
+              : L('直查本地 SQLite 全部历史月份（不限 30 天），点击任意会话可展开完整逐轮记录', 'Queries full local SQLite history across all calendar months; click any row to inspect turns')}</div>
+          </div>
+          <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+        </div>
+        ${aState.months.length ? `
+        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+          <div class="pill-grp flex-wrap">${aState.months.map(m => `<button type="button" data-arch-m="${escHtml(m.month)}" class="pill-b ${m.month === aState.month ? 'active' : ''}">${escHtml(m.month)} <span class="opacity-70">(${m.sessions})</span></button>`).join('')}</div>
+        </div>
+        <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <div class="pill-grp">${allPfs.map(p => `<button type="button" data-arch-pf="${escHtml(p)}" class="pill-b ${aState.pf === p ? 'active' : ''}">${p === 'all' ? L('全部平台', 'All') : escHtml(p)}</button>`).join('')}</div>
+          <input id="arch-search" type="search" value="${escHtml(aState.q)}" placeholder="${L('搜索标题 / 模型 / ID…', 'Search title / model / ID…')}" class="px-2.5 py-1 rounded-lg l5" style="background:var(--pill-bg);border:1px solid var(--edge);color:var(--ink);min-width:190px;outline:none;" />
+        </div>
+        <div id="arch-summary-host" class="mt-1.5 p-lbl"></div>` : ''}
+        <div id="arch-rows-host" class="mt-2"></div>
+        <div id="arch-pager-host"></div>`;
+
+      document.getElementById('close-modal').onclick = closeActiveModal;
+      box.querySelectorAll('[data-arch-m]').forEach(b => b.onclick = () => {
+        if (b.dataset.archM === aState.month) return;
+        aState.month = b.dataset.archM;
+        aState.page = 1;
+        aState.openKey = '';
+        loadMonth();
+      });
+      box.querySelectorAll('[data-arch-pf]').forEach(b => b.onclick = () => {
+        if (b.dataset.archPf === aState.pf) return;
+        aState.pf = b.dataset.archPf;
+        aState.page = 1;
+        aState.openKey = '';
+        if (ST.isCloud) renderArchiveBody(); else loadMonth();
+      });
+      const srch = document.getElementById('arch-search');
+      if (srch) {
+        srch.oninput = () => {
+          aState.q = srch.value;
+          aState.page = 1;
+          if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+          searchDebounceTimer = setTimeout(() => {
+            searchDebounceTimer = null;
+            if (!isStillActive()) return;
+            if (ST.isCloud) renderArchiveBody(); else loadMonth();
+          }, 150);
+        };
+      }
+    } else {
+      box.querySelectorAll('[data-arch-m]').forEach(b => b.classList.toggle('active', b.dataset.archM === aState.month));
+      box.querySelectorAll('[data-arch-pf]').forEach(b => b.classList.toggle('active', b.dataset.archPf === aState.pf));
+    }
 
     let rowsHtml = '';
     let pagerHtml = '';
@@ -8663,78 +8845,61 @@ async function openArchiveModal() {
       }
     }
 
-    box.innerHTML = `
-      <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
-        <div>
-          <div id="modal-title" class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
-          <div class="p-lbl mt-0.5">${isCloud
-            ? L('按自然月只读归档历史会话（超出 30 天热窗依然随时可查）', 'Read-only monthly historical archives (browse older sessions beyond the 30d hot window)')
-            : L('直查本地 SQLite 全部历史月份（不限 30 天），点击任意会话可展开完整逐轮记录', 'Queries full local SQLite history across all calendar months; click any row to inspect turns')}</div>
-        </div>
-        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
-      </div>
-      ${aState.months.length ? `
-      <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-        <div class="pill-grp flex-wrap">${aState.months.map(m => `<button type="button" data-arch-m="${escHtml(m.month)}" class="pill-b ${m.month === aState.month ? 'active' : ''}">${escHtml(m.month)} <span class="opacity-70">(${m.sessions})</span></button>`).join('')}</div>
-      </div>
-      <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
-        <div class="pill-grp">${allPfs.map(p => `<button type="button" data-arch-pf="${escHtml(p)}" class="pill-b ${aState.pf === p ? 'active' : ''}">${p === 'all' ? L('全部平台', 'All') : escHtml(p)}</button>`).join('')}</div>
-        <input id="arch-search" type="search" value="${escHtml(aState.q)}" placeholder="${L('搜索标题 / 模型 / ID…', 'Search title / model / ID…')}" class="px-2.5 py-1 rounded-lg l5" style="background:var(--pill-bg);border:1px solid var(--edge);color:var(--ink);min-width:190px;outline:none;" />
-      </div>
-      ${summaryTxt ? `<div class="mt-1.5 p-lbl">${escHtml(summaryTxt)}</div>` : ''}` : ''}
-      <div class="mt-2">${rowsHtml}</div>
-      ${pagerHtml}`;
-
-    document.getElementById('close-modal').onclick = closeActiveModal;
-    box.querySelectorAll('[data-arch-m]').forEach(b => b.onclick = () => {
-      if (b.dataset.archM === aState.month) return;
-      aState.month = b.dataset.archM;
-      aState.page = 1;
-      aState.openKey = '';
-      loadMonth();
-    });
-    box.querySelectorAll('[data-arch-pf]').forEach(b => b.onclick = () => {
-      if (b.dataset.archPf === aState.pf) return;
-      aState.pf = b.dataset.archPf;
-      aState.page = 1;
-      aState.openKey = '';
-      if (ST.isCloud) renderArchiveBody(); else loadMonth();
-    });
-    const srch = document.getElementById('arch-search');
-    if (srch) {
-      let sTimer = null;
-      srch.oninput = () => {
-        aState.q = srch.value;
-        aState.page = 1;
-        if (ST.isCloud) {
-          renderArchiveBody();
-        } else {
-          if (sTimer) clearTimeout(sTimer);
-          sTimer = setTimeout(() => loadMonth(), 220);
-        }
-      };
+    const sumHost = document.getElementById('arch-summary-host');
+    if (sumHost) {
+      sumHost.textContent = summaryTxt;
+      sumHost.style.display = summaryTxt ? '' : 'none';
     }
+    const rowsHost = document.getElementById('arch-rows-host');
+    if (rowsHost) rowsHost.innerHTML = rowsHtml;
+    const pagerHost = document.getElementById('arch-pager-host');
+    if (pagerHost) pagerHost.innerHTML = pagerHtml;
+
     const prevBtn = document.getElementById('arch-prev');
     if (prevBtn) prevBtn.onclick = () => { aState.page = Math.max(1, aState.page - 1); aState.openKey = ''; if (ST.isCloud) renderArchiveBody(); else loadMonth(); };
     const nextBtn = document.getElementById('arch-next');
     if (nextBtn) nextBtn.onclick = () => { aState.page += 1; aState.openKey = ''; if (ST.isCloud) renderArchiveBody(); else loadMonth(); };
-    box.querySelectorAll('[data-arch-row]').forEach(btn => btn.onclick = async () => {
-      const rk = btn.dataset.archRow, rpf = btn.dataset.archPf, rsid = btn.dataset.archSid;
-      if (aState.openKey === rk) { aState.openKey = ''; renderArchiveBody(); return; }
-      aState.openKey = rk;
-      if (!aState.turnsByKey[rk]) {
-        aState.turnsByKey[rk] = { loading: true };
-        renderArchiveBody();
-        try {
-          const resp = await fetch(`/api/session/turns?pf=${encodeURIComponent(rpf)}&sid=${encodeURIComponent(rsid)}`, { cache: 'no-store' });
-          const j = resp.ok ? await resp.json().catch(() => ({})) : {};
-          aState.turnsByKey[rk] = { loading: false, turns: Array.isArray(j.turns) ? j.turns : [], cloudMissing: Boolean(j.cloudMissing) };
-        } catch (_) {
-          aState.turnsByKey[rk] = { loading: false, turns: [], cloudMissing: ST.isCloud };
+    if (rowsHost) {
+      rowsHost.querySelectorAll('[data-arch-row]').forEach(btn => btn.onclick = async () => {
+        const rk = btn.dataset.archRow, rpf = btn.dataset.archPf, rsid = btn.dataset.archSid;
+        if (aState.openKey === rk) { aState.openKey = ''; renderArchiveBody(); return; }
+        aState.openKey = rk;
+        if (!aState.turnsByKey[rk]) {
+          aState.turnsByKey[rk] = { loading: true };
+          renderArchiveBody();
+          try {
+            const resp = await fetch(`/api/session/turns?pf=${encodeURIComponent(rpf)}&sid=${encodeURIComponent(rsid)}`, { cache: 'no-cache' });
+            const j = resp.ok ? await resp.json().catch(() => ({})) : {};
+            aState.turnsByKey[rk] = { loading: false, turns: Array.isArray(j.turns) ? j.turns : [], cloudMissing: Boolean(j.cloudMissing) };
+          } catch (_) {
+            aState.turnsByKey[rk] = { loading: false, turns: [], cloudMissing: ST.isCloud };
+          }
         }
+        renderArchiveBody();
+      });
+    }
+  };
+
+  const prefetchArchiveMonths = async (monthList) => {
+    if (!ST.isCloud || !Array.isArray(monthList) || !monthList.length) return;
+    const targets = monthList.filter(m => m && !_archCache.byMonth[m]).slice(0, 3);
+    if (!targets.length) return;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < targets.length && isStillActive()) {
+        const ym = targets[cursor++];
+        if (_archCache.byMonth[ym]) continue;
+        try {
+          const r = await fetch(`/api/sessions/archive?${new URLSearchParams({ month: ym }).toString()}`, { cache: 'no-cache' });
+          if (r.ok) {
+            const d = await r.json();
+            if (d && d.ok) _archCache.byMonth[ym] = d;
+          }
+        } catch (_) {}
       }
-      renderArchiveBody();
-    });
+    };
+    const concurrency = Math.min(2, targets.length);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
   };
 
   const loadMonth = async () => {
@@ -8753,7 +8918,7 @@ async function openArchiveModal() {
       const qs = ST.isCloud
         ? new URLSearchParams({ month: aState.month })
         : new URLSearchParams({ month: aState.month, pf: aState.pf, q: aState.q, page: String(aState.page), page_size: String(aState.pageSize) });
-      const resp = await fetch(`/api/sessions/archive?${qs.toString()}`, { cache: 'no-store' });
+      const resp = await fetch(`/api/sessions/archive?${qs.toString()}`, { cache: 'no-cache' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       if (!isStillActive()) return;
@@ -8774,7 +8939,7 @@ async function openArchiveModal() {
   _activateModalFocus(false);
   if (!isLive) return;
   try {
-    const resp = await fetch('/api/sessions/archive?list=1', { cache: 'no-store' });
+    const resp = await fetch('/api/sessions/archive?list=1', { cache: 'no-cache' });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     if (!isStillActive()) return;
@@ -8782,6 +8947,9 @@ async function openArchiveModal() {
     if (aState.months.length) {
       aState.month = aState.months[0].month;
       await loadMonth();
+      if (ST.isCloud && aState.months.length > 1) {
+        prefetchArchiveMonths(aState.months.slice(1).map(m => m.month));
+      }
     } else {
       aState.loading = false;
       renderArchiveBody();
@@ -10157,24 +10325,35 @@ let _lastQuotaRenderKey = null;
 let _lastActRenderKey = null;
 let _lastActCache = null;
 let _lastActVals = null;
+let _lastRenderSnapRef = null;
+let _renderSnapSeq = 0;
+let _lastHeaderKey = null;
+let _lastVerdictKey = null;
+let _lastKpiBaseKey = null;
+let _lastMainChartKey = null;
+let _lastDonutKey = null;
+let _lastPlatCardsKey = null;
+let _lastModelsKey = null;
+let _lastTpsKey = null;
+let _lastGapKey = null;
+let _lastBarKey = null;
+let _lastHeatKey = null;
+let _lastSessionsKey = null;
+let _lastSessMaps = null;
+const _sectionWireState = {};
 
 function render(opts = {}) {
   hideAllFixedTips();
-  syncStaticI18n();
   const ep = estPfx();
   const t = THEMES[ST.theme];
   if (!opts.skipThemeChrome) {
+    syncStaticI18n();
     applyThemeTokens(t);
     renderThemeBar();
     renderSupportingArt(t);
+    renderLiveBadge();
+    renderUiReloadBadge();
   }
-  renderLiveBadge();
-  renderUiReloadBadge();
-
-  document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
-  document.querySelectorAll('.dm-b').forEach(x => x.classList.toggle('active', x.dataset.dm === ST.dm));
-  document.querySelectorAll('.tm-b').forEach(x => x.classList.toggle('active', x.dataset.tm === ST.tm));
-  document.querySelectorAll('.bm-b').forEach(x => x.classList.toggle('active', x.dataset.bm === ST.bm));
 
   const isHttpInitErr = window.location.protocol !== 'file:' && !ST.serverConnected && ST.connectionError;
   const snap = (ST.serverConnected && ST.snap)
@@ -10182,6 +10361,19 @@ function render(opts = {}) {
     : isHttpInitErr
     ? { meta:{ mode:'error' }, installed:{}, sources:[], quotas:[], actDays:[], actMonthCols:[], kpi:{ totTokM:0, outM:0, costUsd:0, savedUsd:0, cachePct:0, warmCachePct:0, cacheWritePct:null, visTps:0, rawSubTxt:'OTPS N/A', calls:0, sess:0, wastePct:0, missCnt:0, barSummary:'无法连接本地服务，请点击右上角重试' }, harnesses:[], series:{ labels:[], unit:'', byPf:{}, agg:{} }, models:[], diagnostics:{ lenBins:[], gapBins:[], hours:[] }, sessions:[] }
     : buildOfflineSnapshot();
+  if (snap !== _lastRenderSnapRef) {
+    _lastRenderSnapRef = snap;
+    _renderSnapSeq++;
+  }
+  const installedSig = Object.keys(ST.installed).filter(k => ST.installed[k]).sort().join(',');
+  const baseKey = `${_renderSnapSeq}|${ST.theme}|${ST.lang}|${ST.rng}|${ST.pf}|${ST.client}|${ST.mod || ''}|${ST.modPf || ''}|${ST.serverMode}|${ST.serverConnected ? 1 : 0}|${ST.isCloud ? 1 : 0}|${installedSig}`;
+
+  if (!opts.skipThemeChrome) {
+    document.querySelectorAll('.rng-b').forEach(x => x.classList.toggle('active', x.dataset.rng === ST.rng));
+    document.querySelectorAll('.dm-b').forEach(x => x.classList.toggle('active', x.dataset.dm === ST.dm));
+    document.querySelectorAll('.tm-b').forEach(x => x.classList.toggle('active', x.dataset.tm === ST.tm));
+    document.querySelectorAll('.bm-b').forEach(x => x.classList.toggle('active', x.dataset.bm === ST.bm));
+  }
   const isLive = ST.serverConnected && ST.serverMode === 'live';
   const sf = t.mode === 'day' ? '#ffffff' : t.bg;
   const cCol = t.c, aCol = t.a, rCol = t.r, wCol = t.w, gCol = t.g;
@@ -10197,28 +10389,7 @@ function render(opts = {}) {
   const pfBarHarnesses = (ST.pf !== 'all' && hById[ST.pf] && !activeHarnesses.some(h => h.id === ST.pf))
     ? [...activeHarnesses, hById[ST.pf]].sort((a, b) => a.id.localeCompare(b.id))
     : activeHarnesses;
-  document.getElementById('pf-bar').innerHTML = `
-    <button data-pf="all" class="pf-b pill-b ${ST.pf==='all'?'active':''}">${L('全部','All')} (${activeHarnesses.length})</button>
-    ${pfBarHarnesses.map(h => `<button data-pf="${escHtml(h.id)}" class="pf-b pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.id)}</button>`).join('')}`;
-
-  const clBar = document.getElementById('client-bar');
-  const clSep = document.getElementById('client-sep');
-  if (ST.installed.T3) {
-    clBar.style.display = 'inline-flex';
-    if (clSep) clSep.style.display = '';
-    clBar.innerHTML = `
-      <button data-cl="all" class="cl-b pill-b ${ST.client==='all'?'active':''}">${L('全入口','All Clients')}</button>
-      <button data-cl="native" class="cl-b pill-b ${ST.client==='native'?'active':''}">${L('原生','Native')}</button>
-      <button data-cl="t3" class="cl-b pill-b ${ST.client==='t3'?'active':''}">T3</button>`;
-  } else {
-    clBar.style.display = 'none';
-    if (clSep) clSep.style.display = 'none';
-    clBar.innerHTML = '';
-  }
   const totalEngineCnt = (snap.sources && snap.sources.length) || HARNESSES.length;
-  document.getElementById('open-sources').textContent = `⚙ ${L('数据源','Sources')} ${installedHarnesses.length}/${totalEngineCnt}`;
-  renderUpdateBadge();
-
   const models = (snap.models || []).filter(m => ST.installed[m.pf] && Number(m.calls || 0) > 0 && (ST.pf === 'all' || m.pf === ST.pf));
   const matchedMod = ST.mod
     ? (ST.modPf
@@ -10234,15 +10405,41 @@ function render(opts = {}) {
   } : null);
   const effPf = (selMod && selMod.pf) ? selMod.pf : ST.pf;
 
-  const modChipEl = document.getElementById('mod-chip');
-  modChipEl.innerHTML = selMod
-    ? `<button id="clear-mod-btn" class="pill-b active" style="background:var(--pill-act);border:1px solid var(--edge);">${L('模型','Model')}: ${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''} ×</button>` : '';
-  const clearModBtn = document.getElementById('clear-mod-btn');
-  if (clearModBtn) clearModBtn.onclick = () => window.clearMod();
+  const headerKey = `${baseKey}|${pfBarHarnesses.map(h => h.id).join(',')}|${installedHarnesses.length}/${totalEngineCnt}|${ST.installed.T3 ? 1 : 0}`;
+  const headerChanged = headerKey !== _lastHeaderKey;
+  if (headerChanged) {
+    _lastHeaderKey = headerKey;
+    document.getElementById('pf-bar').innerHTML = `
+      <button data-pf="all" class="pf-b pill-b ${ST.pf==='all'?'active':''}">${L('全部','All')} (${activeHarnesses.length})</button>
+      ${pfBarHarnesses.map(h => `<button data-pf="${escHtml(h.id)}" class="pf-b pill-b ${ST.pf===h.id?'active':''}">${escHtml(h.id)}</button>`).join('')}`;
+
+    const clBar = document.getElementById('client-bar');
+    const clSep = document.getElementById('client-sep');
+    if (ST.installed.T3) {
+      clBar.style.display = 'inline-flex';
+      if (clSep) clSep.style.display = '';
+      clBar.innerHTML = `
+        <button data-cl="all" class="cl-b pill-b ${ST.client==='all'?'active':''}">${L('全入口','All Clients')}</button>
+        <button data-cl="native" class="cl-b pill-b ${ST.client==='native'?'active':''}">${L('原生','Native')}</button>
+        <button data-cl="t3" class="cl-b pill-b ${ST.client==='t3'?'active':''}">T3</button>`;
+    } else {
+      clBar.style.display = 'none';
+      if (clSep) clSep.style.display = 'none';
+      clBar.innerHTML = '';
+    }
+    document.getElementById('open-sources').textContent = `⚙ ${L('数据源','Sources')} ${installedHarnesses.length}/${totalEngineCnt}`;
+    renderUpdateBadge();
+
+    const modChipEl = document.getElementById('mod-chip');
+    modChipEl.innerHTML = selMod
+      ? `<button id="clear-mod-btn" class="pill-b active" style="background:var(--pill-act);border:1px solid var(--edge);">${L('模型','Model')}: ${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''} ×</button>` : '';
+    const clearModBtn = document.getElementById('clear-mod-btn');
+    if (clearModBtn) clearModBtn.onclick = () => window.clearMod();
+    _renderScopeLabelText();
+  }
 
   const kpi = snap.kpi || { totTokM:0, outM:0, costUsd:0, savedUsd:0, cachePct:0, warmCachePct:0, cacheWritePct:null, visTps:0, rawSubTxt:'OTPS N/A', calls:0, sess:0, wastePct:0, missCnt:0, barSummary:L('暂无数据','No data') };
   const rngLabel = ST.rng==='1h' ? L('近 1 小时','Last 1 Hour') : ST.rng==='today' ? L('今日','Today') : ST.rng==='1d' ? L('近 24 小时','Last 24 Hours') : ST.rng==='7d' ? L('近 7 天','Last 7 Days') : L('近 30 天','Last 30 Days');
-  _renderScopeLabelText();
 
   // ROW 0: SUBSCRIPTION QUOTA STRIP (Plan B: 7d top + optional 5h below, never fabricates missing windows)
   const quotaCols = (snap.quotas || []).filter(q => ST.installed[q.platform]).map(q => {
@@ -10526,281 +10723,298 @@ function render(opts = {}) {
 
   // ROW 1: VERDICT BAR (100% FACTUAL — ZERO HARDCODED 5m COLD-MISS OR SUBJECTIVE ADVICE)
   const kpiE2e = (kpi.e2eTps !== undefined && kpi.e2eTps !== null) ? kpi.e2eTps : kpi.visTps;
-  const verdictSpeedTxt = kpi.rawTpsAvg
-    ? `OTPS ${kpi.rawEst?ep:''}${kpi.rawTpsAvg >= 100 ? Math.round(kpi.rawTpsAvg) : kpi.rawTpsAvg.toFixed(1)} t/s (E2E ${kpiE2e.toFixed(1)})`
-    : `E2E ${kpiE2e.toFixed(1)} t/s`;
-  const uncDisp = fmtTokM(kpi.uncachedM || 0);
-  const items = kpi.calls === 0
-    ? [[ink3, L(`${rngLabel}内暂无模型调用，可切换至「近 7 天」或「近 30 天」`, `No model calls in ${rngLabel}; try switching to 7 Days or 30 Days`)], ...lowQuotas.slice(0, 1).map(q => [wCol, L(`低额提醒：${q.label} 仅剩 ${Math.min(q.rem7, q.rem5 ?? 100)}%`, `Low quota: ${trDyn(q.label)} ${Math.min(q.rem7, q.rem5 ?? 100)}% left`)])]
-    : [
-        [kpi.cachePct >= 90 ? gCol : wCol, `${L('缓存命中','Cache Hit')} ${kpi.cachePct.toFixed(1)}%`],
-        [cCol, verdictSpeedTxt],
-        [rCol, `${L('缓存省','Saved')} $${kpi.savedUsd.toFixed(0)}`],
-        [aCol, `${L('新输入','Uncached')} ${uncDisp}`],
-        [kpi.wastePct > 5.0 ? wCol : gCol, `${L('错误/重试','Err/Retry')} ${kpi.wastePct.toFixed(1)}%`],
-        ...lowQuotas.slice(0, 1).map(q => [wCol, L(`低额 ${q.label} 剩 ${Math.min(q.rem7, q.rem5 ?? 100)}%`, `Low ${trDyn(q.label)} ${Math.min(q.rem7, q.rem5 ?? 100)}%`)])
-      ];
-  const verdictRight = selMod
-    ? `${selMod.id}${selMod.pf ? ` · ${selMod.pf}` : ''}${selMod.tpmPeakK ? ` · ${L('峰','Peak')} TPM ${fmtTpm(selMod.tpmPeakK)}` : ''}`
-    : (kpi.tpmPeakK > 0
-      ? `${L('峰','Peak')} TPM ${fmtTpm(kpi.tpmPeakK)} · RPM ${kpi.rpmPeak}/m`
-      : `${rngLabel} · ${activeHarnesses.length} ${L('平台汇总','platforms')}`);
-  document.getElementById('verdict-bar').innerHTML = `
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-      ${items.map(([col, txt]) => `<span class="inline-flex items-center gap-1.5 l5b whitespace-nowrap"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col};"></i>${escHtml(txt)}</span>`).join('')}
-    </div>
-    <div id="verdict-mid-slot" class="art-mid-slot mid-xl"></div>
-    <span class="l5 whitespace-nowrap shrink-0">${escHtml(verdictRight)}</span>`;
+  const verdictKey = `${baseKey}|${lowQuotas.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}`).join(',')}`;
+  const verdictChanged = verdictKey !== _lastVerdictKey;
+  if (verdictChanged) {
+    _lastVerdictKey = verdictKey;
+    const verdictSpeedTxt = kpi.rawTpsAvg
+      ? `OTPS ${kpi.rawEst?ep:''}${kpi.rawTpsAvg >= 100 ? Math.round(kpi.rawTpsAvg) : kpi.rawTpsAvg.toFixed(1)} t/s (E2E ${kpiE2e.toFixed(1)})`
+      : `E2E ${kpiE2e.toFixed(1)} t/s`;
+    const uncDisp = fmtTokM(kpi.uncachedM || 0);
+    const items = kpi.calls === 0
+      ? [[ink3, L(`${rngLabel}内暂无模型调用，可切换至「近 7 天」或「近 30 天」`, `No model calls in ${rngLabel}; try switching to 7 Days or 30 Days`)], ...lowQuotas.slice(0, 1).map(q => [wCol, L(`低额提醒：${q.label} 仅剩 ${Math.min(q.rem7, q.rem5 ?? 100)}%`, `Low quota: ${trDyn(q.label)} ${Math.min(q.rem7, q.rem5 ?? 100)}% left`)])]
+      : [
+          [kpi.cachePct >= 90 ? gCol : wCol, `${L('缓存命中','Cache Hit')} ${kpi.cachePct.toFixed(1)}%`],
+          [cCol, verdictSpeedTxt],
+          [rCol, `${L('缓存省','Saved')} $${kpi.savedUsd.toFixed(0)}`],
+          [aCol, `${L('新输入','Uncached')} ${uncDisp}`],
+          [kpi.wastePct > 5.0 ? wCol : gCol, `${L('错误/重试','Err/Retry')} ${kpi.wastePct.toFixed(1)}%`],
+          ...lowQuotas.slice(0, 1).map(q => [wCol, L(`低额 ${q.label} 剩 ${Math.min(q.rem7, q.rem5 ?? 100)}%`, `Low ${trDyn(q.label)} ${Math.min(q.rem7, q.rem5 ?? 100)}%`)])
+        ];
+    const verdictRight = selMod
+      ? `${selMod.id}${selMod.pf ? ` · ${selMod.pf}` : ''}${selMod.tpmPeakK ? ` · ${L('峰','Peak')} TPM ${fmtTpm(selMod.tpmPeakK)}` : ''}`
+      : (kpi.tpmPeakK > 0
+        ? `${L('峰','Peak')} TPM ${fmtTpm(kpi.tpmPeakK)} · RPM ${kpi.rpmPeak}/m`
+        : `${rngLabel} · ${activeHarnesses.length} ${L('平台汇总','platforms')}`);
+    document.getElementById('verdict-bar').innerHTML = `
+      <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+        ${items.map(([col, txt]) => `<span class="inline-flex items-center gap-1.5 l5b whitespace-nowrap"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col};"></i>${escHtml(txt)}</span>`).join('')}
+      </div>
+      <div id="verdict-mid-slot" class="art-mid-slot mid-xl"></div>
+      <span class="l5 whitespace-nowrap shrink-0">${escHtml(verdictRight)}</span>`;
+  }
 
   // ROW 2: KPI STRIP + MAIN TREND POLYLINE
-  const tokKpiTip = kpi.calls === 0 ? '' : `<strong>${L('原盘 Token 构成拆分（与官方账单对齐）','Token Breakdown (Billing-Aligned)')}</strong>
-    <div>• ${L('新输入 Uncached：','Uncached Input: ')}<strong style="color:var(--w-tx)">${fmtTokM(kpi.uncachedM || 0)}</strong></div>
-    <div>• ${L('缓存读 Cache Read：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(kpi.cacheReadM || 0)}</strong></div>
-    ${(kpi.cacheWriteM || 0) > 0 ? `<div>• ${L('缓存写 Cache Write：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(kpi.cacheWriteM)}</strong></div>` : ''}
-    <div>• ${L('输出 Output：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(kpi.outM || 0)}</strong>${kpi.reasM > 0 ? L(`（含推理 Token ${fmtTokM(kpi.reasM)}${kpi.reasPct ? ` / ${kpi.reasPct}%` : ''}）`, ` (incl. ${fmtTokM(kpi.reasM)} reasoning${kpi.reasPct ? ` / ${kpi.reasPct}%` : ''})`) : ''}</div>
-    ${kpi.tpmPeakK > 0 ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);color:var(--ink2)">${L('活跃速率 TPM：均','Active TPM: avg')} <strong style="color:var(--ink)">${fmtTpm(kpi.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(kpi.tpmPeakK)}</strong></div>` : ''}`;
-  const costKpiTip = kpi.calls === 0 ? '' : `<strong>${L('参考等价 API 费用与缓存节省','Equivalent API Cost & Cache Savings')}</strong>
-    <div>• ${L('参考等价费用：','Est. API Cost: ')}<strong style="color:var(--ink)">$${kpi.costUsd.toFixed(2)}</strong></div>
-    <div>• ${L('提示词缓存省钱：','Cache Savings: ')}<strong style="color:var(--g-tx)">$${kpi.savedUsd.toFixed(2)}</strong></div>
-    <div style="color:var(--ink3);margin-top:2px">${L('订阅平台按公开/同档参考 API 单价核算（Gemini 4 / GPT-5/6 / Claude 5 最高 95% 缓存读取折扣）；BYOK 优先原盘 <code>cost.total</code>。','Subscription platforms are estimated using public reference API rates with cache discounts; BYOK tools use native <code>cost.total</code>.')}</div>`;
-  const aggCacheTip = buildCacheBreakdownTip({
-    title: `${L('缓存命中细分','Cache Breakdown')} · ${selMod?selMod.id:ST.pf==='all'?L('当前汇总','All Platforms'):ST.pf}`,
-    read: kpi.cachePct,
-    write: kpi.cacheWritePct,
-    warm: kpi.warmCachePct,
-    uncachedM: kpi.uncachedM,
-    cacheReadM: kpi.cacheReadM,
-    cacheWriteM: kpi.cacheWriteM,
-    speedup: kpi.cacheSpeedup,
-    note: kpi.calls === 0 ? L('当前窗口无调用记录','No calls in current range') : L(`完整计入首轮与压缩首轮；续轮命中 ${kpi.warmCachePct.toFixed(1)}%`, `Includes first & compaction turns; warm turns hit ${kpi.warmCachePct.toFixed(1)}%`)
-  });
-  const tpsKpiVal = !kpi.calls ? '—'
-    : kpi.rawTpsAvg
-    ? `${kpi.rawEst?ep:''}${kpi.rawTpsAvg >= 100 ? Math.round(kpi.rawTpsAvg) : kpi.rawTpsAvg.toFixed(1)} t/s`
-    : `${kpiE2e.toFixed(1)} t/s`;
-  const tpsKpiSub = !kpi.calls ? ''
-    : kpi.rawTpsAvg ? `E2E ${kpiE2e.toFixed(1)}` : `${L('正文','Text')} ${kpi.visTps.toFixed(1)}`;
-  const latPctLine = kpi.durP50 !== null && kpi.durP50 !== undefined
-    ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge)">${L('实测单轮耗时','Turn duration')} (n=${kpi.durN}): <strong>P50 ${kpi.durP50}s</strong> · <strong>P95 ${kpi.durP95}s</strong>${kpi.ttftP50 !== null && kpi.ttftP50 !== undefined ? `<br/>${L('原生首字 TTFT：','Native TTFT: ')}<strong>P50 ${kpi.ttftP50}s</strong> · <strong>P95 ${kpi.ttftP95}s</strong>` : ''}</div>`
-    : '';
-  const tpsKpiTip = `<strong>${L('速度口径拆解（OTPS / E2E / 正文）','Speed Breakdown (OTPS / E2E / Text)')}</strong><div>• <strong style="color:var(--c-tx)">${L('OTPS 输出速率','OTPS Decode')}${kpi.rawEst?L('（估）',' (est)'):''}</strong>: ${kpi.rawTpsAvg ? `${kpi.rawEst?ep:''}${kpi.rawTpsAvg.toFixed(1)} t/s` : 'N/A'}<br/>• <strong style="color:var(--r-tx)">${L('E2E 端到端（实测）','E2E Measured')}</strong>: ${kpiE2e.toFixed(1)} t/s<br/>• <strong style="color:var(--a-tx)">${L('正文速率（诊断）','Visible Text')}</strong>: ${kpi.visTps.toFixed(1)} t/s</div>${latPctLine}${kpi.rawBreakdown ? `<div style="margin-top:3px">${L('各模型 OTPS 拟合：','Per-model OTPS fit:')}<br/><strong style="color:var(--c-tx)">${escHtml(trDyn(kpi.rawBreakdown))}</strong></div>` : ''}<div style="color:var(--ink3);margin-top:2px">${L('点击顶部「ⓘ 指标口径」查看标准归属与回归公式。','Click "ⓘ Metrics" above for definitions and regression formulas.')}</div>`;
-  const callsKpiTip = kpi.calls === 0 ? '' : `<strong>${L('调用频次与实测 RPM / TPM','Call Volume & Observed RPM / TPM')}</strong>
-    <div>• ${L('模型调用 / 主会话：','Model calls / Sessions: ')}<strong style="color:var(--ink)">${kpi.calls.toLocaleString()}</strong> / <strong>${kpi.sess}</strong></div>
-    ${kpi.activeMins > 0 ? `<div>• ${L('活跃分钟数：','Active minutes: ')}<strong style="color:var(--ink)">${kpi.activeMins.toLocaleString()}</strong>${L(' 分钟',' min')}</div>
-    <div>• ${L('RPM（每分钟请求）：均','RPM (req/min): avg')} <strong style="color:var(--ink)">${kpi.rpmAvg}/m</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${kpi.rpmPeak}/m</strong></div>
-    <div>• ${L('TPM（每分钟 Token）：均','TPM (tok/min): avg')} <strong style="color:var(--ink)">${fmtTpm(kpi.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(kpi.tpmPeakK)}</strong></div>` : ''}`;
-  const aggWinErrBreak = mergeErrBreakList(snap?.series?.agg?.errBreak || []);
-  const wasteKpiTip = kpi.calls === 0 ? '' : (buildErrBreakTipHtml(aggWinErrBreak, `${L('错误/重试明细','Error / Retry Breakdown')} (${kpi.wastePct.toFixed(1)}%)`) || `<strong>${L('错误/重试率','Error / Retry Rate')}</strong><div>${L('当前筛选窗口内无异常报错或重试调用。','No error or retry calls in current range.')}</div>`);
-  const kpis = [
-    { k:'tok',   lb:L('总消耗 Token','Total Tokens'),     val:fmtTokM(kpi.totTokM), sub:`${L('输出','Out')} ${kpi.outM.toFixed(2)}M`, tip:tokKpiTip },
-    { k:'cost',  lb:L('等价 API 费用','Est. API Cost'),   val:`$${kpi.costUsd.toFixed(1)}`, sub:`${L('省','Saved ')}$${kpi.savedUsd.toFixed(0)}`, tip:costKpiTip },
-    { k:'cache', lb:L('缓存命中率','Cache Hit Rate'),     val:kpi.calls?`${kpi.cachePct.toFixed(1)}%`:'—', sub:kpi.calls?`${L('续轮','Warm ')}${kpi.warmCachePct.toFixed(1)}%`:'', tip:aggCacheTip },
-    { k:'tps',   lb:L('输出速率 TPS','Decode Speed TPS'), val:tpsKpiVal, sub:tpsKpiSub, tip:tpsKpiTip },
-    { k:'calls', lb:L('模型调用 Calls','Model Calls'),    val:kpi.calls.toLocaleString(), sub:L(`${kpi.sess}会话`, `${kpi.sess} sess`), tip:callsKpiTip },
-    { k:'waste', lb:L('错误/重试率','Error / Retry'),     val:kpi.calls?`${kpi.wastePct.toFixed(1)}%`:'—', sub:L('异常比','Anomalies'), tip:wasteKpiTip }
-  ];
-  document.getElementById('kpi-strip').innerHTML = kpis.map(x=>`
-    <div data-k="${x.k}" role="button" tabindex="0" aria-pressed="${ST.kpi===x.k?'true':'false'}" ${x.tip?`data-tip="${encodeURIComponent(x.tip)}"`:''} class="kpi-tab ${x.tip?'q-tip-host':''} ${ST.kpi===x.k?'active':''} px-2.5 py-2">
-      <div class="l5 whitespace-nowrap truncate leading-tight">${x.lb}</div>
-      <div class="flex items-baseline gap-1.5 mt-1 whitespace-nowrap">
-        <span class="l2">${x.val}</span>
-        <span class="l5 truncate">${x.sub}</span>
-      </div>
-    </div>`).join('');
+  const kpiChanged = baseKey !== _lastKpiBaseKey;
+  if (kpiChanged) {
+    _lastKpiBaseKey = baseKey;
+    const tokKpiTip = kpi.calls === 0 ? '' : `<strong>${L('原盘 Token 构成拆分（与官方账单对齐）','Token Breakdown (Billing-Aligned)')}</strong>
+      <div>• ${L('新输入 Uncached：','Uncached Input: ')}<strong style="color:var(--w-tx)">${fmtTokM(kpi.uncachedM || 0)}</strong></div>
+      <div>• ${L('缓存读 Cache Read：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(kpi.cacheReadM || 0)}</strong></div>
+      ${(kpi.cacheWriteM || 0) > 0 ? `<div>• ${L('缓存写 Cache Write：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(kpi.cacheWriteM)}</strong></div>` : ''}
+      <div>• ${L('输出 Output：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(kpi.outM || 0)}</strong>${kpi.reasM > 0 ? L(`（含推理 Token ${fmtTokM(kpi.reasM)}${kpi.reasPct ? ` / ${kpi.reasPct}%` : ''}）`, ` (incl. ${fmtTokM(kpi.reasM)} reasoning${kpi.reasPct ? ` / ${kpi.reasPct}%` : ''})`) : ''}</div>
+      ${kpi.tpmPeakK > 0 ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);color:var(--ink2)">${L('活跃速率 TPM：均','Active TPM: avg')} <strong style="color:var(--ink)">${fmtTpm(kpi.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(kpi.tpmPeakK)}</strong></div>` : ''}`;
+    const costKpiTip = kpi.calls === 0 ? '' : `<strong>${L('参考等价 API 费用与缓存节省','Equivalent API Cost & Cache Savings')}</strong>
+      <div>• ${L('参考等价费用：','Est. API Cost: ')}<strong style="color:var(--ink)">$${kpi.costUsd.toFixed(2)}</strong></div>
+      <div>• ${L('提示词缓存省钱：','Cache Savings: ')}<strong style="color:var(--g-tx)">$${kpi.savedUsd.toFixed(2)}</strong></div>
+      <div style="color:var(--ink3);margin-top:2px">${L('订阅平台按公开/同档参考 API 单价核算（Gemini 4 / GPT-5/6 / Claude 5 最高 95% 缓存读取折扣）；BYOK 优先原盘 <code>cost.total</code>。','Subscription platforms are estimated using public reference API rates with cache discounts; BYOK tools use native <code>cost.total</code>.')}</div>`;
+    const aggCacheTip = buildCacheBreakdownTip({
+      title: `${L('缓存命中细分','Cache Breakdown')} · ${selMod?selMod.id:ST.pf==='all'?L('当前汇总','All Platforms'):ST.pf}`,
+      read: kpi.cachePct,
+      write: kpi.cacheWritePct,
+      warm: kpi.warmCachePct,
+      uncachedM: kpi.uncachedM,
+      cacheReadM: kpi.cacheReadM,
+      cacheWriteM: kpi.cacheWriteM,
+      speedup: kpi.cacheSpeedup,
+      note: kpi.calls === 0 ? L('当前窗口无调用记录','No calls in current range') : L(`完整计入首轮与压缩首轮；续轮命中 ${kpi.warmCachePct.toFixed(1)}%`, `Includes first & compaction turns; warm turns hit ${kpi.warmCachePct.toFixed(1)}%`)
+    });
+    const tpsKpiVal = !kpi.calls ? '—'
+      : kpi.rawTpsAvg
+      ? `${kpi.rawEst?ep:''}${kpi.rawTpsAvg >= 100 ? Math.round(kpi.rawTpsAvg) : kpi.rawTpsAvg.toFixed(1)} t/s`
+      : `${kpiE2e.toFixed(1)} t/s`;
+    const tpsKpiSub = !kpi.calls ? ''
+      : kpi.rawTpsAvg ? `E2E ${kpiE2e.toFixed(1)}` : `${L('正文','Text')} ${kpi.visTps.toFixed(1)}`;
+    const latPctLine = kpi.durP50 !== null && kpi.durP50 !== undefined
+      ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge)">${L('实测单轮耗时','Turn duration')} (n=${kpi.durN}): <strong>P50 ${kpi.durP50}s</strong> · <strong>P95 ${kpi.durP95}s</strong>${kpi.ttftP50 !== null && kpi.ttftP50 !== undefined ? `<br/>${L('原生首字 TTFT：','Native TTFT: ')}<strong>P50 ${kpi.ttftP50}s</strong> · <strong>P95 ${kpi.ttftP95}s</strong>` : ''}</div>`
+      : '';
+    const tpsKpiTip = `<strong>${L('速度口径拆解（OTPS / E2E / 正文）','Speed Breakdown (OTPS / E2E / Text)')}</strong><div>• <strong style="color:var(--c-tx)">${L('OTPS 输出速率','OTPS Decode')}${kpi.rawEst?L('（估）',' (est)'):''}</strong>: ${kpi.rawTpsAvg ? `${kpi.rawEst?ep:''}${kpi.rawTpsAvg.toFixed(1)} t/s` : 'N/A'}<br/>• <strong style="color:var(--r-tx)">${L('E2E 端到端（实测）','E2E Measured')}</strong>: ${kpiE2e.toFixed(1)} t/s<br/>• <strong style="color:var(--a-tx)">${L('正文速率（诊断）','Visible Text')}</strong>: ${kpi.visTps.toFixed(1)} t/s</div>${latPctLine}${kpi.rawBreakdown ? `<div style="margin-top:3px">${L('各模型 OTPS 拟合：','Per-model OTPS fit:')}<br/><strong style="color:var(--c-tx)">${escHtml(trDyn(kpi.rawBreakdown))}</strong></div>` : ''}<div style="color:var(--ink3);margin-top:2px">${L('点击顶部「ⓘ 指标口径」查看标准归属与回归公式。','Click "ⓘ Metrics" above for definitions and regression formulas.')}</div>`;
+    const callsKpiTip = kpi.calls === 0 ? '' : `<strong>${L('调用频次与实测 RPM / TPM','Call Volume & Observed RPM / TPM')}</strong>
+      <div>• ${L('模型调用 / 主会话：','Model calls / Sessions: ')}<strong style="color:var(--ink)">${kpi.calls.toLocaleString()}</strong> / <strong>${kpi.sess}</strong></div>
+      ${kpi.activeMins > 0 ? `<div>• ${L('活跃分钟数：','Active minutes: ')}<strong style="color:var(--ink)">${kpi.activeMins.toLocaleString()}</strong>${L(' 分钟',' min')}</div>
+      <div>• ${L('RPM（每分钟请求）：均','RPM (req/min): avg')} <strong style="color:var(--ink)">${kpi.rpmAvg}/m</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${kpi.rpmPeak}/m</strong></div>
+      <div>• ${L('TPM（每分钟 Token）：均','TPM (tok/min): avg')} <strong style="color:var(--ink)">${fmtTpm(kpi.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(kpi.tpmPeakK)}</strong></div>` : ''}`;
+    const aggWinErrBreak = mergeErrBreakList(snap?.series?.agg?.errBreak || []);
+    const wasteKpiTip = kpi.calls === 0 ? '' : (buildErrBreakTipHtml(aggWinErrBreak, `${L('错误/重试明细','Error / Retry Breakdown')} (${kpi.wastePct.toFixed(1)}%)`) || `<strong>${L('错误/重试率','Error / Retry Rate')}</strong><div>${L('当前筛选窗口内无异常报错或重试调用。','No error or retry calls in current range.')}</div>`);
+    const kpis = [
+      { k:'tok',   lb:L('总消耗 Token','Total Tokens'),     val:fmtTokM(kpi.totTokM), sub:`${L('输出','Out')} ${kpi.outM.toFixed(2)}M`, tip:tokKpiTip },
+      { k:'cost',  lb:L('等价 API 费用','Est. API Cost'),   val:`$${kpi.costUsd.toFixed(1)}`, sub:`${L('省','Saved ')}$${kpi.savedUsd.toFixed(0)}`, tip:costKpiTip },
+      { k:'cache', lb:L('缓存命中率','Cache Hit Rate'),     val:kpi.calls?`${kpi.cachePct.toFixed(1)}%`:'—', sub:kpi.calls?`${L('续轮','Warm ')}${kpi.warmCachePct.toFixed(1)}%`:'', tip:aggCacheTip },
+      { k:'tps',   lb:L('输出速率 TPS','Decode Speed TPS'), val:tpsKpiVal, sub:tpsKpiSub, tip:tpsKpiTip },
+      { k:'calls', lb:L('模型调用 Calls','Model Calls'),    val:kpi.calls.toLocaleString(), sub:L(`${kpi.sess}会话`, `${kpi.sess} sess`), tip:callsKpiTip },
+      { k:'waste', lb:L('错误/重试率','Error / Retry'),     val:kpi.calls?`${kpi.wastePct.toFixed(1)}%`:'—', sub:L('异常比','Anomalies'), tip:wasteKpiTip }
+    ];
+    document.getElementById('kpi-strip').innerHTML = kpis.map(x=>`
+      <div data-k="${x.k}" role="button" tabindex="0" aria-pressed="${ST.kpi===x.k?'true':'false'}" ${x.tip?`data-tip="${encodeURIComponent(x.tip)}"`:''} class="kpi-tab ${x.tip?'q-tip-host':''} ${ST.kpi===x.k?'active':''} px-2.5 py-2">
+        <div class="l5 whitespace-nowrap truncate leading-tight">${x.lb}</div>
+        <div class="flex items-baseline gap-1.5 mt-1 whitespace-nowrap">
+          <span class="l2">${x.val}</span>
+          <span class="l5 truncate">${x.sub}</span>
+        </div>
+      </div>`).join('');
+  } else {
+    document.querySelectorAll('#kpi-strip [data-k]').forEach(el => {
+      const act = el.dataset.k === ST.kpi;
+      el.classList.toggle('active', act);
+      el.setAttribute('aria-pressed', act ? 'true' : 'false');
+    });
+  }
 
   const ser = snap.series;
-  const tpsSubTitles = {
-    vis: L('正文速率趋势 (tok/s)', 'Visible Text Speed Trend (tok/s)'),
-    e2e: L('端到端速率 E2E 趋势 (tok/s)', 'End-to-End Speed (E2E) Trend (tok/s)'),
-    otps: kpi.rawEst ? L('输出速率 OTPS 估算趋势 (tok/s)', 'Decode Speed (OTPS est.) Trend (tok/s)') : L('输出速率 OTPS 趋势 (tok/s)', 'Decode Speed (OTPS) Trend (tok/s)')
-  };
-  const kTitle = {
-    tok: L('总消耗 Token 趋势（含缓存输入 + 输出）', 'Total Token Trend (Cached Input + Output)'),
-    cost: L('等价费用趋势 (USD)', 'Est. API Cost Trend (USD)'),
-    cache: L('缓存命中率趋势 (%)', 'Cache Hit Rate Trend (%)'),
-    tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
-    calls: L('模型调用次数趋势', 'Model Calls Trend'),
-    waste: L('错误/重试率趋势 (%)', 'Error / Retry Rate Trend (%)')
-  };
-  const hasCallData = Boolean(ser?.callTimeline && ser.callTimeline.total > 0);
-  const useCallMode = ST.mainGran === 'call' && hasCallData;
-  const mainCallView = useCallMode ? buildCallViewData(ser, kpi, selMod) : null;
-  const kTitleCall = {
-    tok: L('单次调用 Token 趋势（按每次调用）', 'Per-Call Token Trend'),
-    cost: L('单次调用费用趋势 (USD)', 'Per-Call Cost Trend (USD)'),
-    cache: L('单次调用缓存命中率 (%)', 'Per-Call Cache Hit Rate (%)'),
-    tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
-    calls: L('单次调用输出 Token 趋势', 'Per-Call Output Tokens'),
-    waste: L('每次调用错误/重试分布', 'Per-Call Error / Retry Events')
-  };
-  const callNoteStr = mainCallView
-    ? (mainCallView.sampled
-        ? L(`按每次调用 · 展示 ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} 次 · 保异常`, `Per Call · ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} calls · anomalies kept`)
-        : L(`按每次调用 · ${mainCallView.shown.toLocaleString()} 次`, `Per Call · ${mainCallView.shown.toLocaleString()} calls`))
-    : trDyn(ser.unitNote);
-  document.getElementById('main-title').textContent = `${(useCallMode ? kTitleCall : kTitle)[ST.kpi]}${selMod?` · ${selMod.id}`:''} · ${rngLabel} (${useCallMode ? callNoteStr : trDyn(ser.unitNote)})`;
-  const granSwitch = hasCallData ? `
-    <div class="pill-grp mr-1">
-      <button data-mgran="bucket" class="pill-b ${!useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按时间桶','Bucket')}</button>
-      <button data-mgran="call" class="pill-b ${useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按每次调用','Per Call')}</button>
-    </div>` : '';
-  const tpsSubSwitch = ST.kpi === 'tps' ? `
-    <div class="pill-grp mr-1">
-      <button data-tmet="otps" class="tmet-b pill-b ${ST.tpsMetric==='otps'?'active':''}" style="padding:1px 6px;font-size:11px;">${kpi.rawEst?L('OTPS(估)','OTPS (est)'):'OTPS'}</button>
-      <button data-tmet="e2e" class="tmet-b pill-b ${ST.tpsMetric==='e2e'?'active':''}" style="padding:1px 6px;font-size:11px;">E2E</button>
-      <button data-tmet="vis" class="tmet-b pill-b ${ST.tpsMetric==='vis'?'active':''}" style="padding:1px 6px;font-size:11px;">${L('正文','Text')}</button>
-    </div>` : '';
-  const selModHarness = selMod ? (hById[selMod.pf] || H_MAP[selMod.pf] || { colKey: 'c', txKey: 'cTx', id: selMod.id }) : null;
-
-  const serKey = ST.kpi === 'tps' ? (ST.tpsMetric === 'e2e' ? 'e2e' : ST.tpsMetric === 'otps' ? 'otps' : 'tps') : ST.kpi;
-  const pickSeriesVals = bucketObj => {
-    if (!bucketObj) return ser.labels.map(()=>null);
-    if (bucketObj[serKey]) return bucketObj[serKey];
-    if (ST.kpi === 'tps' && bucketObj.tps) return bucketObj.tps;
-    return ser.labels.map(()=>null);
-  };
-  const selModBucket = selMod ? (ser.byPf[selMod.id] || (selMod._empty ? null : ser.byPf[selMod.pf])) : null;
-  const activeSeries = selMod
-    ? [{
-        h: { ...selModHarness, id: selMod.id },
-        show: true,
-        inScope: true,
-        isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[selMod.id]?.otpsEst ?? kpi.rawEst),
-        vals: pickSeriesVals(selModBucket),
-        retryCnt: selModBucket?.retryCnt || [],
-        errBreak: selModBucket?.errBreak || null,
-        cacheMissBreak: selModBucket?.cacheMissBreak || null
-      }]
-    : activeHarnesses.map(h => ({
-        h,
-        show: ST.visMain[h.id] && (ST.pf === 'all' || ST.pf === h.id),
-        inScope: ST.pf === 'all' || ST.pf === h.id,
-        isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[h.id]?.otpsEst ?? kpi.rawEst),
-        vals: pickSeriesVals(ser.byPf[h.id]),
-        retryCnt: ser.byPf[h.id]?.retryCnt || [],
-        errBreak: ser.byPf[h.id]?.errBreak || null,
-        cacheMissBreak: ser.byPf[h.id]?.cacheMissBreak || null
-      }));
-
   const W=980, H=136, pL=44, pR=16, pT=9, pB=20;
-  let xAt, yAt, mainCallCtx = null;
+  const mainChartKey = `${baseKey}|${ST.kpi}|${ST.mainGran}|${ST.tpsMetric}|${JSON.stringify(ST.visMain)}|${JSON.stringify(ST.zoomOpt)}`;
+  const mainChartChanged = mainChartKey !== _lastMainChartKey;
+  let activeSeries, xAt, yAt, mainCallCtx = null;
+  if (mainChartChanged) {
+    _lastMainChartKey = mainChartKey;
+    const tpsSubTitles = {
+      vis: L('正文速率趋势 (tok/s)', 'Visible Text Speed Trend (tok/s)'),
+      e2e: L('端到端速率 E2E 趋势 (tok/s)', 'End-to-End Speed (E2E) Trend (tok/s)'),
+      otps: kpi.rawEst ? L('输出速率 OTPS 估算趋势 (tok/s)', 'Decode Speed (OTPS est.) Trend (tok/s)') : L('输出速率 OTPS 趋势 (tok/s)', 'Decode Speed (OTPS) Trend (tok/s)')
+    };
+    const kTitle = {
+      tok: L('总消耗 Token 趋势（含缓存输入 + 输出）', 'Total Token Trend (Cached Input + Output)'),
+      cost: L('等价费用趋势 (USD)', 'Est. API Cost Trend (USD)'),
+      cache: L('缓存命中率趋势 (%)', 'Cache Hit Rate Trend (%)'),
+      tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
+      calls: L('模型调用次数趋势', 'Model Calls Trend'),
+      waste: L('错误/重试率趋势 (%)', 'Error / Retry Rate Trend (%)')
+    };
+    const hasCallData = Boolean(ser?.callTimeline && ser.callTimeline.total > 0);
+    const useCallMode = ST.mainGran === 'call' && hasCallData;
+    const mainCallView = useCallMode ? buildCallViewData(ser, kpi, selMod) : null;
+    const kTitleCall = {
+      tok: L('单次调用 Token 趋势（按每次调用）', 'Per-Call Token Trend'),
+      cost: L('单次调用费用趋势 (USD)', 'Per-Call Cost Trend (USD)'),
+      cache: L('单次调用缓存命中率 (%)', 'Per-Call Cache Hit Rate (%)'),
+      tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
+      calls: L('单次调用输出 Token 趋势', 'Per-Call Output Tokens'),
+      waste: L('每次调用错误/重试分布', 'Per-Call Error / Retry Events')
+    };
+    const callNoteStr = mainCallView
+      ? (mainCallView.sampled
+          ? L(`按每次调用 · 展示 ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} 次 · 保异常`, `Per Call · ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} calls · anomalies kept`)
+          : L(`按每次调用 · ${mainCallView.shown.toLocaleString()} 次`, `Per Call · ${mainCallView.shown.toLocaleString()} calls`))
+      : trDyn(ser.unitNote);
+    document.getElementById('main-title').textContent = `${(useCallMode ? kTitleCall : kTitle)[ST.kpi]}${selMod?` · ${selMod.id}`:''} · ${rngLabel} (${useCallMode ? callNoteStr : trDyn(ser.unitNote)})`;
+    const granSwitch = hasCallData ? `
+      <div class="pill-grp mr-1">
+        <button data-mgran="bucket" class="pill-b ${!useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按时间桶','Bucket')}</button>
+        <button data-mgran="call" class="pill-b ${useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按每次调用','Per Call')}</button>
+      </div>` : '';
+    const tpsSubSwitch = ST.kpi === 'tps' ? `
+      <div class="pill-grp mr-1">
+        <button data-tmet="otps" class="tmet-b pill-b ${ST.tpsMetric==='otps'?'active':''}" style="padding:1px 6px;font-size:11px;">${kpi.rawEst?L('OTPS(估)','OTPS (est)'):'OTPS'}</button>
+        <button data-tmet="e2e" class="tmet-b pill-b ${ST.tpsMetric==='e2e'?'active':''}" style="padding:1px 6px;font-size:11px;">E2E</button>
+        <button data-tmet="vis" class="tmet-b pill-b ${ST.tpsMetric==='vis'?'active':''}" style="padding:1px 6px;font-size:11px;">${L('正文','Text')}</button>
+      </div>` : '';
+    const selModHarness = selMod ? (hById[selMod.pf] || H_MAP[selMod.pf] || { colKey: 'c', txKey: 'cTx', id: selMod.id }) : null;
 
-  if (useCallMode && mainCallView && mainCallView.pts.length > 0) {
-    const pts = mainCallView.pts;
-    const cn = pts.length;
-    const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
-    const rawMaxY = arrMax(ys, 0);
-    const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
-    const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), mainCallView.ttlCnt > 0 ? 0 : 80) - (mainCallView.ttlCnt > 0 ? 0 : 6)) : 0;
-    xAt = i => cn===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, cn-1))*(W-pL-pR);
-    yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
-    const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
-    const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
-      ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
-      : [];
-    const mainTtlLines = renderTtlLinesSvg(ttlXs, pT, pB, H, rCol, false);
-    const mainErrDiamonds = ST.zoomOpt.showErr ? pts.map((p, i) => {
-      if (!p.isErr || p.val === null || p.val === undefined) return '';
-      return `<polygon points="${diamondPts(xAt(i), yAt(p.val), 3.6)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
-    }).join('') : '';
-    const tickSet = new Set(pickNiceTickIndices(cn, xAt, 108));
-    const ttlLeg = ST.kpi === 'cache'
-      ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${mainCallView.ttlCnt?` (${mainCallView.ttlCnt})`:''}</button>`
-      : '';
-    document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
-      ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
-      : activeHarnesses.map(h => {
-          const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
-          return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
-        }).join(''))
-      + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
-      + ttlLeg;
-    document.getElementById('main-chart').innerHTML = `
-      <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
-        ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
-        ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 1.5, 1.8, mainCallView.hasEst)}
-        ${mainTtlLines}
-        ${mainErrDiamonds}
-        <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
-        <circle id="m-call-h" cx="-10" cy="-10" r="3.6" fill="${cCol}" stroke="${sf}" stroke-width="1.8" opacity="0"/>
-        <polygon id="m-call-hd" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>
-        ${pts.map((p, i) => {
-          if (!tickSet.has(i)) return '';
-          const anc = cn===1 ? 'middle' : i===0 ? 'start' : i===cn-1 ? 'end' : 'middle';
-          return `<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(fmtCallTs(p.ts, ST.rng, false))}</text>`;
-        }).join('')}
-        <rect class="m-call-hit cursor-crosshair" x="${pL}" y="${pT}" width="${W-pL-pR}" height="${H-pT}" fill="transparent"/>
-      </svg>
-      <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[172px]"></div>`;
-    mainCallCtx = { pts, pL, pR, t, hById };
-  } else {
-    const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
-    const rawMaxY = arrMax(ys, 0);
-    const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
-    const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
-    const n = ser.labels.length;
-    xAt = i => n===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, n-1))*(W-pL-pR);
-    yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
-    const showDots = n <= 32, dotR = n > 14 ? 1.6 : 2.5;
-    const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
-    const ttlBucketXs = [];
-    let ttlBucketCnt = 0;
-    if (ST.kpi === 'cache') {
-      for (let i = 0; i < n; i++) {
-        if (hasTtlExpiredInCmb(getMainBucketCacheMissBreak(ser, activeSeries, i))) {
-          ttlBucketCnt += 1;
-          if (ST.zoomOpt.showTtl) ttlBucketXs.push(xAt(i));
+    const serKey = ST.kpi === 'tps' ? (ST.tpsMetric === 'e2e' ? 'e2e' : ST.tpsMetric === 'otps' ? 'otps' : 'tps') : ST.kpi;
+    const pickSeriesVals = bucketObj => {
+      if (!bucketObj) return ser.labels.map(()=>null);
+      if (bucketObj[serKey]) return bucketObj[serKey];
+      if (ST.kpi === 'tps' && bucketObj.tps) return bucketObj.tps;
+      return ser.labels.map(()=>null);
+    };
+    const selModBucket = selMod ? (ser.byPf[selMod.id] || (selMod._empty ? null : ser.byPf[selMod.pf])) : null;
+    activeSeries = selMod
+      ? [{
+          h: { ...selModHarness, id: selMod.id },
+          show: true,
+          inScope: true,
+          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[selMod.id]?.otpsEst ?? kpi.rawEst),
+          vals: pickSeriesVals(selModBucket),
+          retryCnt: selModBucket?.retryCnt || [],
+          errBreak: selModBucket?.errBreak || null,
+          cacheMissBreak: selModBucket?.cacheMissBreak || null
+        }]
+      : activeHarnesses.map(h => ({
+          h,
+          show: ST.visMain[h.id] && (ST.pf === 'all' || ST.pf === h.id),
+          inScope: ST.pf === 'all' || ST.pf === h.id,
+          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[h.id]?.otpsEst ?? kpi.rawEst),
+          vals: pickSeriesVals(ser.byPf[h.id]),
+          retryCnt: ser.byPf[h.id]?.retryCnt || [],
+          errBreak: ser.byPf[h.id]?.errBreak || null,
+          cacheMissBreak: ser.byPf[h.id]?.cacheMissBreak || null
+        }));
+
+    if (useCallMode && mainCallView && mainCallView.pts.length > 0) {
+      const pts = mainCallView.pts;
+      const cn = pts.length;
+      const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
+      const rawMaxY = arrMax(ys, 0);
+      const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
+      const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), mainCallView.ttlCnt > 0 ? 0 : 80) - (mainCallView.ttlCnt > 0 ? 0 : 6)) : 0;
+      xAt = i => cn===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, cn-1))*(W-pL-pR);
+      yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
+      const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
+        ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
+        : [];
+      const mainTtlLines = renderTtlLinesSvg(ttlXs, pT, pB, H, rCol, false);
+      const mainErrDiamonds = ST.zoomOpt.showErr ? pts.map((p, i) => {
+        if (!p.isErr || p.val === null || p.val === undefined) return '';
+        return `<polygon points="${diamondPts(xAt(i), yAt(p.val), 3.6)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
+      }).join('') : '';
+      const tickSet = new Set(pickNiceTickIndices(cn, xAt, 108));
+      const ttlLeg = ST.kpi === 'cache'
+        ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${mainCallView.ttlCnt?` (${mainCallView.ttlCnt})`:''}</button>`
+        : '';
+      document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
+        ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
+        : activeHarnesses.map(h => {
+            const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
+            return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
+          }).join(''))
+        + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
+        + ttlLeg;
+      document.getElementById('main-chart').innerHTML = `
+        <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
+          ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
+          ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 1.5, 1.8, mainCallView.hasEst)}
+          ${mainTtlLines}
+          ${mainErrDiamonds}
+          <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+          <circle id="m-call-h" cx="-10" cy="-10" r="3.6" fill="${cCol}" stroke="${sf}" stroke-width="1.8" opacity="0"/>
+          <polygon id="m-call-hd" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>
+          ${pts.map((p, i) => {
+            if (!tickSet.has(i)) return '';
+            const anc = cn===1 ? 'middle' : i===0 ? 'start' : i===cn-1 ? 'end' : 'middle';
+            return `<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(fmtCallTs(p.ts, ST.rng, false))}</text>`;
+          }).join('')}
+          <rect class="m-call-hit cursor-crosshair" x="${pL}" y="${pT}" width="${W-pL-pR}" height="${H-pT}" fill="transparent"/>
+        </svg>
+        <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[172px]"></div>`;
+      mainCallCtx = { pts, pL, pR, t, hById };
+    } else {
+      const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
+      const rawMaxY = arrMax(ys, 0);
+      const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
+      const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
+      const n = ser.labels.length;
+      xAt = i => n===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, n-1))*(W-pL-pR);
+      yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
+      const showDots = n <= 32, dotR = n > 14 ? 1.6 : 2.5;
+      const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const ttlBucketXs = [];
+      let ttlBucketCnt = 0;
+      if (ST.kpi === 'cache') {
+        for (let i = 0; i < n; i++) {
+          if (hasTtlExpiredInCmb(getMainBucketCacheMissBreak(ser, activeSeries, i))) {
+            ttlBucketCnt += 1;
+            if (ST.zoomOpt.showTtl) ttlBucketXs.push(xAt(i));
+          }
         }
       }
-    }
-    const mainTtlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, false);
-    const mainErrDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s=>s.show).map(s => (s.retryCnt||[]).map((rc, i) => {
-      const val = s.vals[i];
-      if (!rc || val === null || val === undefined) return '';
-      return `<polygon points="${diamondPts(xAt(i), yAt(val), 3.8)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
-    }).join('')).join('') : '';
-    const ttlLeg = ST.kpi === 'cache'
-      ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${ttlBucketCnt?` (${ttlBucketCnt})`:''}</button>`
-      : '';
-    document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
-      ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
-      : activeHarnesses.map(h => {
-          const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
-          return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
-        }).join(''))
-      + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
-      + ttlLeg;
+      const mainTtlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, false);
+      const mainErrDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s=>s.show).map(s => (s.retryCnt||[]).map((rc, i) => {
+        const val = s.vals[i];
+        if (!rc || val === null || val === undefined) return '';
+        return `<polygon points="${diamondPts(xAt(i), yAt(val), 3.8)}" fill="${wCol}" stroke="${sf}" stroke-width="1"/>`;
+      }).join('')).join('') : '';
+      const ttlLeg = ST.kpi === 'cache'
+        ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${ttlBucketCnt?` (${ttlBucketCnt})`:''}</button>`
+        : '';
+      document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
+        ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
+        : activeHarnesses.map(h => {
+            const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
+            return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
+          }).join(''))
+        + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
+        + ttlLeg;
 
-    document.getElementById('main-chart').innerHTML = `
-      <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
-        ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
-        ${activeSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], showDots?1.9:1.65, showDots, dotR, sf, true, s.isEst ? '4.5 2.5' : '')).join('')}
-        ${mainTtlLines}
-        ${mainErrDiamonds}
-        <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
-        ${activeSeries.map((s,si)=>`<circle id="m-h-${si}" cx="-10" cy="-10" r="3.4" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="1.8" opacity="0"/><polygon id="m-hd-${si}" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>`).join('')}
-        ${ser.labels.map((lb,i)=>{
-          const showLb = (i%ser.step===0)||i===n-1, bw=n===1?(W-pL-pR):(W-pL-pR)/Math.max(1,n-1);
-          const anc = n===1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
-          return `${showLb?`<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
-                  <rect class="m-hit cursor-crosshair" data-i="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
-        }).join('')}
-      </svg>
-      <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[152px]"></div>`;
+      document.getElementById('main-chart').innerHTML = `
+        <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
+          ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
+          ${activeSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, xAt, yAt, t[s.h.colKey], showDots?1.9:1.65, showDots, dotR, sf, true, s.isEst ? '4.5 2.5' : '')).join('')}
+          ${mainTtlLines}
+          ${mainErrDiamonds}
+          <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+          ${activeSeries.map((s,si)=>`<circle id="m-h-${si}" cx="-10" cy="-10" r="3.4" fill="${t[s.h.colKey]}" stroke="${sf}" stroke-width="1.8" opacity="0"/><polygon id="m-hd-${si}" points="0,0 0,0 0,0 0,0" fill="${wCol}" stroke="${sf}" stroke-width="1.6" opacity="0"/>`).join('')}
+          ${ser.labels.map((lb,i)=>{
+            const showLb = (i%ser.step===0)||i===n-1, bw=n===1?(W-pL-pR):(W-pL-pR)/Math.max(1,n-1);
+            const anc = n===1 ? 'middle' : i===0 ? 'start' : i===n-1 ? 'end' : 'middle';
+            return `${showLb?`<text x="${xAt(i)}" y="${H-3}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
+                    <rect class="m-hit cursor-crosshair" data-i="${i}" x="${xAt(i)-bw/2}" y="${pT}" width="${bw}" height="${H-pT}" fill="transparent"/>`;
+          }).join('')}
+        </svg>
+        <div id="m-tip" class="tip hidden absolute px-2.5 py-1.5 l5 min-w-[152px]"></div>`;
+    }
+    _sectionWireState.activeSeries = activeSeries;
+    _sectionWireState.xAt = xAt;
+    _sectionWireState.yAt = yAt;
+    _sectionWireState.mainCallCtx = mainCallCtx;
+  } else {
+    activeSeries = _sectionWireState.activeSeries || [];
+    xAt = _sectionWireState.xAt;
+    yAt = _sectionWireState.yAt;
+    mainCallCtx = _sectionWireState.mainCallCtx || null;
   }
 
   // ROW 3: PLATFORM PANORAMA
-  const dmMeta = {
-    tok:{lb:L('总消耗合计','Total Tokens')},
-    out:{u:'M',lb:L('输出合计','Total Output')},
-    cost:{u:'$',lb:L('费用合计','Total Cost'),pre:true},
-    calls:{u:'',lb:L('调用合计','Total Calls')}
-  }[ST.dm];
-  const dmVal = m => ST.dm==='tok'?m.tot:ST.dm==='out'?m.out:ST.dm==='cost'?m.cost:m.calls;
-  const pTot = activeHarnesses.reduce((s,h)=>s+dmVal(h), 0);
-  const circ = 2*Math.PI*44;
-  const fmtPM = v => ST.dm==='tok' ? fmtTokM(Number(v)) : dmMeta.pre ? `$${Number(v).toFixed(1)}` : `${ST.dm==='out'?Number(v).toFixed(2):Math.round(v).toLocaleString()}${dmMeta.u}`;
-
   const selModMetrics = selMod ? {
     tot: selMod.totTok, out: selMod.out, cost: selMod.cost, calls: selMod.calls, sess: selMod._empty ? 0 : (selMod.sess || kpi.sess),
     saved: selMod.saved, cachePct: selMod.cache,
@@ -10810,473 +11024,564 @@ function render(opts = {}) {
     ttftStr: selMod.ttft === null ? 'N/A' : `${selMod.ttftEst?ep:''}${selMod.ttft.toFixed(2)}s`,
     wasteStr: `${selMod.waste.toFixed(1)}%`
   } : null;
-  const dnCenterVal = selModMetrics ? fmtPM(dmVal(selModMetrics)) : fmtPM(pTot);
-  const dnCenterSub = selMod ? `${selMod.id.slice(0,11)}${selMod.id.length>11?'…':''}` : dmMeta.lb;
 
-  let arcOff = 0;
-  const donutArcs = activeHarnesses.map(h => {
-    const pct = pTot > 0 ? dmVal(h) / pTot : 0;
-    const seg = Math.max(0, pct * circ - (activeHarnesses.length > 1 && pct > 0 ? 3.5 : 0));
-    const curOff = arcOff;
-    arcOff -= pct * circ;
-    return `<circle class="d-arc cursor-pointer" data-dpf="${escHtml(h.id)}" role="button" tabindex="0" aria-label="${escHtml(h.id)}" aria-pressed="${effPf===h.id?'true':'false'}" cx="59" cy="59" r="44" fill="none" stroke="${t[h.colKey]}" stroke-width="${effPf===h.id?13.5:10.5}" opacity="${selMod&&selMod.pf!==h.id?0.28:1}"
-      stroke-dasharray="${seg.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${curOff.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 59 59)"/>`;
-  }).join('');
+  const donutKey = `${baseKey}|${ST.dm}`;
+  const donutChanged = donutKey !== _lastDonutKey;
+  let dmVal, dnCenterVal, dnCenterSub, fmtPM;
+  if (donutChanged) {
+    _lastDonutKey = donutKey;
+    const dmMeta = {
+      tok:{lb:L('总消耗合计','Total Tokens')},
+      out:{u:'M',lb:L('输出合计','Total Output')},
+      cost:{u:'$',lb:L('费用合计','Total Cost'),pre:true},
+      calls:{u:'',lb:L('调用合计','Total Calls')}
+    }[ST.dm];
+    dmVal = m => ST.dm==='tok'?m.tot:ST.dm==='out'?m.out:ST.dm==='cost'?m.cost:m.calls;
+    const pTot = activeHarnesses.reduce((s,h)=>s+dmVal(h), 0);
+    const circ = 2*Math.PI*44;
+    fmtPM = v => ST.dm==='tok' ? fmtTokM(Number(v)) : dmMeta.pre ? `$${Number(v).toFixed(1)}` : `${ST.dm==='out'?Number(v).toFixed(2):Math.round(v).toLocaleString()}${dmMeta.u}`;
+    dnCenterVal = selModMetrics ? fmtPM(dmVal(selModMetrics)) : fmtPM(pTot);
+    dnCenterSub = selMod ? `${selMod.id.slice(0,11)}${selMod.id.length>11?'…':''}` : dmMeta.lb;
 
-  document.getElementById('plat-donut').innerHTML = `
-    <svg width="104" height="104" viewBox="0 0 118 118" class="select-none">
-      <circle cx="59" cy="59" r="44" fill="none" stroke="${grid}" stroke-width="10.5"/>
-      ${donutArcs}
-      <text id="dn-v" x="59" y="56" text-anchor="middle" fill="${ink}" font-size="13.5" font-weight="600">${escHtml(dnCenterVal)}</text>
-      <text id="dn-s" x="59" y="71" text-anchor="middle" fill="${ink3}" font-size="10.5">${escHtml(dnCenterSub)}</text>
-    </svg>
-    <div class="flex flex-wrap justify-center gap-x-2.5 gap-y-0.5 p-lbl mt-0.5">
-      ${activeHarnesses.map(h=>`<span style="color:${t[h.txKey]};opacity:${selMod&&selMod.pf!==h.id?0.35:1}">${escHtml(h.short)} ${pTot>0?Math.round(dmVal(h)/pTot*100):0}%</span>`).join('')}
-    </div>`;
+    let arcOff = 0;
+    const donutArcs = activeHarnesses.map(h => {
+      const pct = pTot > 0 ? dmVal(h) / pTot : 0;
+      const seg = Math.max(0, pct * circ - (activeHarnesses.length > 1 && pct > 0 ? 3.5 : 0));
+      const curOff = arcOff;
+      arcOff -= pct * circ;
+      return `<circle class="d-arc cursor-pointer" data-dpf="${escHtml(h.id)}" role="button" tabindex="0" aria-label="${escHtml(h.id)}" aria-pressed="${effPf===h.id?'true':'false'}" cx="59" cy="59" r="44" fill="none" stroke="${t[h.colKey]}" stroke-width="${effPf===h.id?13.5:10.5}" opacity="${selMod&&selMod.pf!==h.id?0.28:1}"
+        stroke-dasharray="${seg.toFixed(1)} ${circ.toFixed(1)}" stroke-dashoffset="${curOff.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 59 59)"/>`;
+    }).join('');
 
-  const platCardsEl = document.getElementById('plat-cards');
-  const colCount = Math.min(4, Math.max(1, activeHarnesses.length));
-  platCardsEl.className = `plat-cards-grid plat-cols-${colCount}`;
-  const isCompact = colCount >= 3;
+    document.getElementById('plat-donut').innerHTML = `
+      <svg width="104" height="104" viewBox="0 0 118 118" class="select-none">
+        <circle cx="59" cy="59" r="44" fill="none" stroke="${grid}" stroke-width="10.5"/>
+        ${donutArcs}
+        <text id="dn-v" x="59" y="56" text-anchor="middle" fill="${ink}" font-size="13.5" font-weight="600">${escHtml(dnCenterVal)}</text>
+        <text id="dn-s" x="59" y="71" text-anchor="middle" fill="${ink3}" font-size="10.5">${escHtml(dnCenterSub)}</text>
+      </svg>
+      <div class="flex flex-wrap justify-center gap-x-2.5 gap-y-0.5 p-lbl mt-0.5">
+        ${activeHarnesses.map(h=>`<span style="color:${t[h.txKey]};opacity:${selMod&&selMod.pf!==h.id?0.35:1}">${escHtml(h.short)} ${pTot>0?Math.round(dmVal(h)/pTot*100):0}%</span>`).join('')}
+      </div>`;
+    _sectionWireState.dmVal = dmVal;
+    _sectionWireState.dnCenterVal = dnCenterVal;
+    _sectionWireState.dnCenterSub = dnCenterSub;
+    _sectionWireState.fmtPM = fmtPM;
+  } else {
+    dmVal = _sectionWireState.dmVal;
+    dnCenterVal = _sectionWireState.dnCenterVal;
+    dnCenterSub = _sectionWireState.dnCenterSub;
+    fmtPM = _sectionWireState.fmtPM;
+  }
 
-  platCardsEl.innerHTML = activeHarnesses.map(h => {
-    const col = t[h.colKey], tx = t[h.txKey];
-    const isDim = selMod && selMod.pf !== h.id;
-    const isModOwner = selMod && selMod.pf === h.id;
-    const isHi = effPf === h.id;
-    const dTot = isModOwner ? selModMetrics.tot : h.tot;
-    const dOut = isModOwner ? selModMetrics.out : h.out;
-    const dCost = isModOwner ? selModMetrics.cost : h.cost;
-    const dCalls = isModOwner ? selModMetrics.calls : h.calls;
-    const dSess = isModOwner ? selModMetrics.sess : h.sess;
-    const dSaved = isModOwner ? selModMetrics.saved : h.saved;
-    const hCacheNum = isModOwner ? selModMetrics.cachePct : h.cachePct;
-    const hCacheStr = dCalls > 0 ? `${hCacheNum.toFixed(1)}%` : '—';
-    const hSpeedStr = trDyn(isModOwner ? selModMetrics.speedStr : h.speedStr);
-    const hTtftStr = trDyn(isModOwner ? selModMetrics.ttftStr : h.ttftStr);
-    const hWasteStr = isModOwner ? selModMetrics.wasteStr : h.wasteStr;
-    const modSharePct = isModOwner && h.tot > 0 ? Math.round((selModMetrics.tot / h.tot) * 100) : 100;
-    const hBreak = { ...h.cacheBreak, read: hCacheNum };
-    const t3PctNum = Math.max(0, Math.min(100, Number(h.t3Pct || 0)));
-    const natPctNum = Math.max(0, 100 - t3PctNum);
-    const t3Tip = encodeURIComponent(L(
-      `<strong>${escHtml(h.id)} · T3 Code 入口占比</strong><div>• <strong>T3 入口（彩色条）</strong>：<strong>${t3PctNum}%</strong>（约 $${h.t3Cost}）<br/>• <strong>原生入口（浅底槽）</strong>：<strong>${natPctNum}%</strong></div>`,
-      `<strong>${escHtml(h.id)} · T3 Code Share</strong><div>• <strong>T3 Client (colored bar)</strong>: <strong>${t3PctNum}%</strong> (~$${h.t3Cost})<br/>• <strong>Native Client (track)</strong>: <strong>${natPctNum}%</strong></div>`
-    ));
-    const t3Strip = ST.installed.T3 ? `
-      <div class="pt-1 flex items-center gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${t3Tip}">
-        <span class="t3-badge shrink-0">T3</span>
-        <div class="flex-1 h-[4px] rounded-full overflow-hidden flex" style="background:var(--track);">
-          <div style="width:${t3PctNum}%;background:${col};opacity:0.92;transition:width 180ms ease;"></div>
-        </div>
-        <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${t3PctNum}%</strong>`:`<strong style="color:var(--ink)">T3 ${t3PctNum}%</strong> ($${h.t3Cost}) · ${L('原生','Native')} ${natPctNum}%`}</span>
-      </div>` : '';
-    const hSky = (!selMod && h.id === 'Codex' && h.skydive && Number(h.skydive.activeSec || 0) > 0) ? h.skydive : null;
-    const hSkyInLine = hSky && hSky.inputStats
-      ? `<div>• ${L('桌面输入统计','Desktop input')}: ${L('点击','clicks')} <strong>${Number(hSky.inputStats.clicks||0).toLocaleString()}</strong> · ${L('按键','keys')} <strong>${Number(hSky.inputStats.keyPresses||0).toLocaleString()}</strong> · ${L('滚轮','scrolls')} <strong>${Number(hSky.inputStats.scrolls||0).toLocaleString()}</strong> · ${L('拖拽','drags')} <strong>${Number(hSky.inputStats.drags||0).toLocaleString()}</strong> · ${L('鼠标','cursor')} <strong>${hSky.inputStats.meters}m</strong></div>`
-      : '';
-    const hSkyTip = hSky ? encodeURIComponent(`<strong>Skydive · ${L('共享 Codex 额度池（实时流式）','Shared Codex Pool (Realtime Stream)')}</strong><div>• ${L('本窗活跃时长','Active in range')}: <strong>${hSky.activeHours}h</strong> (${hSky.sessions}${L('会话',' sess')} · ${hSky.taskCount}${L('任务',' tasks')} · ${Number(hSky.commands||0).toLocaleString()}${L('次桌面操控',' desktop cmds')})</div>${hSkyInLine}<div style="color:var(--ink3);margin-top:2px">${L('Skydive 走实时音视频流，本地不落盘 Token/缓存/TPS，因此不计入上方 Codex Token 汇总，但会在下方会话明细中以 Skydive 标签单独标出。','Skydive streams realtime audio/video without local token counts, so it stays excluded from Codex token totals and is tagged separately in Sessions below.')}</div>${Array.isArray(hSky.runs)&&hSky.runs.length?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;">${hSky.runs.slice(0,5).map(r=>`<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong>${r.quotaEstPct!=null?` · <strong style="color:var(--r-tx)">${ep}${Number(r.quotaEstPct).toFixed(1)}%</strong>`:''} — ${escHtml(r.title)}</div>`).join('')}</div>`:''}`) : '';
-    const skyStrip = hSky ? `
-      <div class="pt-1 flex items-center justify-between gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${hSkyTip}">
-        <div class="flex items-center gap-1.5 min-w-0">
-          <span class="sky-badge shrink-0">Skydive</span>
-          <span class="p-lbl truncate">${isCompact ? `${hSky.activeHours}h · ${hSky.sessions}${L('会话','s')}` : L(`共享池 ${hSky.activeHours}h · ${hSky.sessions}会话 · ${Number(hSky.commands||0).toLocaleString()}操控`, `Shared ${hSky.activeHours}h · ${hSky.sessions} sess · ${Number(hSky.commands||0).toLocaleString()} cmds`)}</span>
-        </div>
-        <span class="p-lbl shrink-0" style="color:var(--r-tx)">${L('无Token','No Tok')}</span>
-      </div>` : '';
+  const platCardsChanged = baseKey !== _lastPlatCardsKey;
+  if (platCardsChanged) {
+    _lastPlatCardsKey = baseKey;
+    const platCardsEl = document.getElementById('plat-cards');
+    const colCount = Math.min(4, Math.max(1, activeHarnesses.length));
+    platCardsEl.className = `plat-cards-grid plat-cols-${colCount}`;
+    const isCompact = colCount >= 3;
 
-    const srcObj = isModOwner ? selMod : h;
-    const ownerName = escHtml(isModOwner ? selMod.id : h.id);
-    const hTokTip = dCalls > 0 && srcObj.uncached !== undefined ? encodeURIComponent(`<strong>${ownerName} · ${L('原盘 Token 构成 &amp; 速率','Token Breakdown &amp; Throughput')}</strong><div>• ${L('新输入 Uncached：','Uncached Input: ')}<strong style="color:var(--w-tx)">${fmtTokM(srcObj.uncached)}</strong><br/>• ${L('缓存读 Cache Read：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(srcObj.cacheRead || 0)}</strong>${(srcObj.cacheWrite||0)>0?`<br/>• ${L('缓存写 Cache Write：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(srcObj.cacheWrite)}</strong>`:''}<br/>• ${L('输出 Output：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(dOut)}</strong>${(srcObj.reas||0)>0?L(`（含推理 ${fmtTokM(srcObj.reas)}）`, ` (incl. ${fmtTokM(srcObj.reas)} reasoning)`):''}</div>${srcObj.tpmPeakK>0?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge)">TPM: ${L('均','avg')} <strong>${fmtTpm(srcObj.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(srcObj.tpmPeakK)}</strong><br/>RPM: ${L('均','avg')} <strong>${srcObj.rpmAvg}/m</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${srcObj.rpmPeak}/m</strong></div>`:''}`) : '';
-    const hDurLine = srcObj.durP50 !== null && srcObj.durP50 !== undefined ? `<div style="margin-top:3px">${L('实测单轮耗时','Turn duration')} (n=${srcObj.durN}): <strong>P50 ${srcObj.durP50}s</strong> · <strong>P95 ${srcObj.durP95}s</strong></div>` : '';
-    const hSpTip = dCalls > 0 ? encodeURIComponent(`<strong>${ownerName} · ${L('速度与耗时分布','Speed & Latency')}</strong><div>OTPS / E2E: <strong style="color:var(--ink)">${escHtml(hSpeedStr)} t/s</strong></div><div>${L('二级诊断 · 正文速率：','Diagnostic · Visible Text: ')}<strong style="color:var(--a-tx)">${(isModOwner ? selModMetrics.visTps : (h.vis ?? 0)).toFixed(1)} t/s</strong></div>${hDurLine}`) : '';
-    const hCacheTipStr = encodeURIComponent(buildCacheBreakdownTip({
-      title:`${isModOwner?selMod.id:h.id} · ${L('缓存命中细分','Cache Breakdown')}`,
-      ...hBreak,
-      uncachedM: srcObj.uncached,
-      cacheReadM: srcObj.cacheRead,
-      cacheWriteM: srcObj.cacheWrite,
-      speedup: srcObj.cacheSpeedup
-    }));
-    if (isCompact) {
-      return `
-        <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition flex flex-col justify-between gap-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
-          <div class="space-y-1">
-            <div class="flex items-center justify-between gap-1.5 pb-1" style="border-bottom:1px solid var(--edge);">
-              <div class="flex items-center gap-1.5 min-w-0">
-                <i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i>
-                <span class="l4 font-semibold truncate">${ownerName}</span>
+    platCardsEl.innerHTML = activeHarnesses.map(h => {
+      const col = t[h.colKey], tx = t[h.txKey];
+      const isDim = selMod && selMod.pf !== h.id;
+      const isModOwner = selMod && selMod.pf === h.id;
+      const isHi = effPf === h.id;
+      const dTot = isModOwner ? selModMetrics.tot : h.tot;
+      const dOut = isModOwner ? selModMetrics.out : h.out;
+      const dCost = isModOwner ? selModMetrics.cost : h.cost;
+      const dCalls = isModOwner ? selModMetrics.calls : h.calls;
+      const dSess = isModOwner ? selModMetrics.sess : h.sess;
+      const dSaved = isModOwner ? selModMetrics.saved : h.saved;
+      const hCacheNum = isModOwner ? selModMetrics.cachePct : h.cachePct;
+      const hCacheStr = dCalls > 0 ? `${hCacheNum.toFixed(1)}%` : '—';
+      const hSpeedStr = trDyn(isModOwner ? selModMetrics.speedStr : h.speedStr);
+      const hTtftStr = trDyn(isModOwner ? selModMetrics.ttftStr : h.ttftStr);
+      const hWasteStr = isModOwner ? selModMetrics.wasteStr : h.wasteStr;
+      const modSharePct = isModOwner && h.tot > 0 ? Math.round((selModMetrics.tot / h.tot) * 100) : 100;
+      const hBreak = { ...h.cacheBreak, read: hCacheNum };
+      const t3PctNum = Math.max(0, Math.min(100, Number(h.t3Pct || 0)));
+      const natPctNum = Math.max(0, 100 - t3PctNum);
+      const t3Tip = encodeURIComponent(L(
+        `<strong>${escHtml(h.id)} · T3 Code 入口占比</strong><div>• <strong>T3 入口（彩色条）</strong>：<strong>${t3PctNum}%</strong>（约 $${h.t3Cost}）<br/>• <strong>原生入口（浅底槽）</strong>：<strong>${natPctNum}%</strong></div>`,
+        `<strong>${escHtml(h.id)} · T3 Code Share</strong><div>• <strong>T3 Client (colored bar)</strong>: <strong>${t3PctNum}%</strong> (~$${h.t3Cost})<br/>• <strong>Native Client (track)</strong>: <strong>${natPctNum}%</strong></div>`
+      ));
+      const t3Strip = ST.installed.T3 ? `
+        <div class="pt-1 flex items-center gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${t3Tip}">
+          <span class="t3-badge shrink-0">T3</span>
+          <div class="flex-1 h-[4px] rounded-full overflow-hidden flex" style="background:var(--track);">
+            <div style="width:${t3PctNum}%;background:${col};opacity:0.92;transition:width 180ms ease;"></div>
+          </div>
+          <span class="p-lbl whitespace-nowrap">${isCompact?`T3 <strong style="color:var(--ink)">${t3PctNum}%</strong>`:`<strong style="color:var(--ink)">T3 ${t3PctNum}%</strong> ($${h.t3Cost}) · ${L('原生','Native')} ${natPctNum}%`}</span>
+        </div>` : '';
+      const hSky = (!selMod && h.id === 'Codex' && h.skydive && Number(h.skydive.activeSec || 0) > 0) ? h.skydive : null;
+      const hSkyInLine = hSky && hSky.inputStats
+        ? `<div>• ${L('桌面输入统计','Desktop input')}: ${L('点击','clicks')} <strong>${Number(hSky.inputStats.clicks||0).toLocaleString()}</strong> · ${L('按键','keys')} <strong>${Number(hSky.inputStats.keyPresses||0).toLocaleString()}</strong> · ${L('滚轮','scrolls')} <strong>${Number(hSky.inputStats.scrolls||0).toLocaleString()}</strong> · ${L('拖拽','drags')} <strong>${Number(hSky.inputStats.drags||0).toLocaleString()}</strong> · ${L('鼠标','cursor')} <strong>${hSky.inputStats.meters}m</strong></div>`
+        : '';
+      const hSkyTip = hSky ? encodeURIComponent(`<strong>Skydive · ${L('共享 Codex 额度池（实时流式）','Shared Codex Pool (Realtime Stream)')}</strong><div>• ${L('本窗活跃时长','Active in range')}: <strong>${hSky.activeHours}h</strong> (${hSky.sessions}${L('会话',' sess')} · ${hSky.taskCount}${L('任务',' tasks')} · ${Number(hSky.commands||0).toLocaleString()}${L('次桌面操控',' desktop cmds')})</div>${hSkyInLine}<div style="color:var(--ink3);margin-top:2px">${L('Skydive 走实时音视频流，本地不落盘 Token/缓存/TPS，因此不计入上方 Codex Token 汇总，但会在下方会话明细中以 Skydive 标签单独标出。','Skydive streams realtime audio/video without local token counts, so it stays excluded from Codex token totals and is tagged separately in Sessions below.')}</div>${Array.isArray(hSky.runs)&&hSky.runs.length?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge);font-size:10.5px;">${hSky.runs.slice(0,5).map(r=>`<div>• ${escHtml(r.timeRange)} · <strong>${fmtSec(r.activeSec)}</strong>${r.quotaEstPct!=null?` · <strong style="color:var(--r-tx)">${ep}${Number(r.quotaEstPct).toFixed(1)}%</strong>`:''} — ${escHtml(r.title)}</div>`).join('')}</div>`:''}`) : '';
+      const skyStrip = hSky ? `
+        <div class="pt-1 flex items-center justify-between gap-1.5 q-tip-host" style="border-top:1px dashed var(--edge);" data-tip="${hSkyTip}">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="sky-badge shrink-0">Skydive</span>
+            <span class="p-lbl truncate">${isCompact ? `${hSky.activeHours}h · ${hSky.sessions}${L('会话','s')}` : L(`共享池 ${hSky.activeHours}h · ${hSky.sessions}会话 · ${Number(hSky.commands||0).toLocaleString()}操控`, `Shared ${hSky.activeHours}h · ${hSky.sessions} sess · ${Number(hSky.commands||0).toLocaleString()} cmds`)}</span>
+          </div>
+          <span class="p-lbl shrink-0" style="color:var(--r-tx)">${L('无Token','No Tok')}</span>
+        </div>` : '';
+
+      const srcObj = isModOwner ? selMod : h;
+      const ownerName = escHtml(isModOwner ? selMod.id : h.id);
+      const hTokTip = dCalls > 0 && srcObj.uncached !== undefined ? encodeURIComponent(`<strong>${ownerName} · ${L('原盘 Token 构成 &amp; 速率','Token Breakdown &amp; Throughput')}</strong><div>• ${L('新输入 Uncached：','Uncached Input: ')}<strong style="color:var(--w-tx)">${fmtTokM(srcObj.uncached)}</strong><br/>• ${L('缓存读 Cache Read：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(srcObj.cacheRead || 0)}</strong>${(srcObj.cacheWrite||0)>0?`<br/>• ${L('缓存写 Cache Write：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(srcObj.cacheWrite)}</strong>`:''}<br/>• ${L('输出 Output：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(dOut)}</strong>${(srcObj.reas||0)>0?L(`（含推理 ${fmtTokM(srcObj.reas)}）`, ` (incl. ${fmtTokM(srcObj.reas)} reasoning)`):''}</div>${srcObj.tpmPeakK>0?`<div style="margin-top:3px;padding-top:3px;border-top:1px dashed var(--edge)">TPM: ${L('均','avg')} <strong>${fmtTpm(srcObj.tpmAvgK)}</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${fmtTpm(srcObj.tpmPeakK)}</strong><br/>RPM: ${L('均','avg')} <strong>${srcObj.rpmAvg}/m</strong> · ${L('峰','peak')} <strong style="color:var(--c-tx)">${srcObj.rpmPeak}/m</strong></div>`:''}`) : '';
+      const hDurLine = srcObj.durP50 !== null && srcObj.durP50 !== undefined ? `<div style="margin-top:3px">${L('实测单轮耗时','Turn duration')} (n=${srcObj.durN}): <strong>P50 ${srcObj.durP50}s</strong> · <strong>P95 ${srcObj.durP95}s</strong></div>` : '';
+      const hSpTip = dCalls > 0 ? encodeURIComponent(`<strong>${ownerName} · ${L('速度与耗时分布','Speed & Latency')}</strong><div>OTPS / E2E: <strong style="color:var(--ink)">${escHtml(hSpeedStr)} t/s</strong></div><div>${L('二级诊断 · 正文速率：','Diagnostic · Visible Text: ')}<strong style="color:var(--a-tx)">${(isModOwner ? selModMetrics.visTps : (h.vis ?? 0)).toFixed(1)} t/s</strong></div>${hDurLine}`) : '';
+      const hCacheTipStr = encodeURIComponent(buildCacheBreakdownTip({
+        title:`${isModOwner?selMod.id:h.id} · ${L('缓存命中细分','Cache Breakdown')}`,
+        ...hBreak,
+        uncachedM: srcObj.uncached,
+        cacheReadM: srcObj.cacheRead,
+        cacheWriteM: srcObj.cacheWrite,
+        speedup: srcObj.cacheSpeedup
+      }));
+      if (isCompact) {
+        return `
+          <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition flex flex-col justify-between gap-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-1.5 pb-1" style="border-bottom:1px solid var(--edge);">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i>
+                  <span class="l4 font-semibold truncate">${ownerName}</span>
+                </div>
+                <span class="p-val shrink-0" style="color:${tx}">$${dCost.toFixed(1)}</span>
               </div>
-              <span class="p-val shrink-0" style="color:${tx}">$${dCost.toFixed(1)}</span>
+              <div class="p-lbl truncate">${isModOwner?`${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`:`${escHtml(trDyn(h.status))} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`}</div>
+              <div class="space-y-0.5 pt-0.5">
+                <div class="flex justify-between gap-1 ${hTokTip?'q-tip-host':''}" ${hTokTip?`data-tip="${hTokTip}"`:''}><span class="p-lbl ${hTokTip?'underline decoration-dotted':''}">${L('总消耗/输出','Total / Out')}</span><span class="p-val">${fmtTokM(dTot)} / ${dOut.toFixed(2)}M</span></div>
+                <div class="flex justify-between gap-1"><span class="p-lbl">${L('调用/会话','Calls / Sess')}</span><span class="p-val">${dCalls.toLocaleString()} / ${dSess}</span></div>
+                <div class="flex justify-between gap-1 q-tip-host" data-tip="${hCacheTipStr}"><span class="p-lbl underline decoration-dotted">${L('缓存命中','Cache Hit')}</span><span class="p-val" style="color:${tx}">${hCacheStr}</span></div>
+                <div class="flex justify-between gap-1 ${hSpTip?'q-tip-host':''}" ${hSpTip?`data-tip="${hSpTip}"`:''}><span class="p-lbl ${hSpTip?'underline decoration-dotted':''}">OTPS / E2E</span><span class="p-val">${escHtml(hSpeedStr)}</span></div>
+              </div>
             </div>
-            <div class="p-lbl truncate">${isModOwner?`${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`:`${escHtml(trDyn(h.status))} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`}</div>
-            <div class="space-y-0.5 pt-0.5">
-              <div class="flex justify-between gap-1 ${hTokTip?'q-tip-host':''}" ${hTokTip?`data-tip="${hTokTip}"`:''}><span class="p-lbl ${hTokTip?'underline decoration-dotted':''}">${L('总消耗/输出','Total / Out')}</span><span class="p-val">${fmtTokM(dTot)} / ${dOut.toFixed(2)}M</span></div>
-              <div class="flex justify-between gap-1"><span class="p-lbl">${L('调用/会话','Calls / Sess')}</span><span class="p-val">${dCalls.toLocaleString()} / ${dSess}</span></div>
-              <div class="flex justify-between gap-1 q-tip-host" data-tip="${hCacheTipStr}"><span class="p-lbl underline decoration-dotted">${L('缓存命中','Cache Hit')}</span><span class="p-val" style="color:${tx}">${hCacheStr}</span></div>
-              <div class="flex justify-between gap-1 ${hSpTip?'q-tip-host':''}" ${hSpTip?`data-tip="${hSpTip}"`:''}><span class="p-lbl ${hSpTip?'underline decoration-dotted':''}">OTPS / E2E</span><span class="p-val">${escHtml(hSpeedStr)}</span></div>
+            ${t3Strip}
+            ${skyStrip}
+          </div>`;
+      }
+      const wideRows = [
+        [L('总消耗 Token','Total Tokens'),fmtTokM(dTot),'tok'],
+        [L('调用 / 会话','Calls / Sess'),`${dCalls.toLocaleString()} / ${dSess}`],
+        [L('输出 / 推理占','Out / Reason'),`${dOut.toFixed(2)}M / ${escHtml(h.thinkPct)}`],
+        [L('缓存命中率','Cache Hit'),hCacheStr,'cache'],
+        [L('首字 TTFT','TTFT'),escHtml(hTtftStr)],
+        ['OTPS / E2E',escHtml(hSpeedStr),'speed'],
+        [L('单步输出','Out / Call'),escHtml(h.stepOut)],
+        [L('错误/重试率','Err / Retry'),escHtml(hWasteStr)]
+      ];
+      return `
+        <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition space-y-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+          <div class="flex items-center justify-between gap-2 pb-1" style="border-bottom:1px solid var(--edge);">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i>
+              <span class="l4 font-semibold whitespace-nowrap">${ownerName}</span>
+              <span class="p-lbl whitespace-nowrap truncate">· ${isModOwner?`${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)}`:escHtml(trDyn(h.status))}</span>
             </div>
+            <span class="p-val whitespace-nowrap shrink-0" style="color:${tx}">$${dCost.toFixed(1)} <span class="p-lbl font-medium">${L('省','Saved ')}$${dSaved.toFixed(0)}</span></span>
+          </div>
+          <div class="grid grid-cols-2 gap-x-3.5 gap-y-0.5">
+            ${wideRows.map(([k,v,kind])=>{
+              const cTip = kind==='cache' ? `data-tip="${hCacheTipStr}"` : (kind==='speed' && hSpTip ? `data-tip="${hSpTip}"` : (kind==='tok' && hTokTip ? `data-tip="${hTokTip}"` : ''));
+              const hasTip = !!cTip;
+              return `<div class="flex items-baseline justify-between gap-1.5 min-w-0 ${hasTip?'q-tip-host':''}" ${cTip}><span class="p-lbl whitespace-nowrap truncate ${hasTip?'underline decoration-dotted':''}">${k}</span><span class="p-val whitespace-nowrap text-right" style="${kind==='cache'?`color:${tx}`:''}">${v}</span></div>`;
+            }).join('')}
           </div>
           ${t3Strip}
           ${skyStrip}
         </div>`;
-    }
-    const wideRows = [
-      [L('总消耗 Token','Total Tokens'),fmtTokM(dTot),'tok'],
-      [L('调用 / 会话','Calls / Sess'),`${dCalls.toLocaleString()} / ${dSess}`],
-      [L('输出 / 推理占','Out / Reason'),`${dOut.toFixed(2)}M / ${escHtml(h.thinkPct)}`],
-      [L('缓存命中率','Cache Hit'),hCacheStr,'cache'],
-      [L('首字 TTFT','TTFT'),escHtml(hTtftStr)],
-      ['OTPS / E2E',escHtml(hSpeedStr),'speed'],
-      [L('单步输出','Out / Call'),escHtml(h.stepOut)],
-      [L('错误/重试率','Err / Retry'),escHtml(hWasteStr)]
-    ];
-    return `
-      <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition space-y-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
-        <div class="flex items-center justify-between gap-2 pb-1" style="border-bottom:1px solid var(--edge);">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i>
-            <span class="l4 font-semibold whitespace-nowrap">${ownerName}</span>
-            <span class="p-lbl whitespace-nowrap truncate">· ${isModOwner?`${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)}`:escHtml(trDyn(h.status))}</span>
-          </div>
-          <span class="p-val whitespace-nowrap shrink-0" style="color:${tx}">$${dCost.toFixed(1)} <span class="p-lbl font-medium">${L('省','Saved ')}$${dSaved.toFixed(0)}</span></span>
-        </div>
-        <div class="grid grid-cols-2 gap-x-3.5 gap-y-0.5">
-          ${wideRows.map(([k,v,kind])=>{
-            const cTip = kind==='cache' ? `data-tip="${hCacheTipStr}"` : (kind==='speed' && hSpTip ? `data-tip="${hSpTip}"` : (kind==='tok' && hTokTip ? `data-tip="${hTokTip}"` : ''));
-            const hasTip = !!cTip;
-            return `<div class="flex items-baseline justify-between gap-1.5 min-w-0 ${hasTip?'q-tip-host':''}" ${cTip}><span class="p-lbl whitespace-nowrap truncate ${hasTip?'underline decoration-dotted':''}">${k}</span><span class="p-val whitespace-nowrap text-right" style="${kind==='cache'?`color:${tx}`:''}">${v}</span></div>`;
-          }).join('')}
-        </div>
-        ${t3Strip}
-        ${skyStrip}
-      </div>`;
-  }).join('') || `<div class="well p-4 text-center l5">${installedHarnesses.length > 0 ? L(`${rngLabel}内暂无平台调用记录`, `No platform calls in ${rngLabel}`) : L('未检测到本地平台日志','No local agent logs detected')}</div>`;
+    }).join('') || `<div class="well p-4 text-center l5">${installedHarnesses.length > 0 ? L(`${rngLabel}内暂无平台调用记录`, `No platform calls in ${rngLabel}`) : L('未检测到本地平台日志','No local agent logs detected')}</div>`;
+  }
 
   // ROW 4: MODEL TABLE (REAL PER-RANGE METRICS, REGRESSION TTFT/OTPS ESTIMATES, P50/P95 & 4-PART TOKENS)
-  const naTimingTip = encodeURIComponent(L(
-    '<strong>为什么是 N/A？</strong><div>本机日志未记录原生首字延迟与解码时间戳，且当前样本量不足（&lt;20）或输出长度跨度较窄，回归模型无法稳定拆分固定延迟与解码斜率，因此如实标 N/A。</div>',
-    '<strong>Why N/A?</strong><div>Local logs lack native TTFT/decode timestamps and the current sample count (&lt;20) or output spread is too narrow for reliable regression, so N/A is shown honestly.</div>'
-  ));
-  const autoRevTip = encodeURIComponent(L(
-    '<strong>Codex Auto-Review (Guardian)</strong><div>Codex 内置的安全/权限自动审查子代理（<code>guardian_review</code>），在执行高风险命令或文件修改时自动触发。<br/>点击此行即可筛选并查看其归属的主会话及全部审查子会话。</div>',
-    '<strong>Codex Auto-Review (Guardian)</strong><div>Built-in Codex safety/permission review subagent (<code>guardian_review</code>) triggered on sensitive commands or edits.<br/>Click to filter its parent and review sub-sessions.</div>'
-  ));
-  document.getElementById('mod-tbody').innerHTML = models.map(m => {
-    const h = hById[m.pf] || H_MAP[m.pf] || { colKey:'c', txKey:'cTx' };
-    const col = t[h.colKey], tx = t[h.txKey];
-    const spArr = (m.sp && m.sp.length) ? m.sp : [];
-    const spNums = spArr.filter(v => v !== null && v !== undefined);
-    const mn = spNums.length ? arrMin(spNums, 0) - 2 : 0;
-    const mx = spNums.length ? arrMax(spNums, 10) + 2 : 10;
-    const spX = i => spArr.length === 1 ? 32 : 3 + (i / Math.max(1, spArr.length - 1)) * 58;
-    const spY = v => 19 - ((v - mn) / Math.max(1, mx - mn)) * 15;
-    const spMin = spNums.length ? arrMin(spNums, 0).toFixed(1) : '—';
-    const spMax = spNums.length ? arrMax(spNums, 0).toFixed(1) : '—';
-    const spAvg = spNums.length ? (spNums.reduce((a,b)=>a+b,0)/spNums.length).toFixed(1) : '—';
-    const mE2e = (m.e2e !== undefined && m.e2e !== null) ? m.e2e : m.vis;
-    const mDurStr = m.durP50 !== null && m.durP50 !== undefined ? `<div>${L('实测单轮耗时：','Turn duration: ')}<strong>P50 ${m.durP50}s</strong> · <strong>P95 ${m.durP95}s</strong> (n=${m.durN})</div>` : '';
-    const spLbl = m.spEst ? L('OTPS(估)','OTPS (est)') : 'OTPS';
-    const mIdEsc = escHtml(m.id);
-    const spTip = spNums.length
-      ? `<strong>${mIdEsc} · ${rngLabel} ${spLbl} ${L('速度走势','Speed Trend')}</strong><div style="color:var(--ink2)">${escHtml(trDyn(m.spUnit||''))}${m.spEst?L(' · 虚线为分桶回归估算',' · Dashed = bucket regression est.'):''}</div><div style="margin-top:2px">${spLbl} ${L('均桶','avg')} <strong style="color:var(--ink)">${spAvg}</strong> · ${L('区间','range')} ${spMin}–${spMax} t/s</div><div style="color:var(--ink3)">E2E ${L('实测','meas.')} ${mE2e.toFixed(1)} · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`
-      : `<strong>${mIdEsc} · ${L('OTPS 走势暂缺','OTPS Trend Unavailable')}</strong><div style="color:var(--ink2)">${L('无原生首字时间戳且样本不足（&lt;20），不伪造 OTPS 走势。','No native TTFT timestamps and fewer than 20 samples; OTPS trend omitted.')}</div><div style="margin-top:2px">E2E ${L('实测','meas.')} <strong style="color:var(--ink)">${mE2e.toFixed(1)} t/s</strong> · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`;
-    const spCellHtml = spNums.length
-      ? `<span class="q-tip-host inline-block" data-tip="${encodeURIComponent(spTip)}"><svg width="64" height="20" viewBox="0 0 64 22" class="inline-block align-middle">${renderGapLine(spArr, spX, spY, col, spArr.length>15?1.55:1.85, false, 2.0, sf, true, m.spEst ? '3 2' : '')}</svg></span>`
-      : `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(spTip)}">N/A</span>`;
-    const mTokTip = m.uncached !== undefined ? encodeURIComponent(`<strong>${mIdEsc} · ${L('原盘 Token 与调用速率','Tokens & Call Rate')}</strong><div>• ${L('新输入：','Uncached: ')}<strong style="color:var(--w-tx)">${fmtTokM(m.uncached)}</strong> · ${L('缓存读：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(m.cacheRead||0)}</strong>${(m.cacheWrite||0)>0?` · ${L('缓存写：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(m.cacheWrite)}</strong>`:''}<br/>• ${L('输出：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(m.out)}</strong>${(m.reas||0)>0?L(`（含推理 ${fmtTokM(m.reas)}${m.reasPct?` / ${m.reasPct}%`:''}）`, ` (incl. ${fmtTokM(m.reas)} reasoning${m.reasPct?` / ${m.reasPct}%`:''})`):''}</div>${m.tpmPeakK>0?`<div style="margin-top:3px;color:var(--ink2)">${L('峰值','Peak')} TPM <strong style="color:var(--c-tx)">${fmtTpm(m.tpmPeakK)}</strong> · ${L('峰值','Peak')} RPM <strong style="color:var(--c-tx)">${m.rpmPeak}/m</strong></div>`:''}`) : '';
-    const isAutoRev = m.id === 'Codex Auto-Review';
-    const estFitTip = (m.ttftEst || m.rawEst)
-      ? encodeURIComponent(`<strong>${L('线性回归估算（非原生首字埋点）','Linear Regression Estimate (No Native TTFT)')}</strong><div>${L(`基于 <strong>${(m.fitN||0).toLocaleString()}</strong> 次实测耗时做分位中位回归：`,`Fitted across <strong>${(m.fitN||0).toLocaleString()}</strong> measured turns: `)}<code>T = TTFT + Output / OTPS</code> (r = ${m.fitR ?? '—'})</div><div style="margin-top:2px">${ep}TTFT <strong>${m.ttft!==null?m.ttft.toFixed(2)+'s':'N/A'}</strong> · ${ep}OTPS <strong>${m.raw!==null?m.raw.toFixed(1)+' t/s':'N/A'}</strong> · E2E <strong>${mE2e.toFixed(1)}</strong> · ${L('正文','Text')} <strong>${m.vis.toFixed(1)}</strong></div>${mDurStr}`)
-      : (m.ttftP50 !== null && m.ttftP50 !== undefined
-        ? encodeURIComponent(`<strong>${L('原生首字延迟分布','Native TTFT Distribution')}</strong><div>TTFT <strong>P50 ${m.ttftP50}s</strong> · <strong>P95 ${m.ttftP95}s</strong></div>${mDurStr}`)
-        : m.ttft !== null
-        ? encodeURIComponent(`<strong>${L('原生首字延迟','Native TTFT')}</strong><div>TTFT <strong>${m.ttft.toFixed(2)}s</strong></div>${mDurStr}`)
-        : naTimingTip);
-    const ttftCell = m.ttft === null
-      ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${naTimingTip}">N/A</span>`
-      : m.ttftEst
-      ? `<span class="q-tip-host underline decoration-dotted" data-tip="${estFitTip}"><span class="l5">${ep}</span>${m.ttft.toFixed(2)}s</span>`
-      : `<span class="q-tip-host underline decoration-dotted" data-tip="${estFitTip}">${m.ttft.toFixed(2)}s</span>`;
-    const otpsPrimary = m.raw === null
-      ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${naTimingTip}">N/A</span>`
-      : m.rawEst
-      ? `<span class="font-semibold q-tip-host underline decoration-dotted" style="color:${tx}" data-tip="${estFitTip}"><span class="l5 font-normal">${ep}</span>${m.raw.toFixed(1)}</span>`
-      : `<span class="font-semibold" style="color:${tx}">${m.raw.toFixed(1)}</span>`;
-    const isModSel = !!(selMod && selMod.id === m.id && selMod.pf === m.pf);
-    const isModDim = !!(selMod && !isModSel);
-    const selBadge = isModSel
-      ? `<span class="ml-1.5 inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold align-middle" style="background:color-mix(in srgb,${col} 22%,transparent);color:${tx};border:1px solid color-mix(in srgb,${col} 40%,transparent)">${L('已选 ×','Selected ×')}</span>`
-      : '';
-    const mErrTipHtml = buildErrBreakTipHtml(
-      m.errBreak,
-      `${m.id} · ${L('错误/重试分布', 'Error / Retry Breakdown')} (${m.waste.toFixed(1)}%)`
-    );
-    const wasteCell = mErrTipHtml
-      ? `<span class="q-tip-host underline decoration-dotted" style="${m.waste > 5 ? `color:${wTx}` : ''}" data-tip="${encodeURIComponent(mErrTipHtml)}">${m.waste.toFixed(1)}%</span>`
-      : `${m.waste.toFixed(1)}%`;
-    return `
-      <tr data-mod="${mIdEsc}" data-mod-pf="${escHtml(m.pf)}" role="button" tabindex="0" aria-pressed="${isModSel?'true':'false'}" class="row-h ${isModSel?'sel':''} ${isModDim?'dim':''} l4" style="${isModSel?`--sel-col:${col};`:''}">
-        <td class="py-1.5 pr-3 font-semibold whitespace-nowrap">${isAutoRev ? `<span class="q-tip-host underline decoration-dotted" data-tip="${autoRevTip}">${mIdEsc}</span>` : mIdEsc} <span class="l5">${escHtml(m.sub)}</span>${selBadge}</td>
-        <td class="py-1.5 px-2 l5b whitespace-nowrap"><i class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style="background:${col}"></i>${escHtml(m.pf)}</td>
-        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${mTokTip ? `<span class="q-tip-host underline decoration-dotted" data-tip="${mTokTip}">${m.calls.toLocaleString()}</span>` : m.calls.toLocaleString()}</td>
-        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${m.cache.toFixed(1)}%</td>
-        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${ttftCell}</td>
-        <td class="py-1.5 px-2 text-right whitespace-nowrap">${spCellHtml}</td>
-        <td class="py-1.5 px-2 text-right whitespace-nowrap">${otpsPrimary}<span class="l5"> / ${mE2e.toFixed(1)}</span></td>
-        <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${wasteCell}</td>
-        <td class="py-1.5 pl-2 text-right font-semibold whitespace-nowrap">$${m.cost.toFixed(1)}</td>
-      </tr>`;
-  }).join('') || `<tr><td colspan="9" class="py-4 text-center l5">${L('当前时间窗口内暂无模型调用记录','No model calls in current range')}</td></tr>`;
+  const modelsChanged = baseKey !== _lastModelsKey;
+  if (modelsChanged) {
+    _lastModelsKey = baseKey;
+    const naTimingTip = encodeURIComponent(L(
+      '<strong>为什么是 N/A？</strong><div>本机日志未记录原生首字延迟与解码时间戳，且当前样本量不足（&lt;20）或输出长度跨度较窄，回归模型无法稳定拆分固定延迟与解码斜率，因此如实标 N/A。</div>',
+      '<strong>Why N/A?</strong><div>Local logs lack native TTFT/decode timestamps and the current sample count (&lt;20) or output spread is too narrow for reliable regression, so N/A is shown honestly.</div>'
+    ));
+    const autoRevTip = encodeURIComponent(L(
+      '<strong>Codex Auto-Review (Guardian)</strong><div>Codex 内置的安全/权限自动审查子代理（<code>guardian_review</code>），在执行高风险命令或文件修改时自动触发。<br/>点击此行即可筛选并查看其归属的主会话及全部审查子会话。</div>',
+      '<strong>Codex Auto-Review (Guardian)</strong><div>Built-in Codex safety/permission review subagent (<code>guardian_review</code>) triggered on sensitive commands or edits.<br/>Click to filter its parent and review sub-sessions.</div>'
+    ));
+    document.getElementById('mod-tbody').innerHTML = models.map(m => {
+      const h = hById[m.pf] || H_MAP[m.pf] || { colKey:'c', txKey:'cTx' };
+      const col = t[h.colKey], tx = t[h.txKey];
+      const spArr = (m.sp && m.sp.length) ? m.sp : [];
+      const spNums = spArr.filter(v => v !== null && v !== undefined);
+      const mn = spNums.length ? arrMin(spNums, 0) - 2 : 0;
+      const mx = spNums.length ? arrMax(spNums, 10) + 2 : 10;
+      const spX = i => spArr.length === 1 ? 32 : 3 + (i / Math.max(1, spArr.length - 1)) * 58;
+      const spY = v => 19 - ((v - mn) / Math.max(1, mx - mn)) * 15;
+      const spMin = spNums.length ? arrMin(spNums, 0).toFixed(1) : '—';
+      const spMax = spNums.length ? arrMax(spNums, 0).toFixed(1) : '—';
+      const spAvg = spNums.length ? (spNums.reduce((a,b)=>a+b,0)/spNums.length).toFixed(1) : '—';
+      const mE2e = (m.e2e !== undefined && m.e2e !== null) ? m.e2e : m.vis;
+      const mDurStr = m.durP50 !== null && m.durP50 !== undefined ? `<div>${L('实测单轮耗时：','Turn duration: ')}<strong>P50 ${m.durP50}s</strong> · <strong>P95 ${m.durP95}s</strong> (n=${m.durN})</div>` : '';
+      const spLbl = m.spEst ? L('OTPS(估)','OTPS (est)') : 'OTPS';
+      const mIdEsc = escHtml(m.id);
+      const spTip = spNums.length
+        ? `<strong>${mIdEsc} · ${rngLabel} ${spLbl} ${L('速度走势','Speed Trend')}</strong><div style="color:var(--ink2)">${escHtml(trDyn(m.spUnit||''))}${m.spEst?L(' · 虚线为分桶回归估算',' · Dashed = bucket regression est.'):''}</div><div style="margin-top:2px">${spLbl} ${L('均桶','avg')} <strong style="color:var(--ink)">${spAvg}</strong> · ${L('区间','range')} ${spMin}–${spMax} t/s</div><div style="color:var(--ink3)">E2E ${L('实测','meas.')} ${mE2e.toFixed(1)} · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`
+        : `<strong>${mIdEsc} · ${L('OTPS 走势暂缺','OTPS Trend Unavailable')}</strong><div style="color:var(--ink2)">${L('无原生首字时间戳且样本不足（&lt;20），不伪造 OTPS 走势。','No native TTFT timestamps and fewer than 20 samples; OTPS trend omitted.')}</div><div style="margin-top:2px">E2E ${L('实测','meas.')} <strong style="color:var(--ink)">${mE2e.toFixed(1)} t/s</strong> · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`;
+      const spCellHtml = spNums.length
+        ? `<span class="q-tip-host inline-block" data-tip="${encodeURIComponent(spTip)}"><svg width="64" height="20" viewBox="0 0 64 22" class="inline-block align-middle">${renderGapLine(spArr, spX, spY, col, spArr.length>15?1.55:1.85, false, 2.0, sf, true, m.spEst ? '3 2' : '')}</svg></span>`
+        : `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(spTip)}">N/A</span>`;
+      const mTokTip = m.uncached !== undefined ? encodeURIComponent(`<strong>${mIdEsc} · ${L('原盘 Token 与调用速率','Tokens & Call Rate')}</strong><div>• ${L('新输入：','Uncached: ')}<strong style="color:var(--w-tx)">${fmtTokM(m.uncached)}</strong> · ${L('缓存读：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(m.cacheRead||0)}</strong>${(m.cacheWrite||0)>0?` · ${L('缓存写：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(m.cacheWrite)}</strong>`:''}<br/>• ${L('输出：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(m.out)}</strong>${(m.reas||0)>0?L(`（含推理 ${fmtTokM(m.reas)}${m.reasPct?` / ${m.reasPct}%`:''}）`, ` (incl. ${fmtTokM(m.reas)} reasoning${m.reasPct?` / ${m.reasPct}%`:''})`):''}</div>${m.tpmPeakK>0?`<div style="margin-top:3px;color:var(--ink2)">${L('峰值','Peak')} TPM <strong style="color:var(--c-tx)">${fmtTpm(m.tpmPeakK)}</strong> · ${L('峰值','Peak')} RPM <strong style="color:var(--c-tx)">${m.rpmPeak}/m</strong></div>`:''}`) : '';
+      const isAutoRev = m.id === 'Codex Auto-Review';
+      const estFitTip = (m.ttftEst || m.rawEst)
+        ? encodeURIComponent(`<strong>${L('线性回归估算（非原生首字埋点）','Linear Regression Estimate (No Native TTFT)')}</strong><div>${L(`基于 <strong>${(m.fitN||0).toLocaleString()}</strong> 次实测耗时做分位中位回归：`,`Fitted across <strong>${(m.fitN||0).toLocaleString()}</strong> measured turns: `)}<code>T = TTFT + Output / OTPS</code> (r = ${m.fitR ?? '—'})</div><div style="margin-top:2px">${ep}TTFT <strong>${m.ttft!==null?m.ttft.toFixed(2)+'s':'N/A'}</strong> · ${ep}OTPS <strong>${m.raw!==null?m.raw.toFixed(1)+' t/s':'N/A'}</strong> · E2E <strong>${mE2e.toFixed(1)}</strong> · ${L('正文','Text')} <strong>${m.vis.toFixed(1)}</strong></div>${mDurStr}`)
+        : (m.ttftP50 !== null && m.ttftP50 !== undefined
+          ? encodeURIComponent(`<strong>${L('原生首字延迟分布','Native TTFT Distribution')}</strong><div>TTFT <strong>P50 ${m.ttftP50}s</strong> · <strong>P95 ${m.ttftP95}s</strong></div>${mDurStr}`)
+          : m.ttft !== null
+          ? encodeURIComponent(`<strong>${L('原生首字延迟','Native TTFT')}</strong><div>TTFT <strong>${m.ttft.toFixed(2)}s</strong></div>${mDurStr}`)
+          : naTimingTip);
+      const ttftCell = m.ttft === null
+        ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${naTimingTip}">N/A</span>`
+        : m.ttftEst
+        ? `<span class="q-tip-host underline decoration-dotted" data-tip="${estFitTip}"><span class="l5">${ep}</span>${m.ttft.toFixed(2)}s</span>`
+        : `<span class="q-tip-host underline decoration-dotted" data-tip="${estFitTip}">${m.ttft.toFixed(2)}s</span>`;
+      const otpsPrimary = m.raw === null
+        ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${naTimingTip}">N/A</span>`
+        : m.rawEst
+        ? `<span class="font-semibold q-tip-host underline decoration-dotted" style="color:${tx}" data-tip="${estFitTip}"><span class="l5 font-normal">${ep}</span>${m.raw.toFixed(1)}</span>`
+        : `<span class="font-semibold" style="color:${tx}">${m.raw.toFixed(1)}</span>`;
+      const isModSel = !!(selMod && selMod.id === m.id && selMod.pf === m.pf);
+      const isModDim = !!(selMod && !isModSel);
+      const selBadge = isModSel
+        ? `<span class="ml-1.5 inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold align-middle" style="background:color-mix(in srgb,${col} 22%,transparent);color:${tx};border:1px solid color-mix(in srgb,${col} 40%,transparent)">${L('已选 ×','Selected ×')}</span>`
+        : '';
+      const mErrTipHtml = buildErrBreakTipHtml(
+        m.errBreak,
+        `${m.id} · ${L('错误/重试分布', 'Error / Retry Breakdown')} (${m.waste.toFixed(1)}%)`
+      );
+      const wasteCell = mErrTipHtml
+        ? `<span class="q-tip-host underline decoration-dotted" style="${m.waste > 5 ? `color:${wTx}` : ''}" data-tip="${encodeURIComponent(mErrTipHtml)}">${m.waste.toFixed(1)}%</span>`
+        : `${m.waste.toFixed(1)}%`;
+      return `
+        <tr data-mod="${mIdEsc}" data-mod-pf="${escHtml(m.pf)}" role="button" tabindex="0" aria-pressed="${isModSel?'true':'false'}" class="row-h ${isModSel?'sel':''} ${isModDim?'dim':''} l4" style="${isModSel?`--sel-col:${col};`:''}">
+          <td class="py-1.5 pr-3 font-semibold whitespace-nowrap">${isAutoRev ? `<span class="q-tip-host underline decoration-dotted" data-tip="${autoRevTip}">${mIdEsc}</span>` : mIdEsc} <span class="l5">${escHtml(m.sub)}</span>${selBadge}</td>
+          <td class="py-1.5 px-2 l5b whitespace-nowrap"><i class="inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle" style="background:${col}"></i>${escHtml(m.pf)}</td>
+          <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${mTokTip ? `<span class="q-tip-host underline decoration-dotted" data-tip="${mTokTip}">${m.calls.toLocaleString()}</span>` : m.calls.toLocaleString()}</td>
+          <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${m.cache.toFixed(1)}%</td>
+          <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${ttftCell}</td>
+          <td class="py-1.5 px-2 text-right whitespace-nowrap">${spCellHtml}</td>
+          <td class="py-1.5 px-2 text-right whitespace-nowrap">${otpsPrimary}<span class="l5"> / ${mE2e.toFixed(1)}</span></td>
+          <td class="py-1.5 px-2 text-right l5b whitespace-nowrap">${wasteCell}</td>
+          <td class="py-1.5 pl-2 text-right font-semibold whitespace-nowrap">$${m.cost.toFixed(1)}</td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="9" class="py-4 text-center l5">${L('当前时间窗口内暂无模型调用记录','No model calls in current range')}</td></tr>`;
+  }
 
   // ROW 5: ALL 4 DIAGNOSTIC MODULES
   const diag = snap.diagnostics;
   const lenCur = diag.lenBins;
   const gapData = diag.gapBins;
   const hoursData = diag.hours;
-  const tObj = ST.tm === 'time'
-    ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='today'?Math.max(1, Math.ceil((ser.labels?.length||1)/4)):ST.rng==='1d'?36:ST.rng==='30d'?10:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
-    : { labels: lenCur.labels, step: 1, raw: lenCur.raw, rawEst: !!lenCur.rawEst, e2e: lenCur.e2e, vis: lenCur.vis };
+  const tpsKey = `${baseKey}|${ST.tm}|${JSON.stringify(ST.visTps)}`;
+  const tpsChanged = tpsKey !== _lastTpsKey;
+  let tObj, tx, tpsDefTxt;
+  if (tpsChanged) {
+    _lastTpsKey = tpsKey;
+    tObj = ST.tm === 'time'
+      ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='today'?Math.max(1, Math.ceil((ser.labels?.length||1)/4)):ST.rng==='1d'?36:ST.rng==='30d'?10:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
+      : { labels: lenCur.labels, step: 1, raw: lenCur.raw, rawEst: !!lenCur.rawEst, e2e: lenCur.e2e, vis: lenCur.vis };
 
-  const avgArr = arr => {
-    if (!arr) return 'N/A';
-    const valid = arr.filter(v => v !== null && v !== undefined);
-    return valid.length ? (valid.reduce((a,b)=>a+b,0)/valid.length).toFixed(1) : 'N/A';
-  };
-  const rawAvgDisp = tObj.raw
-    ? `${tObj.rawEst ? ep : ''}${ST.tm === 'time' && kpi.rawTpsAvg ? kpi.rawTpsAvg.toFixed(1) : avgArr(tObj.raw)}`
-    : 'N/A';
-  const e2eAvgDisp = ST.tm === 'time' && kpi.e2eTps ? kpi.e2eTps.toFixed(1) : avgArr(tObj.e2e);
-  const visAvgDisp = ST.tm === 'time' && kpi.visTps ? kpi.visTps.toFixed(1) : avgArr(tObj.vis);
-  const tpsDefTxt = `${selMod?selMod.id+' · ':''}OTPS ${rawAvgDisp} · E2E ${e2eAvgDisp} · ${L('正文','Text')} ${visAvgDisp}`;
-  document.getElementById('tps-readout').innerHTML = `<span class="truncate">${escHtml(tpsDefTxt)}</span>`;
-  const rawLegLbl = !tObj.raw ? 'OTPS(N/A)' : tObj.rawEst ? L('OTPS(估)','OTPS(est)') : 'OTPS';
-  const rawLegLine = tObj.rawEst
-    ? `<i class="w-2.5 h-0" style="border-top:2px dashed ${cCol}"></i>`
-    : `<i class="w-2 h-[2px]" style="background:${cCol}"></i>`;
-  document.getElementById('tps-legend').innerHTML = `
-    <button data-tl="raw" class="leg-btn ${!ST.visTps.raw||!tObj.raw?'off':''}">${rawLegLine}${rawLegLbl}</button>
-    <button data-tl="e2e" class="leg-btn ${!ST.visTps.e2e?'off':''}"><i class="w-2 h-[2px]" style="background:${rCol}"></i>E2E</button>
-    <button data-tl="vis" class="leg-btn ${!ST.visTps.vis?'off':''}"><i class="w-2 h-[2px]" style="background:${aCol}"></i>${L('正文','Text')}</button>`;
-  const TW=286, TH=104, tpL=32, tpR=12, tpT=6, tpB=17, tn=tObj.labels.length;
-  const tAllNums = [
-    ...(ST.visTps.raw && tObj.raw ? tObj.raw : []),
-    ...(ST.visTps.e2e && tObj.e2e ? tObj.e2e : []),
-    ...(ST.visTps.vis && tObj.vis ? tObj.vis : [])
-  ].filter(v => v !== null && v !== undefined);
-  const rawMaxV = arrMax(tAllNums, 50);
-  const stepNice = rawMaxV > 160 ? 20 : 10;
-  const maxTpsY = Math.max(55, Math.ceil((rawMaxV * 1.08) / stepNice) * stepNice);
-  const tx = i => tn===1 ? (tpL + TW - tpR)/2 : tpL + (i/Math.max(1, tn-1))*(TW-tpL-tpR);
-  const ty = v => tpT + (TH-tpT-tpB) - (v/maxTpsY)*(TH-tpT-tpB);
-  const td = tn <= 8;
-  const tTicks = [0, Math.round(maxTpsY/2), Math.round(maxTpsY)];
-  document.getElementById('tps-chart').innerHTML = `
-    <svg id="t-svg" viewBox="0 0 ${TW} ${TH}" class="w-full h-[104px] block select-none">
-      ${tTicks.map(v=>`<line x1="${tpL}" y1="${ty(v)}" x2="${TW-tpR}" y2="${ty(v)}" stroke="${grid}"/><text x="${tpL-4}" y="${ty(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v}</text>`).join('')}
-      ${ST.visTps.raw&&tObj.raw?renderGapLine(tObj.raw, tx, ty, cCol, 1.85, td, 2.1, sf, true, tObj.rawEst ? '4 2.5' : ''):''}
-      ${ST.visTps.e2e?renderGapLine(tObj.e2e, tx, ty, rCol, 1.85, td, 2.1, sf):''}
-      ${ST.visTps.vis?renderGapLine(tObj.vis, tx, ty, aCol, 1.95, td, 2.3, sf):''}
-      <line id="t-xh" x1="-10" y1="${tpT}" x2="-10" y2="${TH-tpB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
-      ${tObj.labels.map((lb,i)=>{
-        const sh=(i%tObj.step===0)||i===tn-1, bw=tn===1?(TW-tpL-tpR):(TW-tpL-tpR)/Math.max(1,tn-1);
-        const anc = tn===1 ? 'middle' : i===0 ? 'start' : i===tn-1 ? 'end' : 'middle';
-        return `${sh?`<text x="${tx(i)}" y="${TH-2}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
-                <rect class="t-hit cursor-crosshair" data-i="${i}" x="${tx(i)-bw/2}" y="${tpT}" width="${bw}" height="${TH-tpT}" fill="transparent"/>`;
-      }).join('')}
-    </svg>`;
+    const avgArr = arr => {
+      if (!arr) return 'N/A';
+      const valid = arr.filter(v => v !== null && v !== undefined);
+      return valid.length ? (valid.reduce((a,b)=>a+b,0)/valid.length).toFixed(1) : 'N/A';
+    };
+    const rawAvgDisp = tObj.raw
+      ? `${tObj.rawEst ? ep : ''}${ST.tm === 'time' && kpi.rawTpsAvg ? kpi.rawTpsAvg.toFixed(1) : avgArr(tObj.raw)}`
+      : 'N/A';
+    const e2eAvgDisp = ST.tm === 'time' && kpi.e2eTps ? kpi.e2eTps.toFixed(1) : avgArr(tObj.e2e);
+    const visAvgDisp = ST.tm === 'time' && kpi.visTps ? kpi.visTps.toFixed(1) : avgArr(tObj.vis);
+    tpsDefTxt = `${selMod?selMod.id+' · ':''}OTPS ${rawAvgDisp} · E2E ${e2eAvgDisp} · ${L('正文','Text')} ${visAvgDisp}`;
+    document.getElementById('tps-readout').innerHTML = `<span class="truncate">${escHtml(tpsDefTxt)}</span>`;
+    const rawLegLbl = !tObj.raw ? 'OTPS(N/A)' : tObj.rawEst ? L('OTPS(估)','OTPS(est)') : 'OTPS';
+    const rawLegLine = tObj.rawEst
+      ? `<i class="w-2.5 h-0" style="border-top:2px dashed ${cCol}"></i>`
+      : `<i class="w-2 h-[2px]" style="background:${cCol}"></i>`;
+    document.getElementById('tps-legend').innerHTML = `
+      <button data-tl="raw" class="leg-btn ${!ST.visTps.raw||!tObj.raw?'off':''}">${rawLegLine}${rawLegLbl}</button>
+      <button data-tl="e2e" class="leg-btn ${!ST.visTps.e2e?'off':''}"><i class="w-2 h-[2px]" style="background:${rCol}"></i>E2E</button>
+      <button data-tl="vis" class="leg-btn ${!ST.visTps.vis?'off':''}"><i class="w-2 h-[2px]" style="background:${aCol}"></i>${L('正文','Text')}</button>`;
+    const TW=286, TH=104, tpL=32, tpR=12, tpT=6, tpB=17, tn=tObj.labels.length;
+    const tAllNums = [
+      ...(ST.visTps.raw && tObj.raw ? tObj.raw : []),
+      ...(ST.visTps.e2e && tObj.e2e ? tObj.e2e : []),
+      ...(ST.visTps.vis && tObj.vis ? tObj.vis : [])
+    ].filter(v => v !== null && v !== undefined);
+    const rawMaxV = arrMax(tAllNums, 50);
+    const stepNice = rawMaxV > 160 ? 20 : 10;
+    const maxTpsY = Math.max(55, Math.ceil((rawMaxV * 1.08) / stepNice) * stepNice);
+    tx = i => tn===1 ? (tpL + TW - tpR)/2 : tpL + (i/Math.max(1, tn-1))*(TW-tpL-tpR);
+    const ty = v => tpT + (TH-tpT-tpB) - (v/maxTpsY)*(TH-tpT-tpB);
+    const td = tn <= 8;
+    const tTicks = [0, Math.round(maxTpsY/2), Math.round(maxTpsY)];
+    document.getElementById('tps-chart').innerHTML = `
+      <svg id="t-svg" viewBox="0 0 ${TW} ${TH}" class="w-full h-[104px] block select-none">
+        ${tTicks.map(v=>`<line x1="${tpL}" y1="${ty(v)}" x2="${TW-tpR}" y2="${ty(v)}" stroke="${grid}"/><text x="${tpL-4}" y="${ty(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v}</text>`).join('')}
+        ${ST.visTps.raw&&tObj.raw?renderGapLine(tObj.raw, tx, ty, cCol, 1.85, td, 2.1, sf, true, tObj.rawEst ? '4 2.5' : ''):''}
+        ${ST.visTps.e2e?renderGapLine(tObj.e2e, tx, ty, rCol, 1.85, td, 2.1, sf):''}
+        ${ST.visTps.vis?renderGapLine(tObj.vis, tx, ty, aCol, 1.95, td, 2.3, sf):''}
+        <line id="t-xh" x1="-10" y1="${tpT}" x2="-10" y2="${TH-tpB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+        ${tObj.labels.map((lb,i)=>{
+          const sh=(i%tObj.step===0)||i===tn-1, bw=tn===1?(TW-tpL-tpR):(TW-tpL-tpR)/Math.max(1,tn-1);
+          const anc = tn===1 ? 'middle' : i===0 ? 'start' : i===tn-1 ? 'end' : 'middle';
+          return `${sh?`<text x="${tx(i)}" y="${TH-2}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(lb)}</text>`:''}
+                  <rect class="t-hit cursor-crosshair" data-i="${i}" x="${tx(i)-bw/2}" y="${tpT}" width="${bw}" height="${TH-tpT}" fill="transparent"/>`;
+        }).join('')}
+      </svg>`;
+    _sectionWireState.tObj = tObj;
+    _sectionWireState.tx = tx;
+    _sectionWireState.tpsDefTxt = tpsDefTxt;
+  } else {
+    tObj = _sectionWireState.tObj;
+    tx = _sectionWireState.tx;
+    tpsDefTxt = _sectionWireState.tpsDefTxt;
+  }
 
   // Pause gap × Cache decay (pure empirical curve, ZERO hardcoded 5m TTL reference line!)
-  const gapSeries = activeHarnesses.map(h => ({
-    h,
-    show: ST.visGap[h.id] && (effPf === 'all' || effPf === h.id),
-    vals: gapData.map(g => (g.byPf && g.byPf[h.id] !== undefined) ? g.byPf[h.id] : null),
-    ns: gapData.map(g => (g.nByPf && g.nByPf[h.id] !== undefined) ? g.nByPf[h.id] : null)
-  }));
-  const gapShortTxt = gapSeries.filter(s=>s.show && s.vals[0] !== null && s.vals[0] !== undefined).map(s=>`${s.h.short} ${s.vals[0]}%`).slice(0,2).join(' · ');
-  const gapDefTxt = `${rngLabel} · <30s: ${gapShortTxt || L('暂无样本','No data')} ${L('（悬停看各段）','(hover bins)')}`;
-  document.getElementById('gap-readout').innerHTML = `<span class="truncate">${escHtml(gapDefTxt)}</span>`;
-  document.getElementById('gap-legend').innerHTML = activeHarnesses.map(h => {
-    const off = !ST.visGap[h.id] || (effPf !== 'all' && effPf !== h.id);
-    return `<button data-gl="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2 h-[2px]" style="background:${t[h.colKey]}"></i>${escHtml(h.short)}</button>`;
-  }).join('');
-  const GW=286, GH=104, gpL=30, gpR=12, gpT=6, gpB=17, gn=gapData.length;
-  const gx = i => gpL + (i/Math.max(1, gn-1))*(GW-gpL-gpR), gy = v => gpT + (GH-gpT-gpB) - (v/105)*(GH-gpT-gpB);
-  document.getElementById('gap-chart').innerHTML = `
-    <svg id="g-svg" viewBox="0 0 ${GW} ${GH}" class="w-full h-[104px] block select-none">
-      ${[0,50,100].map(v=>`<line x1="${gpL}" y1="${gy(v)}" x2="${GW-gpR}" y2="${gy(v)}" stroke="${grid}"/><text x="${gpL-4}" y="${gy(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v}</text>`).join('')}
-      ${gapSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, gx, gy, t[s.h.colKey], 1.9, true, 2.2, sf)).join('')}
-      <line id="g-xh" x1="-10" y1="${gpT}" x2="-10" y2="${GH-gpB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
-      ${gapData.map((g,i)=>{
-        const bw=(GW-gpL-gpR)/Math.max(1, gn-1), sh=i===0||i===2||i===4||i===6||i===gn-1;
-        const anc = i===0 ? 'start' : i===gn-1 ? 'end' : 'middle';
-        return `${sh?`<text x="${gx(i)}" y="${GH-2}" text-anchor="${anc}" fill="${ink3}" font-size="10.5">${escHtml(g.b)}</text>`:''}
-                <rect class="g-hit cursor-crosshair" data-gi="${i}" x="${gx(i)-bw/2}" y="${gpT}" width="${bw}" height="${GH-gpT}" fill="transparent"/>`;
-      }).join('')}
-    </svg>`;
+  const gapKey = `${baseKey}|${JSON.stringify(ST.visGap)}`;
+  const gapChanged = gapKey !== _lastGapKey;
+  let gapSeries, gx, gapDefTxt;
+  if (gapChanged) {
+    _lastGapKey = gapKey;
+    gapSeries = activeHarnesses.map(h => ({
+      h,
+      show: ST.visGap[h.id] && (effPf === 'all' || effPf === h.id),
+      vals: gapData.map(g => (g.byPf && g.byPf[h.id] !== undefined) ? g.byPf[h.id] : null),
+      ns: gapData.map(g => (g.nByPf && g.nByPf[h.id] !== undefined) ? g.nByPf[h.id] : null)
+    }));
+    const gapShortTxt = gapSeries.filter(s=>s.show && s.vals[0] !== null && s.vals[0] !== undefined).map(s=>`${s.h.short} ${s.vals[0]}%`).slice(0,2).join(' · ');
+    gapDefTxt = `${rngLabel} · <30s: ${gapShortTxt || L('暂无样本','No data')} ${L('（悬停看各段）','(hover bins)')}`;
+    document.getElementById('gap-readout').innerHTML = `<span class="truncate">${escHtml(gapDefTxt)}</span>`;
+    document.getElementById('gap-legend').innerHTML = activeHarnesses.map(h => {
+      const off = !ST.visGap[h.id] || (effPf !== 'all' && effPf !== h.id);
+      return `<button data-gl="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2 h-[2px]" style="background:${t[h.colKey]}"></i>${escHtml(h.short)}</button>`;
+    }).join('');
+    const GW=286, GH=104, gpL=30, gpR=12, gpT=6, gpB=17, gn=gapData.length;
+    gx = i => gpL + (i/Math.max(1, gn-1))*(GW-gpL-gpR);
+    const gy = v => gpT + (GH-gpT-gpB) - (v/105)*(GH-gpT-gpB);
+    document.getElementById('gap-chart').innerHTML = `
+      <svg id="g-svg" viewBox="0 0 ${GW} ${GH}" class="w-full h-[104px] block select-none">
+        ${[0,50,100].map(v=>`<line x1="${gpL}" y1="${gy(v)}" x2="${GW-gpR}" y2="${gy(v)}" stroke="${grid}"/><text x="${gpL-4}" y="${gy(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${v}</text>`).join('')}
+        ${gapSeries.filter(s=>s.show).map(s => renderGapLine(s.vals, gx, gy, t[s.h.colKey], 1.9, true, 2.2, sf)).join('')}
+        <line id="g-xh" x1="-10" y1="${gpT}" x2="-10" y2="${GH-gpB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
+        ${gapData.map((g,i)=>{
+          const bw=(GW-gpL-gpR)/Math.max(1, gn-1), sh=i===0||i===2||i===4||i===6||i===gn-1;
+          const anc = i===0 ? 'start' : i===gn-1 ? 'end' : 'middle';
+          return `${sh?`<text x="${gx(i)}" y="${GH-2}" text-anchor="${anc}" fill="${ink3}" font-size="10.5">${escHtml(g.b)}</text>`:''}
+                  <rect class="g-hit cursor-crosshair" data-gi="${i}" x="${gx(i)-bw/2}" y="${gpT}" width="${bw}" height="${GH-gpT}" fill="transparent"/>`;
+        }).join('')}
+      </svg>`;
+    _sectionWireState.gapSeries = gapSeries;
+    _sectionWireState.gx = gx;
+    _sectionWireState.gapDefTxt = gapDefTxt;
+  } else {
+    gapSeries = _sectionWireState.gapSeries || [];
+    gx = _sectionWireState.gx;
+    gapDefTxt = _sectionWireState.gapDefTxt;
+  }
 
   // Calls / Retry Bar Chart (call-weighted retry rate + honest hover readouts independent of legend toggles!)
-  const barHarnesses = activeHarnesses.filter(h => ST.visBar[h.id] && (effPf === 'all' || effPf === h.id));
-  const scopeCallHarnesses = activeHarnesses.filter(h => effPf === 'all' || effPf === h.id);
-  const bg = ser.barGroup || 1;
-  const bVals = [];
-  for (let gi = 0; gi < ser.labels.length; gi += bg) {
-    const sliceEnd = Math.min(ser.labels.length, gi + bg);
-    const lb = (ST.rng === '1d' || (ST.rng === 'today' && bg >= 6)) ? `${ser.labels[gi].slice(0,2)}h` : ser.labels[gi];
-    if (ST.bm === 'calls') {
-      const segs = barHarnesses.map(h => {
-        const bucket = (selMod && selMod.pf === h.id)
-          ? (ser.byPf[selMod.id] || (selMod._empty ? null : ser.byPf[h.id]))
-          : ser.byPf[h.id];
-        const arr = (bucket && bucket.calls) ? bucket.calls : [];
-        let sum = 0; for (let k = gi; k < sliceEnd; k++) sum += (arr[k] || 0);
-        return { h, val: sum };
-      });
-      bVals.push({ lb, segs, tot: segs.reduce((s,x)=>s+x.val, 0) });
-    } else {
-      const rCntArr = ser.agg.retryCnt;
-      let cSum = 0, rSum = 0;
-      if (Array.isArray(rCntArr)) {
-        for (let k = gi; k < sliceEnd; k++) {
-          rSum += (rCntArr[k] || 0);
-          if (selMod && ser.byPf[selMod.id]?.calls) {
-            cSum += (ser.byPf[selMod.id].calls[k] || 0);
-          } else if (!(selMod && selMod._empty)) {
-            for (const h of scopeCallHarnesses) cSum += (ser.byPf[h.id]?.calls?.[k] || 0);
-          }
-        }
-      }
-      const barErrChunks = [];
-      const allPfScoped = !selMod && scopeCallHarnesses.length === activeHarnesses.length;
-      if (allPfScoped && Array.isArray(ser.agg?.errBreak)) {
-        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
-      } else if (selMod && Array.isArray(ser.byPf[selMod.id]?.errBreak)) {
-        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.byPf[selMod.id].errBreak[k]);
-      } else if (!selMod && scopeCallHarnesses.some(h => Array.isArray(ser.byPf[h.id]?.errBreak))) {
-        for (let k = gi; k < sliceEnd; k++) {
-          for (const h of scopeCallHarnesses) {
-            if (Array.isArray(ser.byPf[h.id]?.errBreak)) barErrChunks.push(ser.byPf[h.id].errBreak[k]);
-          }
-        }
-      } else if (Array.isArray(ser.agg?.errBreak) && !(selMod && selMod._empty)) {
-        for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
-      }
-      const barErrBreak = mergeErrBreakList(barErrChunks);
-      if (Array.isArray(rCntArr)) {
-        if (cSum <= 0) {
-          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
-        } else {
-          const rawWaste = +Math.min(100, Math.max(0, (rSum / cSum) * 100)).toFixed(1);
-          const rawOk = +(100 - rawWaste).toFixed(1);
-          const drawOk = ST.visBar.ok ? rawOk : 0;
-          const drawWaste = ST.visBar.waste ? rawWaste : 0;
-          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
-        }
+  const barKey = `${baseKey}|${ST.bm}|${JSON.stringify(ST.visBar)}`;
+  const barChanged = barKey !== _lastBarKey;
+  let bVals, barDefTxt;
+  if (barChanged) {
+    _lastBarKey = barKey;
+    const barHarnesses = activeHarnesses.filter(h => ST.visBar[h.id] && (effPf === 'all' || effPf === h.id));
+    const scopeCallHarnesses = activeHarnesses.filter(h => effPf === 'all' || effPf === h.id);
+    const bg = ser.barGroup || 1;
+    bVals = [];
+    for (let gi = 0; gi < ser.labels.length; gi += bg) {
+      const sliceEnd = Math.min(ser.labels.length, gi + bg);
+      const lb = (ST.rng === '1d' || (ST.rng === 'today' && bg >= 6)) ? `${ser.labels[gi].slice(0,2)}h` : ser.labels[gi];
+      if (ST.bm === 'calls') {
+        const segs = barHarnesses.map(h => {
+          const bucket = (selMod && selMod.pf === h.id)
+            ? (ser.byPf[selMod.id] || (selMod._empty ? null : ser.byPf[h.id]))
+            : ser.byPf[h.id];
+          const arr = (bucket && bucket.calls) ? bucket.calls : [];
+          let sum = 0; for (let k = gi; k < sliceEnd; k++) sum += (arr[k] || 0);
+          return { h, val: sum };
+        });
+        bVals.push({ lb, segs, tot: segs.reduce((s,x)=>s+x.val, 0) });
       } else {
-        let wSum = 0, wCnt = 0;
-        const wArr = ser.agg.wastePct || [];
-        for (let k = gi; k < sliceEnd; k++) { if (wArr[k] !== null && wArr[k] !== undefined) { wSum += wArr[k]; wCnt++; } }
-        if (wCnt === 0) {
-          bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
+        const rCntArr = ser.agg.retryCnt;
+        let cSum = 0, rSum = 0;
+        if (Array.isArray(rCntArr)) {
+          for (let k = gi; k < sliceEnd; k++) {
+            rSum += (rCntArr[k] || 0);
+            if (selMod && ser.byPf[selMod.id]?.calls) {
+              cSum += (ser.byPf[selMod.id].calls[k] || 0);
+            } else if (!(selMod && selMod._empty)) {
+              for (const h of scopeCallHarnesses) cSum += (ser.byPf[h.id]?.calls?.[k] || 0);
+            }
+          }
+        }
+        const barErrChunks = [];
+        const allPfScoped = !selMod && scopeCallHarnesses.length === activeHarnesses.length;
+        if (allPfScoped && Array.isArray(ser.agg?.errBreak)) {
+          for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
+        } else if (selMod && Array.isArray(ser.byPf[selMod.id]?.errBreak)) {
+          for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.byPf[selMod.id].errBreak[k]);
+        } else if (!selMod && scopeCallHarnesses.some(h => Array.isArray(ser.byPf[h.id]?.errBreak))) {
+          for (let k = gi; k < sliceEnd; k++) {
+            for (const h of scopeCallHarnesses) {
+              if (Array.isArray(ser.byPf[h.id]?.errBreak)) barErrChunks.push(ser.byPf[h.id].errBreak[k]);
+            }
+          }
+        } else if (Array.isArray(ser.agg?.errBreak) && !(selMod && selMod._empty)) {
+          for (let k = gi; k < sliceEnd; k++) barErrChunks.push(ser.agg.errBreak[k]);
+        }
+        const barErrBreak = mergeErrBreakList(barErrChunks);
+        if (Array.isArray(rCntArr)) {
+          if (cSum <= 0) {
+            bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
+          } else {
+            const rawWaste = +Math.min(100, Math.max(0, (rSum / cSum) * 100)).toFixed(1);
+            const rawOk = +(100 - rawWaste).toFixed(1);
+            const drawOk = ST.visBar.ok ? rawOk : 0;
+            const drawWaste = ST.visBar.waste ? rawWaste : 0;
+            bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
+          }
         } else {
-          const rawWaste = +Math.min(100, Math.max(0, wSum / wCnt)).toFixed(1);
-          const rawOk = +(100 - rawWaste).toFixed(1);
-          const drawOk = ST.visBar.ok ? rawOk : 0;
-          const drawWaste = ST.visBar.waste ? rawWaste : 0;
-          bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
+          let wSum = 0, wCnt = 0;
+          const wArr = ser.agg.wastePct || [];
+          for (let k = gi; k < sliceEnd; k++) { if (wArr[k] !== null && wArr[k] !== undefined) { wSum += wArr[k]; wCnt++; } }
+          if (wCnt === 0) {
+            bVals.push({ lb, hasCalls: false, rawOk: 0, rawWaste: 0, drawOk: 0, drawWaste: 0, drawTot: 0, errBreak: null });
+          } else {
+            const rawWaste = +Math.min(100, Math.max(0, wSum / wCnt)).toFixed(1);
+            const rawOk = +(100 - rawWaste).toFixed(1);
+            const drawOk = ST.visBar.ok ? rawOk : 0;
+            const drawWaste = ST.visBar.waste ? rawWaste : 0;
+            bVals.push({ lb, hasCalls: true, rawOk, rawWaste, drawOk, drawWaste, drawTot: drawOk + drawWaste, errBreak: barErrBreak });
+          }
         }
       }
     }
-  }
-  const maxB = ST.bm==='calls' ? arrMax(bVals.map(v=>v.tot), 10)*1.12 : 100;
-  const BW=286, BH=104, bpL=32, bpR=10, bpT=6, bpB=17, bPlot=BW-bpL-bpR, bN=bVals.length, slot=bPlot/Math.max(1,bN), barW=Math.max(3.5,Math.min(18,slot*0.64));
-  const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='1h'?4:ST.rng==='today'?Math.max(1, Math.ceil(bN/4)):ST.rng==='1d'?8:10;
-  document.getElementById('bar-chart').innerHTML = `
-    <svg id="b-svg" viewBox="0 0 ${BW} ${BH}" class="w-full h-[104px] block select-none">
-      ${[0,maxB/2,maxB].map(v=>`<line x1="${bpL}" y1="${by(v)}" x2="${BW-bpR}" y2="${by(v)}" stroke="${grid}"/><text x="${bpL-4}" y="${by(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${ST.bm==='calls'?(v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)):Math.round(v)+'%'}</text>`).join('')}
-      ${bVals.map((v,i)=>{
-        const x = bpL + i*slot + (slot-barW)/2, sh = (i%bTick===0)||i===bN-1;
-        const anc = i===0 ? 'start' : i===bN-1 ? 'end' : 'middle';
-        const txPos = i===0 ? bpL : i===bN-1 ? BW-bpR : x+barW/2;
-        const tickTxt = (ST.rng==='1h' || ST.rng==='today' || ST.rng==='1d') ? v.lb : v.lb.slice(-2);
-        let rects = '';
-        if (ST.bm === 'calls') {
-          let curY = BH - bpB;
-          rects = v.segs.map(seg => {
-            const hSeg = (seg.val / maxB) * (BH - bpT - bpB);
-            curY -= hSeg;
-            return hSeg > 0 ? `<rect x="${x}" y="${curY}" width="${barW}" height="${hSeg}" rx="${barW>6?1.6:1}" fill="${t[seg.h.colKey]}" opacity="0.90"/>` : '';
-          }).join('');
-        } else {
-          const hTot=(v.drawTot/maxB)*(BH-bpT-bpB), hOk=v.drawTot>0?(v.drawOk/v.drawTot)*hTot:0, hW=Math.max(0, hTot-hOk);
-          rects = `${hW > 0 ? `<rect x="${x}" y="${BH-bpB-hTot}" width="${barW}" height="${hW}" rx="${barW>6?2:1}" fill="${wCol}" opacity="0.92"/>` : ''}
-                   ${hOk > 0 ? `<rect x="${x}" y="${BH-bpB-hOk}" width="${barW}" height="${hOk}" rx="${barW>6?2:1}" fill="${gCol}" opacity="0.36"/>` : ''}`;
-        }
-        return `<g class="b-hit cursor-pointer" data-bi="${i}">
-          ${rects}
-          <rect x="${bpL+i*slot}" y="${bpT}" width="${slot}" height="${BH-bpT-bpB}" fill="transparent"/>
-          ${sh?`<text x="${txPos}" y="${BH-2}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(tickTxt)}</text>`:''}
-        </g>`;
-      }).join('')}
-    </svg>`;
-  document.getElementById('bar-legend').innerHTML = ST.bm === 'calls'
-    ? activeHarnesses.map(h => {
-        const off = !ST.visBar[h.id] || (effPf !== 'all' && effPf !== h.id);
-        return `<button data-bl="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${t[h.colKey]};opacity:0.92"></i>${escHtml(h.short)}</button>`;
-      }).join('')
-    : `<button data-bl="ok" class="leg-btn ${!ST.visBar.ok?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${gCol};opacity:0.55"></i>${L('正常完成','Clean')}</button>
-       <button data-bl="waste" class="leg-btn ${!ST.visBar.waste?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${wCol}"></i>${L('错误/重试','Err/Retry')}</button>`;
+    const maxB = ST.bm==='calls' ? arrMax(bVals.map(v=>v.tot), 10)*1.12 : 100;
+    const BW=286, BH=104, bpL=32, bpR=10, bpT=6, bpB=17, bPlot=BW-bpL-bpR, bN=bVals.length, slot=bPlot/Math.max(1,bN), barW=Math.max(3.5,Math.min(18,slot*0.64));
+    const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='1h'?4:ST.rng==='today'?Math.max(1, Math.ceil(bN/4)):ST.rng==='1d'?8:10;
+    document.getElementById('bar-chart').innerHTML = `
+      <svg id="b-svg" viewBox="0 0 ${BW} ${BH}" class="w-full h-[104px] block select-none">
+        ${[0,maxB/2,maxB].map(v=>`<line x1="${bpL}" y1="${by(v)}" x2="${BW-bpR}" y2="${by(v)}" stroke="${grid}"/><text x="${bpL-4}" y="${by(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${ST.bm==='calls'?(v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)):Math.round(v)+'%'}</text>`).join('')}
+        ${bVals.map((v,i)=>{
+          const x = bpL + i*slot + (slot-barW)/2, sh = (i%bTick===0)||i===bN-1;
+          const anc = i===0 ? 'start' : i===bN-1 ? 'end' : 'middle';
+          const txPos = i===0 ? bpL : i===bN-1 ? BW-bpR : x+barW/2;
+          const tickTxt = (ST.rng==='1h' || ST.rng==='today' || ST.rng==='1d') ? v.lb : v.lb.slice(-2);
+          let rects = '';
+          if (ST.bm === 'calls') {
+            let curY = BH - bpB;
+            rects = v.segs.map(seg => {
+              const hSeg = (seg.val / maxB) * (BH - bpT - bpB);
+              curY -= hSeg;
+              return hSeg > 0 ? `<rect x="${x}" y="${curY}" width="${barW}" height="${hSeg}" rx="${barW>6?1.6:1}" fill="${t[seg.h.colKey]}" opacity="0.90"/>` : '';
+            }).join('');
+          } else {
+            const hTot=(v.drawTot/maxB)*(BH-bpT-bpB), hOk=v.drawTot>0?(v.drawOk/v.drawTot)*hTot:0, hW=Math.max(0, hTot-hOk);
+            rects = `${hW > 0 ? `<rect x="${x}" y="${BH-bpB-hTot}" width="${barW}" height="${hW}" rx="${barW>6?2:1}" fill="${wCol}" opacity="0.92"/>` : ''}
+                     ${hOk > 0 ? `<rect x="${x}" y="${BH-bpB-hOk}" width="${barW}" height="${hOk}" rx="${barW>6?2:1}" fill="${gCol}" opacity="0.36"/>` : ''}`;
+          }
+          return `<g class="b-hit cursor-pointer" data-bi="${i}">
+            ${rects}
+            <rect x="${bpL+i*slot}" y="${bpT}" width="${slot}" height="${BH-bpT-bpB}" fill="transparent"/>
+            ${sh?`<text x="${txPos}" y="${BH-2}" text-anchor="${anc}" fill="${ink3}" font-size="11">${escHtml(tickTxt)}</text>`:''}
+          </g>`;
+        }).join('')}
+      </svg>`;
+    document.getElementById('bar-legend').innerHTML = ST.bm === 'calls'
+      ? activeHarnesses.map(h => {
+          const off = !ST.visBar[h.id] || (effPf !== 'all' && effPf !== h.id);
+          return `<button data-bl="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${t[h.colKey]};opacity:0.92"></i>${escHtml(h.short)}</button>`;
+        }).join('')
+      : `<button data-bl="ok" class="leg-btn ${!ST.visBar.ok?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${gCol};opacity:0.55"></i>${L('正常完成','Clean')}</button>
+         <button data-bl="waste" class="leg-btn ${!ST.visBar.waste?'off':''}"><i class="w-2 h-2 rounded-sm" style="background:${wCol}"></i>${L('错误/重试','Err/Retry')}</button>`;
 
-  const barDefTxt = (selMod && !selMod._empty) ? `${selMod.id} · ${L('错误/重试率','Err/Retry')} ${selMod.waste.toFixed(1)}%` : trDyn(kpi.barSummary);
-  document.getElementById('bar-readout').innerHTML = `<span class="truncate">${escHtml(barDefTxt)}</span>`;
+    barDefTxt = (selMod && !selMod._empty) ? `${selMod.id} · ${L('错误/重试率','Err/Retry')} ${selMod.waste.toFixed(1)}%` : trDyn(kpi.barSummary);
+    document.getElementById('bar-readout').innerHTML = `<span class="truncate">${escHtml(barDefTxt)}</span>`;
+    _sectionWireState.bVals = bVals;
+    _sectionWireState.barDefTxt = barDefTxt;
+  } else {
+    bVals = _sectionWireState.bVals || [];
+    barDefTxt = _sectionWireState.barDefTxt;
+  }
 
   // 24h TPS Heatmap (Primary: OTPS / E2E switcher; hover shows OTPS · E2E · 正文 · P50/P95 · n!)
-  document.querySelectorAll('.hm-b').forEach(b => b.classList.toggle('active', b.dataset.hm === ST.hm));
-  const heatHasOtps = hoursData.some(h => h[7] !== null && h[7] !== undefined);
-  const effHm = (ST.hm === 'otps' && heatHasOtps) ? 'otps' : 'e2e';
-  const hrPickVal = h => effHm === 'otps' ? h[7] : h[2];
-  const hrPickEst = h => effHm === 'otps' && !!h[8];
-  const validHrs = hoursData.filter(h => hrPickVal(h) !== null && hrPickVal(h) !== undefined);
-  const heatDefTxt = `${selMod?selMod.id+' · ':''}${rngLabel} ${effHm==='otps'?L('各时段 OTPS 输出速率','24h OTPS decode speed'):L('各时段 E2E 端到端','24h E2E speed')} (t/s)`;
-  const fmtTileVal = (v, est) => v >= 100 ? `${est?ep:''}${Math.round(v)}` : `${est?ep:''}${Number(v).toFixed(1)}`;
-  if (validHrs.length === 0) {
-    document.getElementById('heat-extrema').innerHTML = `<span>${L('本窗口暂无调用','No calls in range')}</span><span>—</span>`;
-  } else if (validHrs.length === 1) {
-    document.getElementById('heat-extrema').innerHTML = `<span>${L('活跃','Active')} ${escHtml(validHrs[0][0])} ${fmtTileVal(hrPickVal(validHrs[0]), hrPickEst(validHrs[0]))}</span><span>${L('单时段','1 slot')}</span>`;
-  } else {
-    const minHr = validHrs.reduce((a,b) => hrPickVal(b) < hrPickVal(a) ? b : a, validHrs[0]);
-    const maxHr = validHrs.reduce((a,b) => hrPickVal(b) > hrPickVal(a) ? b : a, validHrs[0]);
-    document.getElementById('heat-extrema').innerHTML = `<span>${L('低','Low')} ${escHtml(minHr[0])} ${fmtTileVal(hrPickVal(minHr), hrPickEst(minHr))}</span><span>${L('峰','Peak')} ${escHtml(maxHr[0])} ${fmtTileVal(hrPickVal(maxHr), hrPickEst(maxHr))}</span>`;
-  }
-  const hrVals = validHrs.map(hrPickVal);
-  const hrMed = hrVals.length ? hrVals.reduce((a,b)=>a+b,0)/hrVals.length : 50;
-  document.getElementById('heat-readout').innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`;
-  document.getElementById('heat-grid').innerHTML = hoursData.map((row, idx) => {
-    const hr = row[0], pt = row[1], v = hrPickVal(row), est = hrPickEst(row);
-    if (v === null || v === undefined) {
-      const emptyLbl = `${hr} (${pt}): ${L('该时段暂无调用','No calls in slot')}`;
-      return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(emptyLbl)}" class="h-tile" style="background:var(--well);opacity:0.55"><div class="l5">${escHtml(hr)}</div><div class="l4" style="color:var(--ink3)">—</div></div>`;
+  const heatKey = `${baseKey}|${ST.hm}`;
+  const heatChanged = heatKey !== _lastHeatKey;
+  let heatDefTxt;
+  if (heatChanged) {
+    _lastHeatKey = heatKey;
+    document.querySelectorAll('.hm-b').forEach(b => b.classList.toggle('active', b.dataset.hm === ST.hm));
+    const heatHasOtps = hoursData.some(h => h[7] !== null && h[7] !== undefined);
+    const effHm = (ST.hm === 'otps' && heatHasOtps) ? 'otps' : 'e2e';
+    const hrPickVal = h => effHm === 'otps' ? h[7] : h[2];
+    const hrPickEst = h => effHm === 'otps' && !!h[8];
+    const validHrs = hoursData.filter(h => hrPickVal(h) !== null && hrPickVal(h) !== undefined);
+    heatDefTxt = `${selMod?selMod.id+' · ':''}${rngLabel} ${effHm==='otps'?L('各时段 OTPS 输出速率','24h OTPS decode speed'):L('各时段 E2E 端到端','24h E2E speed')} (t/s)`;
+    const fmtTileVal = (v, est) => v >= 100 ? `${est?ep:''}${Math.round(v)}` : `${est?ep:''}${Number(v).toFixed(1)}`;
+    if (validHrs.length === 0) {
+      document.getElementById('heat-extrema').innerHTML = `<span>${L('本窗口暂无调用','No calls in range')}</span><span>—</span>`;
+    } else if (validHrs.length === 1) {
+      document.getElementById('heat-extrema').innerHTML = `<span>${L('活跃','Active')} ${escHtml(validHrs[0][0])} ${fmtTileVal(hrPickVal(validHrs[0]), hrPickEst(validHrs[0]))}</span><span>${L('单时段','1 slot')}</span>`;
+    } else {
+      const minHr = validHrs.reduce((a,b) => hrPickVal(b) < hrPickVal(a) ? b : a, validHrs[0]);
+      const maxHr = validHrs.reduce((a,b) => hrPickVal(b) > hrPickVal(a) ? b : a, validHrs[0]);
+      document.getElementById('heat-extrema').innerHTML = `<span>${L('低','Low')} ${escHtml(minHr[0])} ${fmtTileVal(hrPickVal(minHr), hrPickEst(minHr))}</span><span>${L('峰','Peak')} ${escHtml(maxHr[0])} ${fmtTileVal(hrPickVal(maxHr), hrPickEst(maxHr))}</span>`;
     }
-    const mStrong = t.mode==='day' ? 20 : 22;
-    const mMid    = t.mode==='day' ? 12 : 13;
-    const mWarn   = t.mode==='day' ? 20 : 20;
-    const hiCut = Math.max(32, hrMed * 1.12), loCut = Math.max(12, hrMed * 0.86);
-    const bgTile = v >= hiCut ? `color-mix(in srgb,${gCol} ${mStrong}%,var(--well))`
-      : v >= hrMed ? `color-mix(in srgb,${cCol} ${mMid}%,var(--well))`
-      : v >= loCut ? `var(--well)`
-      : `color-mix(in srgb,${wCol} ${mWarn}%,var(--well))`;
-    const fg = v < loCut ? wTx : v >= hiCut ? gTx : 'var(--ink)';
-    const tileLbl = `${hr} (${pt}): ${effHm==='otps'?'OTPS':'E2E'} ${fmtTileVal(v, est)} t/s, n=${row[4]}`;
-    return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(tileLbl)}" class="h-tile" style="background:${bgTile}"><div class="l5">${escHtml(hr)}</div><div class="l4 font-semibold" style="color:${fg}">${fmtTileVal(v, est)}</div></div>`;
-  }).join('');
+    const hrVals = validHrs.map(hrPickVal);
+    const hrMed = hrVals.length ? hrVals.reduce((a,b)=>a+b,0)/hrVals.length : 50;
+    document.getElementById('heat-readout').innerHTML = `<span class="truncate">${escHtml(heatDefTxt)}</span>`;
+    document.getElementById('heat-grid').innerHTML = hoursData.map((row, idx) => {
+      const hr = row[0], pt = row[1], v = hrPickVal(row), est = hrPickEst(row);
+      if (v === null || v === undefined) {
+        const emptyLbl = `${hr} (${pt}): ${L('该时段暂无调用','No calls in slot')}`;
+        return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(emptyLbl)}" class="h-tile" style="background:var(--well);opacity:0.55"><div class="l5">${escHtml(hr)}</div><div class="l4" style="color:var(--ink3)">—</div></div>`;
+      }
+      const mStrong = t.mode==='day' ? 20 : 22;
+      const mMid    = t.mode==='day' ? 12 : 13;
+      const mWarn   = t.mode==='day' ? 20 : 20;
+      const hiCut = Math.max(32, hrMed * 1.12), loCut = Math.max(12, hrMed * 0.86);
+      const bgTile = v >= hiCut ? `color-mix(in srgb,${gCol} ${mStrong}%,var(--well))`
+        : v >= hrMed ? `color-mix(in srgb,${cCol} ${mMid}%,var(--well))`
+        : v >= loCut ? `var(--well)`
+        : `color-mix(in srgb,${wCol} ${mWarn}%,var(--well))`;
+      const fg = v < loCut ? wTx : v >= hiCut ? gTx : 'var(--ink)';
+      const tileLbl = `${hr} (${pt}): ${effHm==='otps'?'OTPS':'E2E'} ${fmtTileVal(v, est)} t/s, n=${row[4]}`;
+      return `<div data-hi="${idx}" role="button" tabindex="0" aria-label="${escHtml(tileLbl)}" class="h-tile" style="background:${bgTile}"><div class="l5">${escHtml(hr)}</div><div class="l4 font-semibold" style="color:${fg}">${fmtTileVal(v, est)}</div></div>`;
+    }).join('');
+    _sectionWireState.heatDefTxt = heatDefTxt;
+  } else {
+    heatDefTxt = _sectionWireState.heatDefTxt;
+  }
 
-  // ROW 6: HIERARCHICAL SINGLE SESSIONS (extracted to renderSessionsSection for instant partial re-render!)
-  _SESS_RENDER_CTX = { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid };
-  const { sessDispMap, sessFullMap, sessGapMap } = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: true });
+  // ROW 6: HIERARCHICAL SINGLE SESSIONS (skipped completely on local chart-only toggles!)
+  const sessionsChanged = !opts.skipSessions || !_SESS_RENDER_CTX || !_lastSessMaps || _lastSessionsKey !== baseKey;
+  let sessDispMap, sessFullMap, sessGapMap;
+  if (sessionsChanged) {
+    _lastSessionsKey = baseKey;
+    _SESS_RENDER_CTX = { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid };
+    _lastSessMaps = renderSessionsSection(_SESS_RENDER_CTX, { skipWire: true });
+  }
+  ({ sessDispMap, sessFullMap, sessGapMap } = _lastSessMaps);
 
-  syncDynamicArtSlots({ updateQuota: quotaUpdated });
+  if (verdictChanged || quotaUpdated || sessionsChanged || !opts.skipThemeChrome) {
+    syncDynamicArtSlots({ updateQuota: quotaUpdated });
+  }
   LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
-  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx);
+  wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx, {
+    headerChanged, kpiChanged, mainChartChanged, donutChanged, platCardsChanged, modelsChanged, tpsChanged, gapChanged, barChanged, heatChanged, sessionsChanged
+  });
 }
 
 function renderSessionsOnly() {
@@ -12752,60 +13057,87 @@ function _applyPlatformSelection(nextPf) {
   return true;
 }
 
-function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx) {
-  document.querySelectorAll('.pf-b').forEach(el => el.onclick = () => {
-    const p = snapScopeState();
-    if (!_applyPlatformSelection(el.dataset.pf)) return;
-    updateScopeAndRender(p);
-  });
-  document.querySelectorAll('.cl-b').forEach(el => el.onclick = () => {
-    if (el.dataset.cl === ST.client) return;
-    const p = snapScopeState();
-    ST.client = el.dataset.cl;
-    ST.sessPage = 1;
-    updateScopeAndRender(p);
-  });
+function _renderChartPartial() {
+  render({ skipThemeChrome: true, skipSessions: true });
+}
 
-  document.querySelectorAll('[data-k]').forEach(el => _bindKeyboardActivate(el, () => { ST.kpi = el.dataset.k; render(); }));
-  document.querySelectorAll('[data-mod]').forEach(el => _bindKeyboardActivate(el, () => {
-    const p = snapScopeState();
-    const mId = el.dataset.mod;
-    const mPf = el.dataset.modPf || null;
-    if (ST.mod === mId && (!mPf || ST.modPf === mPf)) {
-      ST.mod = null;
-      ST.modPf = null;
-    } else {
-      ST.mod = mId;
-      ST.modPf = mPf;
-    }
-    ST.sessPage = 1;
-    updateScopeAndRender(p);
-  }));
-  document.querySelectorAll('[data-pcard]').forEach(el => _bindKeyboardActivate(el, () => togglePf(el.dataset.pcard)));
-  document.querySelectorAll('[data-ml]').forEach(el => el.onclick = () => { ST.visMain[el.dataset.ml] = !ST.visMain[el.dataset.ml]; render(); });
-  document.querySelectorAll('[data-mgran]').forEach(el => el.onclick = () => { if (ST.mainGran !== el.dataset.mgran) { ST.mainGran = el.dataset.mgran; render(); } });
-  document.querySelectorAll('[data-mopt]').forEach(el => el.onclick = () => { ST.zoomOpt[el.dataset.mopt] = !ST.zoomOpt[el.dataset.mopt]; render(); });
-  document.querySelectorAll('[data-tmet]').forEach(el => el.onclick = () => { ST.tpsMetric = el.dataset.tmet; render(); });
-  document.querySelectorAll('[data-tl]').forEach(el => el.onclick = () => { ST.visTps[el.dataset.tl] = !ST.visTps[el.dataset.tl]; render(); });
-  document.querySelectorAll('[data-gl]').forEach(el => el.onclick = () => { ST.visGap[el.dataset.gl] = !ST.visGap[el.dataset.gl]; render(); });
-  document.querySelectorAll('[data-bl]').forEach(el => el.onclick = () => { ST.visBar[el.dataset.bl] = !ST.visBar[el.dataset.bl]; render(); });
+function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx, dirty = null) {
+  const d = dirty || {
+    headerChanged: true, kpiChanged: true, mainChartChanged: true, donutChanged: true,
+    platCardsChanged: true, modelsChanged: true, tpsChanged: true, gapChanged: true,
+    barChanged: true, heatChanged: true, sessionsChanged: true
+  };
+  if (d.headerChanged) {
+    document.querySelectorAll('.pf-b').forEach(el => el.onclick = () => {
+      const p = snapScopeState();
+      if (!_applyPlatformSelection(el.dataset.pf)) return;
+      updateScopeAndRender(p);
+    });
+    document.querySelectorAll('.cl-b').forEach(el => el.onclick = () => {
+      if (el.dataset.cl === ST.client) return;
+      const p = snapScopeState();
+      ST.client = el.dataset.cl;
+      ST.sessPage = 1;
+      updateScopeAndRender(p);
+    });
+  }
 
-  document.querySelectorAll('.d-arc').forEach(arc => {
-    const showArc = () => {
-      const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
-      if (!item) return;
-      document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
-      document.getElementById('dn-s').textContent = item.short;
-    };
-    const resetArc = () => {
-      document.getElementById('dn-v').textContent = dnCenterVal;
-      document.getElementById('dn-s').textContent = dnCenterSub;
-    };
-    _bindKeyboardActivate(arc, () => togglePf(arc.dataset.dpf));
-    arc.onfocus = showArc;
-    arc.onblur = resetArc;
-    bindMouseHoverTip(arc, showArc, resetArc);
-  });
+  if (d.kpiChanged) {
+    document.querySelectorAll('[data-k]').forEach(el => _bindKeyboardActivate(el, () => { ST.kpi = el.dataset.k; _renderChartPartial(); }));
+  }
+  if (d.modelsChanged) {
+    document.querySelectorAll('[data-mod]').forEach(el => _bindKeyboardActivate(el, () => {
+      const p = snapScopeState();
+      const mId = el.dataset.mod;
+      const mPf = el.dataset.modPf || null;
+      if (ST.mod === mId && (!mPf || ST.modPf === mPf)) {
+        ST.mod = null;
+        ST.modPf = null;
+      } else {
+        ST.mod = mId;
+        ST.modPf = mPf;
+      }
+      ST.sessPage = 1;
+      updateScopeAndRender(p);
+    }));
+  }
+  if (d.platCardsChanged) {
+    document.querySelectorAll('[data-pcard]').forEach(el => _bindKeyboardActivate(el, () => togglePf(el.dataset.pcard)));
+  }
+  if (d.mainChartChanged) {
+    document.querySelectorAll('[data-ml]').forEach(el => el.onclick = () => { ST.visMain[el.dataset.ml] = !ST.visMain[el.dataset.ml]; _renderChartPartial(); });
+    document.querySelectorAll('[data-mgran]').forEach(el => el.onclick = () => { if (ST.mainGran !== el.dataset.mgran) { ST.mainGran = el.dataset.mgran; _renderChartPartial(); } });
+    document.querySelectorAll('[data-mopt]').forEach(el => el.onclick = () => { ST.zoomOpt[el.dataset.mopt] = !ST.zoomOpt[el.dataset.mopt]; _renderChartPartial(); });
+    document.querySelectorAll('[data-tmet]').forEach(el => el.onclick = () => { ST.tpsMetric = el.dataset.tmet; _renderChartPartial(); });
+  }
+  if (d.tpsChanged) {
+    document.querySelectorAll('[data-tl]').forEach(el => el.onclick = () => { ST.visTps[el.dataset.tl] = !ST.visTps[el.dataset.tl]; _renderChartPartial(); });
+  }
+  if (d.gapChanged) {
+    document.querySelectorAll('[data-gl]').forEach(el => el.onclick = () => { ST.visGap[el.dataset.gl] = !ST.visGap[el.dataset.gl]; _renderChartPartial(); });
+  }
+  if (d.barChanged) {
+    document.querySelectorAll('[data-bl]').forEach(el => el.onclick = () => { ST.visBar[el.dataset.bl] = !ST.visBar[el.dataset.bl]; _renderChartPartial(); });
+  }
+
+  if (d.donutChanged) {
+    document.querySelectorAll('.d-arc').forEach(arc => {
+      const showArc = () => {
+        const item = activeHarnesses.find(x => x.id === arc.dataset.dpf);
+        if (!item) return;
+        document.getElementById('dn-v').textContent = fmtPM(dmVal(item));
+        document.getElementById('dn-s').textContent = item.short;
+      };
+      const resetArc = () => {
+        document.getElementById('dn-v').textContent = dnCenterVal;
+        document.getElementById('dn-s').textContent = dnCenterSub;
+      };
+      _bindKeyboardActivate(arc, () => togglePf(arc.dataset.dpf));
+      arc.onfocus = showArc;
+      arc.onblur = resetArc;
+      bindMouseHoverTip(arc, showArc, resetArc);
+    });
+  }
 
   const bindChartReadout = (svgEl, hitSel, getIdx, showFn, resetFn) => {
     if (!svgEl) return;
@@ -12848,7 +13180,9 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     };
   };
 
-  const mSvg=document.getElementById('m-svg'), mXh=document.getElementById('m-xh'), mTip=document.getElementById('m-tip');
+  const mSvg = d.mainChartChanged ? document.getElementById('m-svg') : null;
+  const mXh=document.getElementById('m-xh'), mTip=document.getElementById('m-tip');
+  const getMSvgRect = mSvg ? _createCachedRectGetter(mSvg) : null;
   const fmt = v => ST.kpi==='cost'?`$${v.toFixed(2)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${v.toFixed(1)}%`:ST.kpi==='calls'?`${v}`:ST.kpi==='tps'?`${v} t/s`:fmtTokM(v);
   if (mSvg && mTip && mainCallCtx && mainCallCtx.pts.length > 0) {
     const { pts, pL: cPL, pR: cPR, t: cT, hById: cHById } = mainCallCtx;
@@ -12878,7 +13212,7 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
         }
         mTip.innerHTML = fmtCallPointReadoutHtml(p, i, pts.length, ST.kpi, ST.tpsMetric, ST.rng, cHById, false);
         mTip.classList.remove('hidden');
-        const rect = mSvg.getBoundingClientRect();
+        const rect = getMSvgRect();
         const boxW = rect.width || 900, boxH = rect.height || H;
         const sc = Math.min(boxW / W, boxH / H);
         const offX = (boxW - W * sc) / 2, offY = (boxH - H * sc) / 2;
@@ -12934,7 +13268,7 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
         const tipExtra = buildBucketExtraHtml(ser, activeSeries, i, false);
         mTip.innerHTML = `<div class="l4 font-semibold mb-0.5">${escHtml(ser.labels[i])}</div>${rowsHtml}${tipExtra}`;
         mTip.classList.remove('hidden');
-        const rect = mSvg.getBoundingClientRect();
+        const rect = getMSvgRect();
         const boxW = rect.width || 900, boxH = rect.height || H;
         const sc = Math.min(boxW / W, boxH / H);
         const offX = (boxW - W * sc) / 2, offY = (boxH - H * sc) / 2;
@@ -12958,7 +13292,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     );
   }
 
-  const tSvg=document.getElementById('t-svg'), tXh=document.getElementById('t-xh'), tRd=document.getElementById('tps-readout');
+  const tSvg = d.tpsChanged ? document.getElementById('t-svg') : null;
+  const tXh=document.getElementById('t-xh'), tRd=document.getElementById('tps-readout');
   if (tSvg) {
     bindChartReadout(
       tSvg,
@@ -12980,7 +13315,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     );
   }
 
-  const gSvg=document.getElementById('g-svg'), gXh=document.getElementById('g-xh'), gRd=document.getElementById('gap-readout');
+  const gSvg = d.gapChanged ? document.getElementById('g-svg') : null;
+  const gXh=document.getElementById('g-xh'), gRd=document.getElementById('gap-readout');
   if (gSvg) {
     bindChartReadout(
       gSvg,
@@ -13004,7 +13340,8 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     );
   }
 
-  const bSvg=document.getElementById('b-svg'), bRd=document.getElementById('bar-readout');
+  const bSvg = d.barChanged ? document.getElementById('b-svg') : null;
+  const bRd=document.getElementById('bar-readout');
   if (bSvg) {
     bindChartReadout(
       bSvg,
@@ -13036,7 +13373,7 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
   }
 
   const hRd=document.getElementById('heat-readout');
-  const hTiles = Array.from(document.querySelectorAll('.h-tile'));
+  const hTiles = d.heatChanged ? Array.from(document.querySelectorAll('.h-tile')) : [];
   hTiles.forEach((c, idx) => {
     const showHeatTile = () => {
       const row = hoursData[Number(c.dataset.hi)];
@@ -13074,7 +13411,9 @@ function wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, ses
     };
   });
 
-  wireSessionsSection(sessDispMap, sessGapMap);
+  if (d.sessionsChanged) {
+    wireSessionsSection(sessDispMap, sessGapMap);
+  }
 }
 
 function togglePf(pf) {
@@ -13115,17 +13454,18 @@ document.querySelectorAll('.rng-b').forEach(b => {
     updateScopeAndRender(p);
   };
 });
-document.querySelectorAll('.am-b').forEach(b=>b.onclick=()=>{ setActModePreference(b.dataset.am); render(); });
-document.querySelectorAll('.dm-b').forEach(b=>b.onclick=()=>{ ST.dm=b.dataset.dm; document.querySelectorAll('.dm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
-document.querySelectorAll('.tm-b').forEach(b=>b.onclick=()=>{ ST.tm=b.dataset.tm; document.querySelectorAll('.tm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
-document.querySelectorAll('.hm-b').forEach(b=>b.onclick=()=>{ setHmPreference(b.dataset.hm); document.querySelectorAll('.hm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
-document.querySelectorAll('.bm-b').forEach(b=>b.onclick=()=>{ ST.bm=b.dataset.bm; document.querySelectorAll('.bm-b').forEach(x=>x.classList.toggle('active',x===b)); render(); });
+document.querySelectorAll('.am-b').forEach(b=>b.onclick=()=>{ setActModePreference(b.dataset.am); _renderChartPartial(); });
+document.querySelectorAll('.dm-b').forEach(b=>b.onclick=()=>{ ST.dm=b.dataset.dm; document.querySelectorAll('.dm-b').forEach(x=>x.classList.toggle('active',x===b)); _renderChartPartial(); });
+document.querySelectorAll('.tm-b').forEach(b=>b.onclick=()=>{ ST.tm=b.dataset.tm; document.querySelectorAll('.tm-b').forEach(x=>x.classList.toggle('active',x===b)); _renderChartPartial(); });
+document.querySelectorAll('.hm-b').forEach(b=>b.onclick=()=>{ setHmPreference(b.dataset.hm); document.querySelectorAll('.hm-b').forEach(x=>x.classList.toggle('active',x===b)); _renderChartPartial(); });
+document.querySelectorAll('.bm-b').forEach(b=>b.onclick=()=>{ ST.bm=b.dataset.bm; document.querySelectorAll('.bm-b').forEach(x=>x.classList.toggle('active',x===b)); _renderChartPartial(); });
 document.querySelectorAll('.lang-b').forEach(b => b.onclick = () => setLang(b.dataset.lang));
 document.querySelectorAll('.tg-b').forEach(b => {
-  b.onpointerenter = () => prewarmThemeGroup(b.dataset.tgrp);
-  b.ontouchstart = () => prewarmThemeGroup(b.dataset.tgrp);
+  b.onpointerenter = () => prewarmThemeGroup(b.dataset.tgrp, true);
+  b.ontouchstart = () => prewarmThemeGroup(b.dataset.tgrp, true);
   b.onclick = () => {
     ST.tgrp = b.dataset.tgrp;
+    prewarmThemeGroup(ST.tgrp, true);
     switchThemeFast(GROUPS[ST.tgrp][0], true);
     const tb = document.getElementById('theme-bar');
     if (tb) tb.scrollLeft = 0;
@@ -13288,9 +13628,11 @@ async function pollVersionHeartbeat() {
     const prevRevTag = _currentRevTag();
     const vRev = _normRev(v.revision);
     const vQuotaRev = _normQuotaRev(v.quotaRev);
+    const vAuxRev = _normRev(v.auxRev);
     const vSyncedAt = v.cloud ? _normSyncedAt(v.syncedAt) : 0;
     if (vRev !== null) ST.observedRev = vRev;
     if (vQuotaRev !== null) ST.observedQuotaRev = vQuotaRev;
+    if (vAuxRev !== null) ST.observedAuxRev = vAuxRev;
     if (v.cloud && vSyncedAt > 0) ST.observedCloudSyncedAt = vSyncedAt;
     const nextRevTag = _currentRevTag();
     if (nextRevTag !== prevRevTag && ST.unavailableScopes) {
@@ -13315,6 +13657,9 @@ async function pollVersionHeartbeat() {
       ST.appliedQuotaRev = vQuotaRev;
       ST.lastQuotaRev = vQuotaRev;
     }
+    if (ST.appliedAuxRev === null && vAuxRev !== null) {
+      ST.appliedAuxRev = vAuxRev;
+    }
     if (v.cloud && ST.appliedCloudSyncedAt === 0 && vSyncedAt > 0) {
       ST.appliedCloudSyncedAt = vSyncedAt;
       ST.cloudSyncedAt = vSyncedAt;
@@ -13323,28 +13668,42 @@ async function pollVersionHeartbeat() {
 
     const revChanged = ST.appliedRev !== null && vRev !== null && vRev !== ST.appliedRev;
     const quotaChanged = ST.appliedQuotaRev !== null && vQuotaRev !== null && vQuotaRev !== ST.appliedQuotaRev;
+    const auxChanged = ST.appliedAuxRev !== null && vAuxRev !== null && vAuxRev !== ST.appliedAuxRev;
     const syncChanged = Boolean(v.cloud && ST.appliedCloudSyncedAt > 0 && vSyncedAt > 0 && vSyncedAt !== ST.appliedCloudSyncedAt);
-    const changed = revChanged || quotaChanged || syncChanged;
+    const changed = revChanged || quotaChanged || auxChanged || syncChanged;
     if (quotaChanged) ST.pendingQuotaChanged = true;
 
     const curScopeKey = _currentScopeKey();
     const curUnavailable = _isScopeUnavailableForCurRev(curScopeKey);
     if ((changed || ST.pendingRefresh) && !curUnavailable) {
       ST.pendingRefresh = true;
-      if (ST.isCloud && changed && _snapMemCache.size > 0) {
-        const hasStale = Array.from(_snapMemCache.values()).some(e =>
-          !e || _normRev(e.rev) !== vRev || e.quotaRev !== vQuotaRev || (vSyncedAt > 0 && Number(e.cloudSyncedAt || 0) !== vSyncedAt)
+      if (ST.isCloud) {
+        if (changed && _snapMemCache.size > 0) {
+          const hasStale = Array.from(_snapMemCache.values()).some(e =>
+            !e || _normRev(e.rev) !== vRev || e.quotaRev !== vQuotaRev || (vSyncedAt > 0 && Number(e.cloudSyncedAt || 0) !== vSyncedAt)
+          );
+          if (hasStale) invalidateSnapshotMemCache();
+        }
+        const canApplyNow = !(modalMaskEl && modalMaskEl.classList.contains('open')) && !document.querySelector('#global-qpop.show, #act-ftip.show');
+        const bundleOk = await prefetchCloudBundle(true, canApplyNow);
+        const satisfiedFromBundle = bundleOk && canApplyNow && _snapMemCache.has(_currentScopeKey());
+        if (!satisfiedFromBundle) {
+          const synced = await autoSyncLocalLogs(0);
+          if (!synced) {
+            ST.pendingRefresh = !_isScopeUnavailableForCurRev(_currentScopeKey());
+            renderLiveBadge();
+          }
+        }
+      } else {
+        const needPatchQuotas = Boolean(quotaChanged || ST.pendingQuotaChanged);
+        const synced = await autoSyncLocalLogs(
+          0,
+          needPatchQuotas ? { patchQuotas: true, noEtag: true } : null
         );
-        if (hasStale) invalidateSnapshotMemCache();
-      }
-      const needPatchQuotas = Boolean(quotaChanged || ST.pendingQuotaChanged);
-      const synced = await autoSyncLocalLogs(
-        0,
-        ST.isCloud ? null : (needPatchQuotas ? { patchQuotas: true, noEtag: true } : null)
-      );
-      if (!synced) {
-        ST.pendingRefresh = !_isScopeUnavailableForCurRev(_currentScopeKey());
-        renderLiveBadge();
+        if (!synced) {
+          ST.pendingRefresh = !_isScopeUnavailableForCurRev(_currentScopeKey());
+          renderLiveBadge();
+        }
       }
     } else if (!ST.isCloud && !curUnavailable && (Date.now() - _lastFullRenderMs) >= 60000) {
       await autoSyncLocalLogs(0);
@@ -13442,20 +13801,21 @@ if (window.location.protocol !== 'file:') {
     }
   }
   loadExternalThemes();
-  if (didBootSnap && (ST.isCloud || isLikelyCloudHost())) {
+  if (ST.isCloud || isLikelyCloudHost()) {
     _registerCloudSwIfNeeded();
     prefetchCloudBundle(true, true).then(ok => {
       _lastFullRenderMs = Date.now();
-      if (!ok) {
+      const curKey = _currentScopeKey();
+      const curEntry = _snapMemCache.get(curKey);
+      const curSatisfied = ok && Boolean(curEntry?.data && !_isCloudSliceUnhydrated(curEntry.data));
+      if (!curSatisfied) {
         fetchSnapshot({ bypassCache: true }).then(() => { _lastFullRenderMs = Date.now(); });
       }
-      setTimeout(() => prewarmThemeGroup(ST.tgrp), 1500);
     });
   } else {
     fetchSnapshot({ bypassCache: true }).then(() => {
       _lastFullRenderMs = Date.now();
       if (!ST.isCloud || !ST.cloudSyncedAt) pollVersionHeartbeat();
-      setTimeout(() => prewarmThemeGroup(ST.tgrp), 1200);
     });
   }
   setInterval(() => pollVersionHeartbeat(), 3000);

@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1099,27 +1100,33 @@ def read_quota_cache_dict(cache_path: Path) -> dict[str, Any]:
         return {}
 
 
+_QUOTA_CACHE_FILE_LOCK = threading.Lock()
+
+
 def update_quota_cache_dict(cache_path: Path, updates: dict[str, Any]) -> bool:
-    """Atomically merge top-level keys into `quota_cache.json` with 0600 permissions."""
-    if cache_path.is_symlink():
-        return False
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(cache_path.parent, 0o700)
-    except OSError:
-        pass
-    merged = read_quota_cache_dict(cache_path)
-    merged.update(updates)
-    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tf:
-            json.dump(merged, tf, ensure_ascii=False)
-    except Exception:
+    """Atomically merge top-level keys into `quota_cache.json` with 0600 permissions (thread-safe)."""
+    with _QUOTA_CACHE_FILE_LOCK:
+        if cache_path.is_symlink():
+            return False
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            tmp_path.unlink(missing_ok=True)
+            os.chmod(cache_path.parent, 0o700)
         except OSError:
             pass
-        raise
-    os.replace(tmp_path, cache_path)
-    return True
+        merged = read_quota_cache_dict(cache_path)
+        merged.update(updates)
+        tmp_path = cache_path.with_name(
+            f".{cache_path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+        )
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                json.dump(merged, tf, ensure_ascii=False)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, cache_path)
+        return True

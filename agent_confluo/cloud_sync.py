@@ -575,42 +575,117 @@ def _pack_turns_into_buckets(
     bucket_max_gz: int,
     max_buckets: int = _MAX_TURN_BUCKETS,
 ) -> tuple[list[tuple[str, bytes, str]], dict[str, tuple[bytes, str]], dict[str, str]]:
-    """Split recency-ordered session turns into size-bounded `pack:turns`, `pack:turns:1`, ... buckets.
+    """Split recency-ordered session turns into hot `pack:turns` + deterministic overflow shards `pack:turns:1..N`.
 
-    Bucket 0 keeps the legacy key `pack:turns` for 100% backwards compatibility; overflow buckets
-    use `pack:turns:1..N` and are indexed via `overflow_map` (`{turn_key: bucket_key}`).
+    Bucket 0 (`pack:turns`) holds the newest recency-ordered hot sessions within budget.
+    Overflow sessions are deterministically hashed (`sha256(turn_key) % (max_buckets - 1)`)
+    into stable overflow buckets `pack:turns:1..N` (with cross-shard spillover if a single
+    shard fills while sibling shards still have headroom). Adding 1 new session updates
+    `pack:turns` and at most 1 overflow target shard instead of cascading across all buckets.
     """
     if not turn_entries:
         return [], {}, {}
 
+    n_buckets = max(1, int(max_buckets))
+
+    def _can_fit_single(entry: tuple[str, bytes, str]) -> bool:
+        k, pl, _ = entry
+        if len(pl) + len(k.encode("utf-8")) + 24 > bucket_max_raw:
+            if _estimate_pack_raw_bytes({k: pl}) > bucket_max_raw:
+                return False
+        blob_s = pack_binary_entries({k: pl})
+        return len(blob_s) <= bucket_max_raw and _gzip_len(blob_s) <= bucket_max_gz
+
     kept_all: list[tuple[str, bytes, str]] = []
     packs_out: dict[str, tuple[bytes, str]] = {}
     overflow_map: dict[str, str] = {}
-    remaining = list(turn_entries)
 
-    for b_idx in range(max(1, int(max_buckets))):
-        if not remaining:
-            break
-        kept, blob = _fit_turns_within_budgets(
+    # 1. Pack hot bucket 0 (`pack:turns`) from the recency-ordered front (skipping individual oversized outliers)
+    remaining = list(turn_entries)
+    kept0: list[tuple[str, bytes, str]] = []
+    blob0: bytes | None = None
+    while remaining:
+        kept0, blob0 = _fit_turns_within_budgets(
             remaining,
             max_raw=bucket_max_raw,
             max_gz=bucket_max_gz,
         )
-        if not kept or blob is None:
-            # Skip an oversized single-session outlier so subsequent sessions can still pack
-            if len(remaining) > 1:
-                remaining = remaining[1:]
-                continue
+        if kept0 and blob0 is not None:
+            remaining = remaining[len(kept0) :]
             break
-        bkey = "pack:turns" if b_idx == 0 else f"pack:turns:{b_idx}"
-        sig_parts = sorted((k, h) for k, _, h in kept)
+        # Front entry alone exceeds bucket budget; skip outlier so subsequent sessions can pack
+        remaining = remaining[1:]
+
+    if kept0 and blob0 is not None:
+        sig0 = sorted((k, h) for k, _, h in kept0)
+        packs_out["pack:turns"] = (blob0, _sha256_hex(_canonical_json_bytes({"t": sig0})))
+        kept_all.extend(kept0)
+
+    n_overflow = n_buckets - 1
+    if not remaining or n_overflow <= 0:
+        return kept_all, packs_out, overflow_map
+
+    # 2. Deterministically route overflow sessions to stable shards 0..(n_overflow-1) -> `pack:turns:1..N`
+    shard_candidates: list[list[tuple[str, bytes, str]]] = [[] for _ in range(n_overflow)]
+    for entry in remaining:
+        k = entry[0]
+        s_idx = int.from_bytes(hashlib.sha256(k.encode("utf-8")).digest()[:4], "big") % n_overflow
+        shard_candidates[s_idx].append(entry)
+
+    shard_kept: list[list[tuple[str, bytes, str]]] = [[] for _ in range(n_overflow)]
+    shard_blobs: list[bytes | None] = [None] * n_overflow
+    spilled: list[tuple[int, tuple[str, bytes, str]]] = []
+    for s_idx in range(n_overflow):
+        cands = shard_candidates[s_idx]
+        if not cands:
+            continue
+        # Drop single-session outliers larger than a single bucket before fitting prefix
+        valid_cands = [e for e in cands if _can_fit_single(e)]
+        if not valid_cands:
+            continue
+        k_s, b_s = _fit_turns_within_budgets(
+            valid_cands,
+            max_raw=bucket_max_raw,
+            max_gz=bucket_max_gz,
+        )
+        if k_s and b_s is not None:
+            shard_kept[s_idx] = list(k_s)
+            shard_blobs[s_idx] = b_s
+            for extra_e in valid_cands[len(k_s) :]:
+                spilled.append((s_idx, extra_e))
+        else:
+            for extra_e in valid_cands:
+                spilled.append((s_idx, extra_e))
+
+    # 3. Deterministic spillover to sibling overflow shards if one shard filled while others have budget left
+    if spilled and n_overflow > 1:
+        for pref_s, entry in spilled:
+            for step in range(1, n_overflow):
+                alt_s = (pref_s + step) % n_overflow
+                trial_list = shard_kept[alt_s] + [entry]
+                trial_items = {k: pl for k, pl, _ in trial_list}
+                if _estimate_pack_raw_bytes(trial_items) > bucket_max_raw:
+                    continue
+                trial_blob = pack_binary_entries(trial_items)
+                if len(trial_blob) <= bucket_max_raw and _gzip_len(trial_blob) <= bucket_max_gz:
+                    shard_kept[alt_s] = trial_list
+                    shard_blobs[alt_s] = trial_blob
+                    break
+
+    # 4. Finalize non-empty overflow shards
+    for s_idx in range(n_overflow):
+        k_s = shard_kept[s_idx]
+        b_s = shard_blobs[s_idx]
+        if not k_s or b_s is None:
+            continue
+        bkey = f"pack:turns:{s_idx + 1}"
+        sig_parts = sorted((k, h) for k, _, h in k_s)
         bhash = _sha256_hex(_canonical_json_bytes({"t": sig_parts}))
-        packs_out[bkey] = (blob, bhash)
-        kept_all.extend(kept)
-        if b_idx > 0:
-            for k, _, _ in kept:
-                overflow_map[k] = bkey
-        remaining = remaining[len(kept) :]
+        packs_out[bkey] = (b_s, bhash)
+        kept_all.extend(k_s)
+        for k, _, _ in k_s:
+            overflow_map[k] = bkey
+
     return kept_all, packs_out, overflow_map
 
 

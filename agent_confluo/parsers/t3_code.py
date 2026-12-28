@@ -240,17 +240,17 @@ class T3LoadResult:
 
 
 _T3_CACHE_LOCK = threading.Lock()
-_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, int, int, bytes], ...], tuple[float, T3LoadResult]] = OrderedDict()
+_T3_MAP_CACHE: OrderedDict[tuple[tuple[str, int, int, int, int, int, int, int, int, bytes], ...], tuple[float, T3LoadResult]] = OrderedDict()
 _T3_MAP_CACHE_MAX = 8
 _T3_DEGRADED_RETRY_COOLDOWN_SEC = 30.0
 
 
 def t3_db_paths_signature(
     db_paths: list[Path] | None = None,
-) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, int, int, bytes], ...]]:
-    """Resolve safe T3 SQLite DB paths and compute a lightweight `(db, wal, shm, change_counter)` signature."""
+) -> tuple[list[Path], tuple[tuple[str, int, int, int, int, int, int, int, int, bytes], ...]]:
+    """Resolve safe T3 SQLite DB paths and compute a lightweight `(db, wal, shm, journal, change_counter)` signature."""
     paths = default_t3_db_paths() if db_paths is None else [p for p in db_paths if is_safe_regular_file(p)]
-    sig_parts: list[tuple[str, int, int, int, int, int, int, bytes]] = []
+    sig_parts: list[tuple[str, int, int, int, int, int, int, int, int, bytes]] = []
     valid_paths: list[Path] = []
     for db_path in paths:
         try:
@@ -275,6 +275,15 @@ def t3_db_paths_signature(
             shm_size = sst.st_size
         except OSError:
             pass
+        journal_path = db_path.with_name(f"{db_path.name}-journal")
+        journal_mtime = 0
+        journal_size = 0
+        try:
+            jst = journal_path.stat()
+            journal_mtime = jst.st_mtime_ns
+            journal_size = jst.st_size
+        except OSError:
+            pass
         valid_paths.append(db_path)
         sig_parts.append(
             (
@@ -285,6 +294,8 @@ def t3_db_paths_signature(
                 wal_size,
                 shm_mtime,
                 shm_size,
+                journal_mtime,
+                journal_size,
                 sqlite_header_change_counter(db_path),
             )
         )

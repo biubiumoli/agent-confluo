@@ -195,10 +195,12 @@ async function verifyAccessJwt(request, env) {
   if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) return null;
 
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= nowSec) return null;
-  if (typeof payload.nbf === "number" && payload.nbf > nowSec + 60) return null;
-  if (String(payload.iss || "").replace(/\/$/, "") !== teamDomain) return null;
+  if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > nowSec + 60)) return null;
+  if (typeof payload.iss !== "string" || payload.iss.replace(/\/$/, "") !== teamDomain) return null;
 
-  const audList = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  const audList = Array.isArray(payload.aud)
+    ? payload.aud
+    : (typeof payload.aud === "string" ? [payload.aud] : []);
   if (!audList.includes(expectedAud)) return null;
 
   let keys = await fetchJwks(teamDomain, false);
@@ -507,7 +509,7 @@ async function handleCloudPush(request, env, url, jwtPayload) {
   }
   // 1. Verify Access Service Token identity
   const expectedCid = (env.ALLOWED_SERVICE_CLIENT_ID || "").trim();
-  const tokenCn = String(jwtPayload.common_name || "").trim();
+  const tokenCn = typeof jwtPayload.common_name === "string" ? jwtPayload.common_name.trim() : "";
   if (!expectedCid || tokenCn !== expectedCid) {
     return jsonResp({ ok: false, error: "forbidden_service_identity" }, 403);
   }
@@ -852,7 +854,7 @@ export default {
 
     // All browser/dashboard routes strictly require owner's verified email
     const allowedEmail = (env.ALLOWED_EMAIL || "").trim().toLowerCase();
-    const userEmail = String(jwtPayload.email || "").trim().toLowerCase();
+    const userEmail = typeof jwtPayload.email === "string" ? jwtPayload.email.trim().toLowerCase() : "";
     if (!allowedEmail || userEmail !== allowedEmail) {
       return jsonResp({ ok: false, error: "forbidden_user" }, 403);
     }
