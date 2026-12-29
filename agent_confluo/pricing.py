@@ -139,6 +139,20 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("qwen-max", ModelRate(1.20, 0.24, 1.20, 6.00)),
     ("qwen3-235b", ModelRate(1.20, 0.24, 1.20, 6.00)),
     ("qwen", ModelRate(0.20, 0.04, 0.20, 1.00)),
+    ("grok-4.7", ModelRate(2.00, 0.50, 2.00, 6.00)),
+    ("grok-4.6", ModelRate(2.00, 0.50, 2.00, 6.00)),
+    ("grok-4.5", ModelRate(2.00, 0.30, 2.00, 6.00)),
+    ("grok-4.3", ModelRate(1.25, 0.20, 1.25, 2.50)),
+    ("grok-4.20", ModelRate(1.25, 0.20, 1.25, 2.50)),
+    ("grok-4-20", ModelRate(1.25, 0.20, 1.25, 2.50)),
+    ("grok-4-1-fast", ModelRate(0.20, 0.05, 0.20, 0.50)),
+    ("grok-4-fast", ModelRate(0.20, 0.05, 0.20, 0.50)),
+    ("grok-code-fast", ModelRate(1.00, 0.20, 1.00, 2.00)),
+    ("grok-4", ModelRate(3.00, 0.75, 3.00, 15.00)),
+    ("grok-3", ModelRate(3.00, 0.75, 3.00, 15.00)),
+    ("grok", ModelRate(2.00, 0.50, 2.00, 6.00)),
+    ("composer-2.5", ModelRate(1.25, 0.125, 1.25, 5.00)),
+    ("composer", ModelRate(1.25, 0.125, 1.25, 5.00)),
 ]
 
 _DEFAULT_RATE = ModelRate(2.00, 0.20, 2.00, 10.00)
@@ -156,6 +170,7 @@ _GENERIC_FAMILY_PREFIXES: frozenset[str] = frozenset(
         "claude-haiku",
         "deepseek",
         "qwen",
+        "grok",
     }
 )
 
@@ -165,11 +180,11 @@ _GENERIC_FAMILY_PREFIXES: frozenset[str] = frozenset(
 _REGION_DOT_OPT = r"(?:(?:us|eu|ap|apac|global|ca|jp|au|uk|gov)\.)?"
 _KNOWN_VENDORS_PAT = (
     r"(?:anthropic|openai|google|meta|deepseek|qwen|alibaba|amazon|cohere|mistral|"
-    r"vertex|vertex_ai|bedrock|openrouter|azure|fireworks|together|groq|litellm|dashscope|cloudflare|xai)"
+    r"vertex|vertex_ai|bedrock|openrouter|azure|fireworks|together|groq|litellm|dashscope|cloudflare|xai|x-ai)"
 )
 _COLON_PFX_SEG_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 _KNOWN_COLON_RHS_RE = re.compile(
-    rf"^(?:gemini|gpt|o3(?:$|[-_.@:])|o4(?:$|[-_.@:])|codex|claude|deepseek|qwen|{_REGION_DOT_OPT}{_KNOWN_VENDORS_PAT}[.:])"
+    rf"^(?:gemini|gpt|o3(?:$|[-_.@:])|o4(?:$|[-_.@:])|codex|claude|deepseek|qwen|grok|composer|{_REGION_DOT_OPT}{_KNOWN_VENDORS_PAT}[.:])"
 )
 _VENDOR_DOT_PFX_RE = re.compile(rf"^{_REGION_DOT_OPT}{_KNOWN_VENDORS_PAT}\.")
 
@@ -276,6 +291,8 @@ def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, f
     if total_input <= 200_000:
         return 1.0, 1.0
     m = normalize_model_id(model_raw)
+    if re.match(r"^grok-4(?:\.[7653]|[.-]20)(?:$|[-@:])", m):
+        return 2.0, 2.0
     if m.startswith("gemini-2.5-pro"):
         return 2.0, 1.5
     if total_input > 272_000:
@@ -407,6 +424,11 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
             pi_lbl = label if label.startswith("Pi · ") else f"Pi · {label}"
             return pi_lbl, effort or "byok"
         return label, effort or default_sub
+
+    normalized = normalize_model_id(raw)
+    if normalized.startswith(("grok", "composer")):
+        label = normalized.replace("grok-4-20", "grok-4.20").replace("grok-4-1-fast", "grok-4.1-fast")
+        return _finish(label.replace("-", " ").title(), "std")
 
     # Antigravity / Gemini
     if low.startswith("gemini-4-neon"):

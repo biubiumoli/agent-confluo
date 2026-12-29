@@ -2011,6 +2011,7 @@ def parse_agy_usage_payload(
                     continue
                 bid = str(b.get("id") or "").lower()
                 bname = str(b.get("name") or "").lower()
+                bwin = str(b.get("window") or "").lower()
                 pct = b.get("remaining_percent")
                 if pct is None:
                     pct = b.get("remainingPercent")
@@ -2018,16 +2019,25 @@ def parse_agy_usage_payload(
                     pct = b.get("percent_remaining")
                 if pct is None:
                     pct = b.get("percent")
+                scale = 1.0
+                if pct is None:
+                    pct = b.get("remaining_fraction")
+                    if pct is None:
+                        pct = b.get("remainingFraction")
+                    scale = 100.0
                 if pct is None or isinstance(pct, bool):
                     continue
                 try:
-                    pct_int = max(0, min(100, int(round(float(pct)))))
-                except (TypeError, ValueError):
+                    val = float(pct)
+                except (TypeError, ValueError, OverflowError):
                     continue
+                if not math.isfinite(val):
+                    continue
+                pct_int = int(round(max(0.0, min(100.0, val * scale))))
                 rts = parse_ts(b.get("reset_time") or b.get("resetTime") or b.get("resets_at"))
-                if "week" in bid or "week" in bname or "7d" in bid:
+                if any("week" in name or "7d" in name for name in (bid, bname, bwin)):
                     w7_rem, w7_ts = pct_int, rts
-                elif "5h" in bid or "five" in bname or "hour" in bname:
+                elif any("5h" in name or "five" in name or "hour" in name for name in (bid, bname, bwin)):
                     w5_rem, w5_ts = pct_int, rts
 
             # Fallback to TSV `response` string ONLY for windows not already populated from JSON buckets
@@ -2040,7 +2050,7 @@ def parse_agy_usage_payload(
                         pct_str = parts[2].rstrip("%")
                         try:
                             pct_int = max(0, min(100, int(round(float(pct_str)))))
-                        except ValueError:
+                        except (ValueError, OverflowError):
                             continue
                         rts = parse_ts(parts[3])
                         if "week" in wname and w7_rem is None:
@@ -2092,7 +2102,7 @@ def parse_agy_usage_payload(
             gname, wname, pct_s, rts_s = parts[0], parts[1].lower(), parts[2].rstrip("%"), parts[3]
             try:
                 pct_int = max(0, min(100, int(round(float(pct_s)))))
-            except ValueError:
+            except (ValueError, OverflowError):
                 continue
             grouped.setdefault(gname, {})["7d" if "week" in wname else "5h"] = (pct_int, parse_ts(rts_s))
         for gname, wins in grouped.items():
@@ -2177,10 +2187,19 @@ def load_cached_agy_quota(cache_path: Path, now_ts: float | None = None) -> tupl
     return [], 0.0
 
 
+def _agy_quota_timeout_sec() -> float:
+    try:
+        value = float(os.environ.get("AGENT_CONFLUO_AGY_QUOTA_TIMEOUT", "45.0"))
+    except ValueError:
+        return 45.0
+    return max(5.0, min(180.0, value)) if math.isfinite(value) else 45.0
+
+
 def sync_agy_quota(
     cache_path: Path,
     force: bool = False,
     min_cooldown_sec: int = 900,
+    timeout_sec: float | None = None,
 ) -> tuple[list[QuotaColumn], float, str]:
     """Invoke official `agy usage --json` respecting strict anti-spam cooldown & atomic cache write."""
     global _LAST_AGY_FAIL_TS
@@ -2199,7 +2218,7 @@ def sync_agy_quota(
 
     agy_bin = _find_agy_binary()
     if not agy_bin:
-        _LAST_AGY_FAIL_TS = now
+        _LAST_AGY_FAIL_TS = time.time()
         return cached_cols, cached_ts, "agy_not_found"
 
     try:
@@ -2209,23 +2228,24 @@ def sync_agy_quota(
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
-            "timeout": 15,
+            "timeout": _agy_quota_timeout_sec() if timeout_sec is None else timeout_sec,
             "check": False,
         }
         if os.name == "nt":
             run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run([agy_bin, "usage", "--json"], **run_kwargs)
+        done_ts = time.time()
         if proc.returncode != 0 or not proc.stdout.strip():
-            _LAST_AGY_FAIL_TS = now
+            _LAST_AGY_FAIL_TS = time.time()
             return cached_cols, cached_ts, f"cli_rc_{proc.returncode}"
         payload = json.loads(proc.stdout)
         if not isinstance(payload, dict):
-            _LAST_AGY_FAIL_TS = now
+            _LAST_AGY_FAIL_TS = time.time()
             return cached_cols, cached_ts, "invalid_payload"
-        cols = parse_agy_usage_payload(payload, now, now_ts=now)
+        cols = parse_agy_usage_payload(payload, done_ts, now_ts=done_ts)
         if cols:
             sanitized = {
-                "synced_ts": now,
+                "synced_ts": done_ts,
                 "pools": [
                     {
                         "id": c.id,
@@ -2238,12 +2258,12 @@ def sync_agy_quota(
                 ],
             }
             if not update_quota_cache_dict(cache_path, sanitized):
-                _LAST_AGY_FAIL_TS = now
+                _LAST_AGY_FAIL_TS = time.time()
                 return cached_cols, cached_ts, "unsafe_cache_path"
             _LAST_AGY_FAIL_TS = 0.0
-            return cols, now, "synced"
-        _LAST_AGY_FAIL_TS = now
+            return cols, done_ts, "synced"
+        _LAST_AGY_FAIL_TS = time.time()
         return cached_cols, cached_ts, "empty_payload"
     except Exception as exc:
-        _LAST_AGY_FAIL_TS = now
+        _LAST_AGY_FAIL_TS = time.time()
         return cached_cols, cached_ts, f"error:{type(exc).__name__}"

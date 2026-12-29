@@ -35,6 +35,7 @@ from .codex import (
     select_freshest_codex_rate_limits,
     sync_codex_quota,
 )
+from .grok_build import default_cursor_vscdb_paths, parse_cursor_vscdb, parse_t3_grok_build_db
 from .pi_agent import (
     default_omp_sessions_dir,
     default_pi_root,
@@ -58,6 +59,9 @@ from .skydive import (
 from .t3_code import T3LoadResult, default_t3_db_paths, load_t3_session_map, load_t3_session_state
 
 __all__ = [
+    "default_cursor_vscdb_paths",
+    "parse_cursor_vscdb",
+    "parse_t3_grok_build_db",
     "agy_file_stat_sig",
     "annotate_skydive_quota_shares",
     "build_codex_quota_column",

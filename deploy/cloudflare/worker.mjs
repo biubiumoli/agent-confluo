@@ -454,9 +454,9 @@ async function handleCloudBundle(request, env) {
       if (!k.startsWith("snap:")) continue;
       const scope = k.slice(5);
       const segs = scope.split("|");
-      // Preload all 5 base time ranges (all/all) plus per-platform slices on 7d/30d; skip model-filtered slices
+      // Preload all 6 base time ranges (all/all) plus per-platform slices on 7d/14d/30d; skip model-filtered slices
       if (segs.length !== 5 || segs[2] !== "all" || segs[3] !== "" || segs[4] !== "") continue;
-      if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "30d") continue;
+      if (segs[1] !== "all" && segs[0] !== "7d" && segs[0] !== "14d" && segs[0] !== "30d") continue;
       const slice = sliceParsedPack(parsed, [k]);
       if (!slice) continue;
       parts.push(enc.encode(`${first ? "" : ","}${JSON.stringify(scope)}:`));

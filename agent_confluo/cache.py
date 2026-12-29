@@ -34,6 +34,9 @@ from .parsers import (
     load_codex_parent_edges,
     load_codex_titles,
     load_pi_sidecar_timings,
+    default_cursor_vscdb_paths,
+    parse_cursor_vscdb,
+    parse_t3_grok_build_db,
     load_t3_session_map,
     load_t3_session_state,
     parse_agy_file,
@@ -61,7 +64,7 @@ from .parsers.common import (
 )
 from .parsers.pi_agent import default_pi_sessions_dir
 from .parsers.skydive import default_skydive_activity_db, discover_skydive_dbs
-from .parsers.t3_code import candidate_t3_db_paths
+from .parsers.t3_code import candidate_t3_db_paths, t3_db_paths_signature
 from .pricing import compute_cost_and_savings
 
 
@@ -128,6 +131,7 @@ class TelemetryStore:
         claude_root: Path | None = None,
         pi_root: Path | None = None,
         t3_db_paths: list[Path] | None = None,
+        cursor_vscdb_paths: list[Path] | None = None,
         skydive_root: Path | None = None,
     ) -> None:
         self.cache_dir = cache_dir or default_cache_dir()
@@ -150,6 +154,11 @@ class TelemetryStore:
         self.claude_root = claude_root
         self.pi_root = pi_root
         self.t3_db_paths = t3_db_paths
+        if cursor_vscdb_paths is None:
+            cursor_vscdb_paths = default_cursor_vscdb_paths() if t3_db_paths is None and codex_root is None else []
+        self.cursor_vscdb_paths = cursor_vscdb_paths
+        self._empty_grok_stamps: dict[str, int] = {}
+        self._grok_ids_by_file: dict[str, set[str]] = {}
         # Keep isolated test stores hermetically sealed from host Skydive DB unless explicitly set
         if skydive_root is not None:
             self.skydive_root: Path | None = skydive_root
@@ -945,6 +954,53 @@ class TelemetryStore:
         except OSError:
             return True
 
+    def _scan_grok_sources(
+        self,
+        existing: dict[str, tuple[str, int, int]],
+        current_paths: set[str],
+        con: sqlite3.Connection | None,
+    ) -> list[tuple[Path, ParsedFileResult]]:
+        """Fingerprint DBs including WAL. Only session ownership changes invalidate native bubbles."""
+        t3_paths, t3_sig = t3_db_paths_signature(self.t3_db_paths)
+        cursor_paths, cursor_sig = t3_db_paths_signature(self.cursor_vscdb_paths)
+        if con is not None:
+            self._grok_ids_by_file.clear()
+            if self.cursor_vscdb_paths:
+                for sid, fp in con.execute(
+                    "SELECT session_id, file_path FROM sessions WHERE platform='Grok Build' AND client='t3'"
+                ):
+                    self._grok_ids_by_file.setdefault(fp, set()).add(sid)
+        excluded: set[str] = set()
+        results = []
+        for kind, paths, signatures in (("t3", t3_paths, t3_sig), ("cursor", cursor_paths, cursor_sig)):
+            for path, sig in zip(paths, signatures):
+                fp = f"grok-build:{kind}:{path}"
+                current_paths.add(fp)
+                identity = (sig, sorted(excluded)) if kind == "cursor" else sig
+                digest = hashlib.blake2b(repr(identity).encode(), digest_size=8).digest()
+                stamp = int.from_bytes(digest, "big", signed=True)
+                if fp not in existing and self._empty_grok_stamps.get(fp) == stamp:
+                    continue
+                if existing.get(fp) == ("Grok Build", stamp, sig[2]):
+                    excluded.update(self._grok_ids_by_file.get(fp, ()))
+                    continue
+                result = parse_t3_grok_build_db(path) if kind == "t3" else parse_cursor_vscdb(path, excluded)
+                if result.io_error:
+                    # Keep ownership and its native exclusions together on transient read failures.
+                    if kind == "cursor" and fp in existing:
+                        return []
+                    excluded.update(self._grok_ids_by_file.get(fp, ()))
+                    continue
+                if kind == "t3":
+                    excluded.update(call.session_id for call in result.calls)
+                if not result.calls and fp not in existing:
+                    self._empty_grok_stamps[fp] = stamp
+                    continue
+                self._empty_grok_stamps.pop(fp, None)
+                result.mtime_ns, result.size_bytes = stamp, sig[2]
+                results.append((path, result))
+        return results
+
     def sync(self) -> dict[str, Any]:
         """Incrementally scan local harness log files and update SQLite cache."""
         t0 = time.perf_counter()
@@ -1291,6 +1347,8 @@ class TelemetryStore:
                         self._bridge_clean_tail.pop(vpath, None)
                     bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size, bst.st_ino))
 
+                grok_results = self._scan_grok_sources(existing, current_paths, con)
+
                 removed: list[tuple[str, str]] = []
                 preserved_codex_jsonl: set[str] = set()
                 for fp, (pf_old, _m, _s) in existing.items():
@@ -1328,6 +1386,7 @@ class TelemetryStore:
                     and was_synced
                     and not db_externally_changed
                     and not to_parse
+                    and not grok_results
                     and not bridge_to_parse
                     and not removed
                     and not aux_changed
@@ -1737,6 +1796,8 @@ class TelemetryStore:
 
                 can_use_tail_cache = not db_reloaded_this_sync
                 parsed_files: list[tuple[str, Path, ParsedFileResult, dict[str, Any] | None, dict[str, Any] | None]] = []
+                for path, result in grok_results:
+                    parsed_files.append((result.platform, path, result, None, None))
                 newly_found_bridge_orig = False
                 for pf, path, _eff_mtime_ns, _eff_size in to_parse:
                     sp_p = str(path)
@@ -1973,6 +2034,8 @@ class TelemetryStore:
                         except Exception:
                             con.execute("ROLLBACK TO SAVEPOINT sp_file")
                             con.execute("RELEASE SAVEPOINT sp_file")
+                            if pf == "Grok Build":
+                                raise
                             failed_tail_paths.add(res.file_path)
                             continue
                         else:
@@ -2165,7 +2228,7 @@ class TelemetryStore:
                             str(r[6] or ""),
                         )
                         for r in con.execute(
-                            "SELECT platform, session_id, parent_session_id, client, originator, file_path, title FROM sessions"
+                            "SELECT platform, session_id, parent_session_id, client, originator, file_path, title FROM sessions WHERE platform != 'Grok Build'"
                         ).fetchall()
                     ]
                     t3_lower_map = {str(k).lower(): str(v) for k, v in t3_map.items()}
@@ -2413,7 +2476,11 @@ class TelemetryStore:
                         external_db_gen_advanced = True
                     new_db_gen = max(new_db_gen, observed_db_gen)
 
+                for _, result in grok_results:
+                    if result.file_path.startswith("grok-build:t3:"):
+                        self._grok_ids_by_file[result.file_path] = {call.session_id for call in result.calls}
                 for fp in removed_bridge_clean:
+                    self._grok_ids_by_file.pop(fp, None)
                     self._bridge_clean_tail.pop(fp, None)
                     self._tail_parse_cache.pop(fp, None)
                 for vp in bridge_clean_del:

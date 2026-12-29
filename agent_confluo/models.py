@@ -39,6 +39,14 @@ HARNESS_REGISTRY: list[dict[str, str]] = [
         "txKey": "gTx",
         "defaultStatus": "原生自带成本 · BYOK",
     },
+    {
+        "id": "Grok Build",
+        "short": "Grok",
+        "path": "~/.t3/userdata/statev2.sqlite · ~/.cursor/",
+        "colKey": "w",
+        "txKey": "wTx",
+        "defaultStatus": "Grok 4.7 · Cursor 引擎",
+    },
 ]
 
 HARNESS_BY_ID: dict[str, dict[str, str]] = {h["id"]: h for h in HARNESS_REGISTRY}

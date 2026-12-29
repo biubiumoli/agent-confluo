@@ -64,8 +64,8 @@ _AUTO_PORT_SCAN_LIMIT = 50
 _MAX_POST_BYTES = 65536
 _MAX_CONTENT_LENGTH_DIGITS = 16
 _SNAPSHOT_CACHE_MAX = 32
-_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d", "30d")
-_FAST_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d")
+_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d", "14d", "30d")
+_FAST_PRIMARY_RANGES: tuple[str, ...] = ("today", "1h", "1d", "7d", "14d")
 _TURNS_CACHE_MAX = 32
 _TURNS_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _ARCHIVE_CACHE_MAX = 32
@@ -651,7 +651,7 @@ class ConfluoContext:
                             self._quota_rev,
                         )
                         if cur_rev != work_rev:
-                            # Respect 45s 30d cooldown & hot active range instead of restarting all 5 ranges blindly
+                            # Respect 45s 30d cooldown & hot active range instead of restarting all 6 ranges blindly
                             next_rngs = self._select_incremental_warm_ranges()
                             with self._warm_lock:
                                 if self._warm_pending is None:
@@ -1229,6 +1229,12 @@ class ConfluoContext:
         agy_ok = agy_note in ("synced", "cached", "cooldown_15s")
         cdx_ok = cdx_note in ("synced", "cached", "cooldown_15s", "local_fresh")
         synced_ok = agy_ok or cdx_ok
+        agy_installed = bool(installed.get("Antigravity"))
+        agy_failed = not agy_ok and not (
+            agy_note == "agy_not_found" and not agy_installed and len(cols) == 0 and cdx_ok
+        )
+        cdx_failed = cdx_installed and not cdx_ok
+        partial_error = bool(synced_ok and (agy_failed or cdx_failed))
         if did_refresh:
             status = "synced"
         elif agy_ok:
@@ -1250,6 +1256,11 @@ class ConfluoContext:
             "codexMissing": cdx_note == "codex_not_found",
             "syncedTs": max(agy_ts, cdx_ts),
             "agyPools": len(cols),
+            "agyInstalled": agy_installed,
+            "codexInstalled": cdx_installed,
+            "agyOk": agy_ok,
+            "codexOk": cdx_ok,
+            "partialError": partial_error,
         }
 
 
@@ -1998,7 +2009,10 @@ def create_server(
             server = server_cls((bind_host, cand_port), handler_cls)
             break
         except OSError as exc:
-            if auto_fallback_port and port > 0 and exc.errno in _ADDR_IN_USE_ERRNOS:
+            port_conflict = exc.errno in _ADDR_IN_USE_ERRNOS or (
+                os.name == "nt" and getattr(exc, "winerror", None) == 10013
+            )
+            if auto_fallback_port and port > 0 and port_conflict:
                 if idx == 0:
                     fallback_from = port
                 last_os_err = exc

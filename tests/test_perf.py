@@ -1184,6 +1184,7 @@ class TestBackendPerformance(unittest.TestCase):
                     {
                         "meta": json.dumps({"ok": True, "revision": 7}).encode("utf-8"),
                         "snap:7d|all|all||": json.dumps({"tag": "7d_all_all"}).encode("utf-8"),
+                        "snap:14d|Grok Build|t3||": json.dumps({"tag": "14d_grok"}).encode("utf-8"),
                         "snap:7d|all|t3||": json.dumps({"tag": "7d_all_t3"}).encode("utf-8"),
                         "snap:7d|all|native|pi-mega|Pi": json.dumps({"tag": "7d_nat_pi_mega"}).encode("utf-8"),
                         "snap:7d|all|all|pi-mega|Pi": json.dumps({"tag": "7d_all_pi_mega"}).encode("utf-8"),
@@ -1248,6 +1249,10 @@ const req = (path) => new Request(`https://dash.example.com${path}`, {
 let r = await worker.fetch(req("/api/snapshot?rng=7d&pf=all&client=t3"), env);
 assert.equal(r.status, 200);
 assert.equal((await r.json()).tag, "7d_all_t3");
+
+r = await worker.fetch(req("/api/snapshot?rng=14d&pf=Grok%20Build&client=t3"), env);
+assert.equal(r.status, 200);
+assert.equal((await r.json()).tag, "14d_grok");
 
 // Canonical pf=all alias only (same rng, same client, mod_pf === pf)
 r = await worker.fetch(req("/api/snapshot?rng=7d&pf=Pi&client=native&mod=pi-mega&mod_pf=Pi"), env);

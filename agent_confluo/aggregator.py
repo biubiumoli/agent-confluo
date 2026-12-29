@@ -110,6 +110,7 @@ RANGE_CONFIGS: dict[str, dict[str, Any]] = {
     "today": {"buckets": 144, "bucket_sec": 600, "step": 24, "barGroup": 6, "unitNote": "每 10 分钟", "spBuckets": 24, "spUnit": "逐小时"},
     "1d": {"buckets": 144, "bucket_sec": 600, "step": 24, "barGroup": 6, "unitNote": "每 10 分钟 · 144 点", "spBuckets": 24, "spUnit": "逐小时 · 24 点"},
     "7d": {"buckets": 7, "bucket_sec": 86400, "step": 1, "barGroup": 1, "unitNote": "逐日 · 7 点", "spBuckets": 7, "spUnit": "逐日 · 7 点"},
+    "14d": {"buckets": 14, "bucket_sec": 86400, "step": 2, "barGroup": 1, "unitNote": "逐日 · 14 点", "spBuckets": 14, "spUnit": "逐日 · 14 点"},
     "30d": {"buckets": 30, "bucket_sec": 86400, "step": 6, "barGroup": 1, "unitNote": "逐日 · 30 点", "spBuckets": 30, "spUnit": "逐日 · 30 点"},
 }
 
@@ -1952,7 +1953,7 @@ def get_session_all_turns(
             md = str(r[_I_MODEL])
             rows_by_mod[md].append(r)
             # Only fit/query 30d fallback for models that actually have calls lacking native TTFT/decode timing
-            if not r[_I_NATIVE] and r[_I_TTFT] is None and r[_I_DEC] is None:
+            if r[_I_PF] != "Grok Build" and not r[_I_NATIVE] and r[_I_TTFT] is None and r[_I_DEC] is None:
                 needs_fit_mods.add(md)
         ref_end_ts = float(rows_t[-1][_I_TS]) + 60.0 if rows_t else now
         cut30 = ref_end_ts - 30 * 86400
@@ -3729,7 +3730,7 @@ def _build_live_snapshot_attempt(
             fb_bucket = snapshot_cache_slot("1d", now)
             missing_fit_keys: list[tuple[str, str]] = []
             for key, mrows in all_mod_groups_for_fit.items():
-                if not has_non_native_by_key.get(key, False):
+                if key[0] == "Grok Build" or not has_non_native_by_key.get(key, False):
                     # All calls for this model have native TTFT/OTPS timing -> zero regression / zero 30d SQL!
                     local_fit_map[key] = None
                     continue
@@ -3782,7 +3783,7 @@ def _build_live_snapshot_attempt(
                     local_fit_map[key] = fit
                 else:
                     local_fit_map[key] = None
-                    if rng in ("1h", "today", "1d", "7d"):
+                    if rng in ("1h", "today", "1d", "7d", "14d"):
                         missing_fit_keys.append(key)
 
             if missing_fit_keys:
@@ -4281,6 +4282,7 @@ def _build_live_snapshot_attempt(
                 "today": 3 * 3600.0,
                 "1d": 3 * 3600.0,
                 "7d": 1.5 * 86400.0,
+                "14d": 2.0 * 86400.0,
                 "30d": 3.0 * 86400.0,
             }.get(rng, 86400.0)
             b_dur_sec = float(cfg["bucket_sec"])

@@ -28,12 +28,15 @@ import signal
 import site
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 from typing import Any
 import urllib.request
+from xml.parsers.expat import ExpatError
 from xml.sax.saxutils import escape as xml_escape
 
+from .parsers.common import is_safe_regular_file
 from .server import is_loopback_port_listening
 
 
@@ -1884,17 +1887,68 @@ def is_service_installed(
     return False
 
 
+def migrate_macos_plist_process_type(plist_path: Path | None = None) -> bool:
+    """Upgrade the generated LaunchAgent XML in place, preserving its permissions."""
+    path = macos_plist_path() if plist_path is None else plist_path
+    if not is_safe_regular_file(path):
+        return False
+    try:
+        original = path.read_bytes()
+        parsed = plistlib.loads(original)
+    except (OSError, ValueError, ExpatError):
+        return False
+    if not isinstance(parsed, dict) or parsed.get("ProcessType") != "Background":
+        return False
+    updated = re.sub(
+        rb"(<key>ProcessType</key>\s*<string>)Background(</string>)",
+        rb"\g<1>Interactive\2",
+        original,
+        count=1,
+    )
+    if updated == original:
+        return False
+    mode = path.stat().st_mode & 0o7777
+    temp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            temp_path = Path(temp.name)
+            temp.write(updated)
+        temp_path.chmod(mode)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+    return True
+
+
 def restart_service() -> int:
     if sys.platform == "darwin":
         plist = macos_plist_path()
         if not plist.exists():
             print("[Agent Confluo] Service is not installed. Run `confluo service install` first.", file=sys.stderr)
             return 1
-        uid = os.getuid()
-        target = f"gui/{uid}/{SERVICE_LABEL}"
+        domain = f"gui/{os.getuid()}"
+        target = f"{domain}/{SERVICE_LABEL}"
+        migrated = migrate_macos_plist_process_type(plist)
+        if migrated:
+            print("[Agent Confluo] Upgraded macOS LaunchAgent ProcessType to Interactive.")
+            subprocess.run(["launchctl", "bootout", target], check=False, capture_output=True)
+            # bootout can return before launchd finishes unloading the job.
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(0.3)
+                res = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=False, capture_output=True, text=True)
+                if res.returncode == 0:
+                    break
+            else:
+                print(f"[Agent Confluo] Failed to reload LaunchAgent: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                return 1
         res = subprocess.run(["launchctl", "kickstart", "-k", target], check=False, capture_output=True, text=True)
         if res.returncode != 0:
-            subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], check=False, capture_output=True)
+            if migrated:
+                print(f"[Agent Confluo] Failed to restart service: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+                return 1
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=False, capture_output=True)
             subprocess.run(["launchctl", "kickstart", "-k", target], check=False, capture_output=True)
         print("[Agent Confluo] Restarted macOS LaunchAgent.")
         return 0

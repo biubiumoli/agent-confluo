@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
                     mod_pf=None,
                     include_turns=False,
                 )
-                ctx.warm_primary_ranges_async(ranges=("1d", "today", "1h", "30d"))
+                ctx.warm_primary_ranges_async(ranges=("1d", "today", "1h", "14d", "30d"))
         except Exception:
             pass
 

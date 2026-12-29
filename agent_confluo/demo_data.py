@@ -115,6 +115,15 @@ _DEMO_HARNESSES: list[dict[str, Any]] = [
         "stepOut": "1,475 tok",
         "waste": 3.9,
     },
+    {
+        "id": "Grok Build", "short": "Grok", "path": "~/.t3/userdata/statev2.sqlite · ~/.cursor/",
+        "colKey": "w", "txKey": "wTx", "status": "Grok 4.7 · Cursor 引擎",
+        "native": {"out": 0.04, "cost": 2.5, "calls": 12, "sess": 2},
+        "t3": {"out": 0.24, "cost": 29.5, "calls": 54, "sess": 8},
+        "saved": 44.0, "inTot": 24.0, "uncached": 2.4, "thinkPct": "42%", "cache": 90.0,
+        "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 94.0, "note": "Grok 4.7 · Cursor 引擎"},
+        "ttft": None, "vis": 36.0, "raw": None, "stepOut": "4,242 tok", "waste": 2.4,
+    },
 ]
 
 _DEMO_MODELS: list[dict[str, Any]] = [
@@ -124,6 +133,7 @@ _DEMO_MODELS: list[dict[str, Any]] = [
     {"id": "Claude Sonnet 4.6", "sub": "std", "pf": "Claude Code", "calls": 850, "cache": 94.4, "ttft": None, "vis": 32.7, "raw": None, "waste": 3.9, "cost": 21.2, "saved": 36.0, "out": 0.72, "totTok": 164.0, "sp": [29.8, 34.2, 31.5, 35.1, 30.9, 33.8, 32.7]},
     {"id": "GPT-5.4", "sub": "high", "pf": "Codex", "calls": 12750, "cache": 98.7, "ttft": 3.65, "vis": 20.9, "raw": 46.5, "waste": 6.9, "cost": 130.6, "saved": 409.5, "out": 4.18, "totTok": 1742.0, "sp": [21.9, 18.4, 24.8, 19.2, 22.9, 17.8, 20.9]},
     {"id": "GPT-5.3-Codex", "sub": "review", "pf": "Codex", "calls": 1400, "cache": 97.6, "ttft": 1.50, "vis": 29.7, "raw": 47.0, "waste": 1.8, "cost": 5.6, "saved": 19.0, "out": 0.36, "totTok": 192.5, "sp": [26.8, 31.4, 28.2, 32.5, 27.9, 30.6, 29.7]},
+    {"id": "Grok 4.7", "sub": "std", "pf": "Grok Build", "calls": 66, "cache": 90.0, "ttft": None, "vis": 36.0, "raw": None, "waste": 2.4, "cost": 32.0, "saved": 44.0, "out": 0.28, "totTok": 24.28, "sp": [34, 37, 35, 32, 39, 38, 36]},
     {"id": "Pi · Sonnet 4.6", "sub": "byok", "pf": "Pi", "calls": 785, "cache": 91.4, "ttft": None, "vis": 28.4, "raw": None, "waste": 3.9, "cost": 24.5, "saved": 38.6, "out": 1.16, "totTok": 189.2, "sp": [25.2, 29.6, 26.8, 31.1, 26.4, 29.8, 28.4]},
 ]
 
@@ -247,6 +257,17 @@ _DEMO_SESSIONS: list[dict[str, Any]] = [
             {"n": 2, "ageH": 3.55, "cmd": "Bash", "gap": 18, "inK": 72.4, "cache": 96.8, "out": 680, "reas": 190, "ttft": "-", "raw": "-", "vis": 31.5, "p": 1.9, "r": 3.4, "d": 10.2, "t": 2.10, "cpt": 0.24, "miss": False, "retry": False},
             {"n": 3, "ageH": 3.52, "cmd": "Edit", "gap": 26, "inK": 86.1, "cache": 97.5, "out": 940, "reas": 110, "ttft": "-", "raw": "-", "vis": 34.2, "p": 1.8, "r": 2.1, "d": 12.4, "t": 0.30, "cpt": 0.26, "miss": False, "retry": False},
             {"n": 4, "ageH": 3.5, "cmd": "final", "gap": 15, "inK": 92.0, "cache": 98.2, "out": 760, "reas": 85, "ttft": "-", "raw": "-", "vis": 32.8, "p": 1.7, "r": 1.6, "d": 11.0, "t": 0.00, "cpt": 0.22, "miss": False, "retry": False},
+        ],
+    },
+    {
+        "id": "demo-grok01", "ageHours": 3.0, "when": "3h前", "pf": "Grok Build",
+        "client": "t3", "model": "Grok 4.7", "title": "CLI integration tests",
+        "calls": 1, "cache": 90.0, "tag": "零重试",
+        "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 90.0, "note": "Grok 4.7 · Cursor 引擎"},
+        "turns": [
+            {"n": 1, "ageH": 3.0, "cmd": "final", "gap": 0, "inK": 100, "cache": 90, "out": 3600,
+             "reas": 1440, "ttft": "-", "raw": "-", "vis": 36, "p": 0, "r": 24, "d": 36,
+             "t": 12, "cpt": 0.0866, "miss": False, "retry": False},
         ],
     },
     {
@@ -395,7 +416,7 @@ def _build_demo_activity(today: Any = None) -> tuple[list[dict[str, Any]], list[
                 "day": dt.day,
                 "iso": dt.isoformat(),
                 "lbl": f"{dt.year}/{dt.month}月{dt.day}日" if dt.year != today.year else f"{dt.month}月{dt.day}日",
-                "byPf": {"Antigravity": agy, "Claude Code": cld, "Codex": cdx, "Pi": pi},
+                "byPf": {"Antigravity": agy, "Claude Code": cld, "Codex": cdx, "Pi": pi, "Grok Build": round(base * 3.5, 1)},
             }
         )
     if len(month_cols) > 12:
@@ -427,10 +448,10 @@ def build_demo_snapshot(
     mod: str | None = None,
     mod_pf: str | None = None,
 ) -> dict[str, Any]:
-    """Return a pure synthetic 4-platform + T3 Demo snapshot matching the live API contract."""
+    """Return a pure synthetic 5-platform + T3 Demo snapshot matching the live API contract."""
     from datetime import date, datetime, timedelta
 
-    if rng not in ("1h", "today", "1d", "7d", "30d"):
+    if rng not in ("1h", "today", "1d", "7d", "14d", "30d"):
         rng = "7d"
     valid_pfs = {h["id"] for h in _DEMO_HARNESSES}
     if pf != "all" and pf not in valid_pfs:
@@ -447,17 +468,18 @@ def build_demo_snapshot(
     today_step = 1 if today_nb <= 6 else (3 if today_nb <= 18 else (6 if today_nb <= 48 else (12 if today_nb <= 96 else 24)))
     today_bg = 1 if today_nb <= 18 else (3 if today_nb <= 48 else 6)
     today_sp_pts = max(1, min(24, math.ceil(today_nb / 6)))
-    scale_map = {"1h": 0.032, "today": round(0.16 * max(0.18, today_nb / 144.0), 4), "1d": 0.16, "7d": 1.0, "30d": 3.9}
+    scale_map = {"1h": 0.032, "today": round(0.16 * max(0.18, today_nb / 144.0), 4), "1d": 0.16, "7d": 1.0, "14d": 1.95, "30d": 3.9}
     adj_map = {
         "1h": {"cache": 1.1, "ttft": -0.35, "vis": 4.2, "raw": 2.8, "waste": -1.8, "spUnit": "每 5 分钟 · 12 点", "spPts": 12, "unitNote": "每分钟 · 60 点", "step": 10, "barGroup": 5, "compress": 0},
         "today": {"cache": -0.9, "ttft": 0.22, "vis": -1.8, "raw": -1.1, "waste": 0.9, "spUnit": f"逐小时 · {today_sp_pts} 点", "spPts": today_sp_pts, "unitNote": f"每 10 分钟 · {today_nb} 点", "step": today_step, "barGroup": today_bg, "compress": 1},
         "1d": {"cache": -1.6, "ttft": 0.42, "vis": -3.4, "raw": -2.1, "waste": 1.5, "spUnit": "逐小时 · 24 点", "spPts": 24, "unitNote": "每 10 分钟 · 144 点", "step": 24, "barGroup": 6, "compress": 1},
         "7d": {"cache": 0.0, "ttft": 0.0, "vis": 0.0, "raw": 0.0, "waste": 0.0, "spUnit": "逐日 · 7 点", "spPts": 7, "unitNote": "逐日 · 7 点", "step": 1, "barGroup": 1, "compress": 4},
+        "14d": {"cache": 0.0, "ttft": 0.0, "vis": 0.0, "raw": 0.0, "waste": 0.0, "spUnit": "逐日 · 14 点", "spPts": 14, "unitNote": "逐日 · 14 点", "step": 2, "barGroup": 1, "compress": 8},
         "30d": {"cache": 0.6, "ttft": -0.15, "vis": 1.3, "raw": 0.9, "waste": -0.8, "spUnit": "逐日 · 30 点", "spPts": 30, "unitNote": "逐日 · 30 点", "step": 6, "barGroup": 1, "compress": 17},
     }
     sc = scale_map[rng]
     adj = adj_map[rng]
-    installed = {"Antigravity": True, "Claude Code": True, "Codex": True, "Pi": True, "T3": True}
+    installed = {"Antigravity": True, "Claude Code": True, "Codex": True, "Pi": True, "Grok Build": True, "T3": True}
 
     def cli_factor(pid: str) -> float:
         if client == "all":
@@ -622,7 +644,6 @@ def build_demo_snapshot(
     out_m = round(sum(m["out"] * sc * cli_factor(m["pf"]) for m in scoped_mods), 2)
     cost_sum = round(sum(m["cost"] * sc * cli_factor(m["pf"]) for m in scoped_mods), 1)
     saved_sum = round(sum(m["saved"] * sc * cli_factor(m["pf"]) for m in scoped_mods), 1)
-    call_sum = max(1, round(sum(m["calls"] * sc * cli_factor(m["pf"]) for m in scoped_mods)))
     w_calls = sum(m["calls"] * cli_factor(m["pf"]) for m in scoped_mods) or 1.0
     w_out = sum(m["out"] * cli_factor(m["pf"]) for m in scoped_mods) or 0.01
     cache_avg = min(99.6, round(sum(m["cache"] * m["calls"] * cli_factor(m["pf"]) for m in scoped_mods) / w_calls + adj["cache"], 1))
@@ -651,6 +672,7 @@ def build_demo_snapshot(
             "Antigravity": [742, 310, 553, 598, 214, 526, 152],
             "Claude Code": [520, 380, 610, 410, 250, 210, 150],
             "Codex": [4340, 3330, 5185, 1087, 196, 0, 12],
+            "Grok Build": [7, 11, 8, 13, 10, 5, 12],
             "Pi": [145, 102, 188, 116, 84, 96, 54],
         }
     elif rng == "1h":
@@ -682,11 +704,12 @@ def build_demo_snapshot(
                     arr.append(max(1, round(a * (140 if h["id"] == "Codex" else 36) * (0.65 + 0.4 * _jtr(i, hi + 9)))))
             base_calls[h["id"]] = arr
     else:
-        labels = [(today - timedelta(days=29 - i)).strftime("%m/%d") for i in range(30)]
+        days = adj["spPts"]
+        labels = [(today - timedelta(days=days - 1 - i)).strftime("%m/%d") for i in range(days)]
         base_calls = {}
         for hi, h in enumerate(_DEMO_HARNESSES):
             arr = []
-            for i in range(30):
+            for i in range(days):
                 if (h["id"] == "Codex" and i in (9, 16, 28)) or (h["id"] == "Antigravity" and i == 10):
                     arr.append(0)
                 else:
@@ -744,6 +767,7 @@ def build_demo_snapshot(
     agg_raw = None if raw_avg is None else [round(max(agg_e2e[i] + 4.0, raw_avg + _jtr(i, 6) * 3.4), 1) if agg_e2e[i] is not None else None for i in range(n_pts)]
     agg_retry = [sum(by_pf_series[k]["retryCnt"][i] for k in agg_keys) for i in range(n_pts)]
     agg_calls = [sum(by_pf_series[k]["calls"][i] or 0 for k in agg_keys) for i in range(n_pts)]
+    call_sum = sum(agg_calls)
     agg_waste = [round((agg_retry[i] / agg_calls[i]) * 100.0, 1) if agg_calls[i] > 0 else None for i in range(n_pts)]
 
     len_bins = {
@@ -765,6 +789,12 @@ def build_demo_snapshot(
         {"b": "45-60m", "byPf": {"Antigravity": 24.8, "Claude Code": 31.2, "Codex": 44.5, "Pi": 21.8}, "nByPf": {"Antigravity": 11, "Claude Code": 10, "Codex": 27, "Pi": 4}, "n": 52},
         {"b": ">1h", "byPf": {"Antigravity": 12.6, "Claude Code": 16.8, "Codex": 21.4, "Pi": 10.9}, "nByPf": {"Antigravity": 28, "Claude Code": 24, "Codex": 88, "Pi": 10}, "n": 150},
     ]
+
+    for bucket in gap_bins:
+        bucket["byPf"]["Grok Build"] = round(bucket["byPf"]["Pi"] * 0.96, 1)
+        count = max(1, round(bucket["nByPf"]["Pi"] * 0.08))
+        bucket["nByPf"]["Grok Build"] = count
+        bucket["n"] += count
 
     hours_raw = [
         ("00h", "08:00 PT", 38.7, 45.7, 303),
@@ -795,7 +825,7 @@ def build_demo_snapshot(
         for h_loc, h_pt, e2e_v, p95_v, n_v in hours_raw
     ]
 
-    max_age_h = {"1h": 1.0, "today": today_elapsed_h, "1d": 24.0, "7d": 168.0, "30d": 720.0}[rng]
+    max_age_h = {"1h": 1.0, "today": today_elapsed_h, "1d": 24.0, "7d": 168.0, "14d": 336.0, "30d": 720.0}[rng]
     vis_sess: list[dict[str, Any]] = []
     for s in _DEMO_SESSIONS:
         if not (

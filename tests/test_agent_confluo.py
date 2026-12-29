@@ -302,7 +302,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         # Pure demo snapshot works with zero filesystem access
         demo = build_demo_snapshot(rng="7d")
         self.assertEqual(demo["meta"]["mode"], "demo")
-        self.assertEqual(len(demo["harnesses"]), 4)
+        self.assertEqual(len(demo["harnesses"]), 5)
         self.assertGreater(demo["kpi"]["calls"], 1000)
 
         # Loopback security guard MUST block 0.0.0.0
@@ -809,7 +809,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         self.assertIsNone(q_bad)
 
         # 4. Demo bucket calls reconcile digit-for-digit with KPI across all 4 ranges & clean public model names
-        for rng in ("1h", "1d", "7d", "30d"):
+        for rng in ("1h", "1d", "7d", "14d", "30d"):
             d = build_demo_snapshot(rng=rng, pf="all", client="all")
             sum_bucket_calls = sum(
                 sum(v for v in pser["calls"] if v is not None)
@@ -1548,8 +1548,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
             unpacked = unpack_binary_entries(packs1["pack:snaps"][0])
             self.assertIn("meta", unpacked)
             self.assertIn(k7, unpacked)
-            # Every range (1h, today, 1d, 7d, 30d) with models must pre-build model slices so cloud model selection works across all ranges
-            for rng in ("1h", "today", "1d", "7d", "30d"):
+            # Every range (1h, today, 1d, 7d, 14d, 30d) with models must pre-build model slices so cloud model selection works across all ranges
+            for rng in ("1h", "today", "1d", "7d", "14d", "30d"):
                 rk = make_snapshot_key(rng, "all", "all")
                 self.assertIn(rk, unpacked)
                 rsnap = json.loads(unpacked[rk].decode("utf-8"))
@@ -1590,7 +1590,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
         else:
             blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", 0))
-        blocker.listen(1)
+        blocker.listen(8)
         busy_port = int(blocker.getsockname()[1])
         try:
             events: list[tuple[int, int]] = []
@@ -2099,7 +2099,7 @@ class TestParsersAndReconciliation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            now = time.time()
+            now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
             t0 = now - 600.0
 
             # 1. Antigravity: transcript.jsonl enriched by sibling conversations/<cid>.db + standalone CLI .db

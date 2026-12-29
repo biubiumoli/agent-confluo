@@ -422,6 +422,16 @@
       #app .plat-cards-grid.plat-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     }
 
+    @media (min-width: 640px) {
+      #app .plat-cards-grid.plat-cols-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #app .plat-cols-5 > :last-child { grid-column: 1 / -1; }
+    }
+    @media (min-width: 960px) {
+      #app .plat-cards-grid.plat-cols-5 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+      #app .plat-cols-5 > * { grid-column: span 2; }
+      #app .plat-cols-5 > :nth-last-child(-n+2) { grid-column: span 3; }
+    }
+
     /* Plan B Subscription Quota Strip: top-aligned columns so partial 5h sub-rows stack neatly under their own 7d bar */
     #app .quota-grid {
       display: grid;
@@ -1620,6 +1630,7 @@
           <button data-rng="today" class="rng-b pill-b">今日</button>
           <button data-rng="1d" class="rng-b pill-b">近 24 小时</button>
           <button data-rng="7d" class="rng-b pill-b active">近 7 天</button>
+          <button data-rng="14d" class="rng-b pill-b">近 14 天</button>
           <button data-rng="30d" class="rng-b pill-b">近 30 天</button>
         </div>
         <span class="hdr-sep" aria-hidden="true"></span>
@@ -2228,6 +2239,14 @@ const HARNESSES = [
     t3:{ out:0.24, cost:5.1, calls:165, sess:4 },
     saved:38.6, inTot:188, uncached:16.2, thinkPct:'N/A', cache:'91.4%', cacheBreak:{ read:91.4, write:6.1, warm:95.6, note:'缓存写占比略高 · 建议单任务连贯交互 ≥2 轮再切换' }, ttft:'N/A', speed:'估28.4 / N/A', stepOut:'1,475 tok', waste:'3.9%',
     quotaCols:[] // BYOK API billing -> no subscription quota bar
+  },
+  {
+    id:'Grok Build', short:'Grok', path:'~/.t3/userdata/statev2.sqlite · ~/.cursor/',
+    colKey:'w', txKey:'wTx', status:'Grok 4.7 · Cursor 引擎',
+    native:{ out:0.04, cost:2.5, calls:12, sess:2 }, t3:{ out:0.24, cost:29.5, calls:54, sess:8 },
+    saved:44, inTot:24, uncached:2.4, thinkPct:'42%', cache:'90%',
+    cacheBreak:{ read:90, write:0, warm:94, note:'Grok 4.7 · Cursor 引擎' },
+    ttft:'N/A', speed:'36 / N/A', stepOut:'4,242 tok', waste:'2.4%', quotaCols:[]
   }
 ];
 const H_MAP = Object.fromEntries(HARNESSES.map(h => [h.id, h]));
@@ -2270,7 +2289,7 @@ function buildActivityYear() {
     const cdx = +(base * totScale * (0.56 + rnd() * 0.08)).toFixed(1);
     const cld = +(base * totScale * (0.16 + rnd() * 0.04)).toFixed(1);
     const pi  = +(Math.max(0, base * totScale - agy - cdx - cld)).toFixed(1);
-    days.push({ w, d, idx, m, day, lbl, byPf:{ 'Antigravity':agy, 'Claude Code':cld, 'Codex':cdx, 'Pi':pi } });
+    days.push({ w, d, idx, m, day, lbl, byPf:{ 'Antigravity':agy, 'Claude Code':cld, 'Codex':cdx, 'Pi':pi, 'Grok Build':+(base*3.5).toFixed(1) } });
   }
   return { days, monthCols: monthCols.slice(-12) };
 }
@@ -2382,7 +2401,12 @@ function buildSeries() {
     wastePct:[5.8,7.2,6.1,4.9,5.2,4.4,8.1],
     barGroup:1
   };
-  const d30 = Array.from({length:30}, (_,i)=>i<27?`11/${String(i+4).padStart(2,'0')}`:`12/${String(i-26).padStart(2,'0')}`);
+  const today = new Date();
+  const d30 = Array.from({length:30}, (_, i) => {
+    const day = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 29 + i);
+    return `${String(day.getMonth()+1).padStart(2,'0')}/${String(day.getDate()).padStart(2,'0')}`;
+  });
+  s7d.labels = d30.slice(-7);
   const wv = i => 0.55+0.45*Math.sin(i*0.55+0.4)+(i%7>=5?-0.18:0.12);
   const s30d = {
     labels:d30, step:6, scale:3.9, unitNote:'逐日 · 30 点',
@@ -2427,7 +2451,16 @@ function buildSeries() {
     wastePct: s1d.wastePct.slice(0, todayNb),
     barGroup: todayBarGroup
   };
-  return { '1h':s1h, 'today':sToday, '1d':s1d, '7d':s7d, '30d':s30d };
+  const s14d = Object.fromEntries(Object.entries(s30d).map(([key, value]) =>
+    [key, Array.isArray(value) ? value.slice(-14) : value]));
+  Object.assign(s14d, { step:2, scale:1.95, unitNote:'逐日 · 14 点' });
+  for (const series of [s1h, sToday, s1d, s7d, s14d, s30d]) {
+    const total = Math.round(66 * series.scale);
+    const length = series.labels.length;
+    series.grokCalls = series.labels.map((_, i) =>
+      Math.round((i + 1) * total / length) - Math.round(i * total / length));
+  }
+  return { '1h':s1h, 'today':sToday, '1d':s1d, '7d':s7d, '14d':s14d, '30d':s30d };
 }
 const DATA = buildSeries();
 
@@ -2491,6 +2524,7 @@ const MODELS = [
   { id:'Claude Sonnet 4.6', sub:'std', pf:'Claude Code', calls:850, cache:94.4, ttft:null, vis:32.7, raw:null, waste:3.9, cost:21.2, saved:36.0, out:0.72, totTok:164.0, sp:[29.8,34.2,31.5,35.1,30.9,33.8,32.7] },
   { id:'GPT-5.4', sub:'high', pf:'Codex', calls:12750, cache:98.7, ttft:3.65, vis:20.9, raw:46.5, waste:6.9, cost:130.6, saved:409.5, out:4.18, totTok:1742.0, sp:[21.9,18.4,24.8,19.2,22.9,17.8,20.9] },
   { id:'GPT-5.3-Codex', sub:'review', pf:'Codex', calls:1400, cache:97.6, ttft:1.50, vis:29.7, raw:47.0, waste:1.8, cost:5.6, saved:19.0, out:0.36, totTok:192.5, sp:[26.8,31.4,28.2,32.5,27.9,30.6,29.7] },
+  { id:'Grok 4.7', sub:'std', pf:'Grok Build', calls:66, cache:90, ttft:null, vis:36, raw:null, waste:2.4, cost:32, saved:44, out:0.28, totTok:24.28, sp:[34,37,35,32,39,38,36] },
   { id:'Pi · Sonnet 4.6', sub:'byok', pf:'Pi', calls:785, cache:91.4, ttft:null, vis:28.4, raw:null, waste:3.9, cost:24.5, saved:38.6, out:1.16, totTok:189.2, sp:[25.2,29.6,26.8,31.1,26.4,29.8,28.4] }
 ];
 const HOURS_BY_RNG = {
@@ -2520,8 +2554,15 @@ const BAR_SUMMARY_BY_RNG = {
   'today': '今日前缀稳定 96.0% · 压缩 1 次',
   '1d':    '前缀稳定 95.4% · 近24h压缩 1 次',
   '7d':    '前缀稳定 96.2% · 近7日压缩 4 次',
+  '14d':   '前缀稳定 96.5% · 近14日压缩 8 次',
   '30d':   '前缀稳定 96.8% · 近30日压缩 17 次'
 };
+LEN_BY_RNG['14d'] = LEN_BY_RNG['7d'];
+for (const bins of Object.values(GAP_BY_RNG)) {
+  for (const bin of bins) bin.byPf['Grok Build'] = +(bin.byPf.Pi * 0.96).toFixed(1);
+}
+GAP_BY_RNG['14d'] = GAP_BY_RNG['7d'].map(bin => ({ ...bin, n:Math.round(bin.n * 1.95) }));
+HOURS_BY_RNG['14d'] = HOURS_BY_RNG['7d'].map(([h, pt, vis, raw, n]) => [h, pt, vis, raw, Math.round(n * 1.95)]);
 GAP_BY_RNG.today = GAP_BY_RNG['1d'];
 HOURS_BY_RNG.today = HOURS_BY_RNG['1d'];
 const SESSIONS = [
@@ -2559,6 +2600,12 @@ const SESSIONS = [
       { n:3, cmd:'Edit', gap:26, inK:86.1, cache:97.5, out:940, reas:110, ttft:'-', raw:'-', vis:34.2, p:1.8, r:2.1, d:12.4,t:0.30, cpt:0.26 },
       { n:4, cmd:'final',gap:15, inK:92.0, cache:98.2, out:760, reas:85,  ttft:'-', raw:'-', vis:32.8, p:1.7, r:1.6, d:11.0,t:0.00, cpt:0.22 }
     ]
+  },
+  {
+    id:'grok01', ageHours:3, when:'3h前', pf:'Grok Build', client:'t3', model:'Grok 4.7', title:'CLI integration tests',
+    calls:1, inTot:'100k', outTot:'3.6k', cache:90, cacheBreak:{ read:90, write:0, warm:90, note:'Grok 4.7 · Cursor 引擎' },
+    avgTtft:null, visTps:36, rawTps:null, dur:'1m', wallDur:'1m', idleDur:'0s', cost:0.0866, tag:'零重试',
+    turns:[{ n:1, cmd:'final', gap:0, inK:100, cache:90, out:3600, reas:1440, ttft:'-', raw:'-', vis:36, p:0, r:24, d:36, t:12, cpt:0.0866 }]
   },
   {
     id:'pi4820b1', ageHours:9.2, when:'9h前', pf:'Pi', client:'native', model:'Pi · Sonnet 4.6', title:'本地 JSONL 增量扫描器压测脚本',
@@ -2638,7 +2685,7 @@ const initThemeRaw = (() => {
   } catch(_) {}
   return 'A1';
 })();
-const VALID_RNGS = ['1h', 'today', '1d', '7d', '30d'];
+const VALID_RNGS = ['1h', 'today', '1d', '7d', '14d', '30d'];
 const VALID_ACT_MODES = ['daily', 'weekly', 'cum'];
 const VALID_HMS = ['otps', 'e2e'];
 const initRngRaw = (() => {
@@ -2726,7 +2773,7 @@ const ST = {
   lang: initLangRaw,
   tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw, themeBarOpen: savedThemeBarOpenRaw,
   rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', mainGran:'bucket', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
-  installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'T3':true },
+  installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:null,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
   connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, observedRev:null, observedQuotaRev:null, observedAuxRev:null, observedCloudSyncedAt:0, appliedRev:null, appliedQuotaRev:null, appliedAuxRev:null, appliedCloudSyncedAt:0, pendingRefresh:false, pendingQuotaChanged:false, unavailableScopes:new Map(), scopeNotice:null, lastCheckTs:0, lastCheckScanMs:null, serverVersion:null, serverHtmlEtag:null, uiUpgradeAvailable:false, uiUpgradeVer:'', extThemesDir:'', extThemeCount:0,
@@ -2735,10 +2782,10 @@ const ST = {
   foldBatchOneTurn:true, openBatchGroups:new Set(), batchGroupPage:{},
   sessPage:1, sessPageSize:8, childPage:{}, openChildIds:new Set(),
   fullTurnsCache:{}, fullTurnsOrder:[], loadingTurns:new Set(), turnsEpoch:0, turnPage:{}, childTurnPage:{},
-  visMain:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true },
+  visMain:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true },
   visTps:{ raw:true, e2e:true, vis:true },
-  visGap:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true },
-  visBar:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, ok:true, waste:true },
+  visGap:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true },
+  visBar:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, ok:true, waste:true },
   zoomOpt:{ showErr:true, showTtl:true, showGapLbl:true, sessCacheLine:true, sessGapBars:true, sessCtxLine:true, sessCptLine:true, sessCpLines:true, sessSlice:{} },
   activeModal: null,
   modalGen: 0,
@@ -2789,6 +2836,8 @@ const _EXACT_EN = {
   '每 10 分钟 · 144 点': 'Per 10m · 144 pts',
   '每 5 分钟 · 12 点': 'Per 5m · 12 pts',
   '逐小时 · 24 点': 'Hourly · 24 pts',
+  '逐日 · 14 点': 'Daily · 14 pts',
+  'Grok 4.7 · Cursor 引擎': 'Grok 4.7 · Cursor Engine',
   '逐日 · 7 点': 'Daily · 7 pts',
   '逐日 · 30 点': 'Daily · 30 pts',
   '缓存读占比优秀 · 5m 写缓存连续复用均已回本': 'Strong cache read share · 5m cache writes pay off',
@@ -2835,6 +2884,14 @@ function trDyn(val) {
   if (_EXACT_EN[s]) return _EXACT_EN[s];
   if (_DEMO_TITLES_EN[s]) return _DEMO_TITLES_EN[s];
   let m;
+  if ((m = s.match(/^(Codex|AGY) 已同步；(AGY|Codex) (.+)$/))) return `${m[1]} synced; ${m[2]}: ${trDyn(m[3])}`;
+  if (s === 'AGY 同步超时，仍显示旧缓存') return `AGY: ${trDyn(s.slice(4))}`;
+  if (s === '同步超时，仍显示旧缓存') return 'Sync timed out, showing cached data';
+  if (s === '失败退避中，仍显示旧缓存') return 'Sync retry delayed, showing cached data';
+  if (s === '返回数据异常，仍显示旧缓存') return 'Invalid response, showing cached data';
+  if ((m = s.match(/^未找到 (agy|codex) CLI$/))) return `${m[1]} CLI not found`;
+  if ((m = s.match(/^CLI 异常 \((.+)\)，仍显示旧缓存$/))) return `CLI error (${m[1]}), showing cached data`;
+  if ((m = s.match(/^同步失败 \((.+)\)，仍显示旧缓存$/))) return `Sync failed (${m[1]}), showing cached data`;
   if ((m = s.match(/^(\d{1,2})月$/))) return _EN_MONTHS[Number(m[1]) - 1] || s;
   if ((m = s.match(/^(\d{4})\/(\d{1,2})月(\d{1,2})日$/))) return `${_EN_MONTHS[Number(m[2]) - 1] || m[2]} ${m[3]}, ${m[1]}`;
   if ((m = s.match(/^(\d{1,2})月(\d{1,2})日$/))) return `${_EN_MONTHS[Number(m[1]) - 1] || m[1]} ${m[2]}`;
@@ -2856,7 +2913,7 @@ function trDyn(val) {
   if ((m = s.match(/^含(\d+)条\/btw$/))) return `${m[1]} /btw`;
   if ((m = s.match(/^含(\d+)子会话$/))) return `${m[1]} sub`;
   if ((m = s.match(/^(\d+)轮$/))) return `${m[1]} turns`;
-  if ((m = s.match(/^(AGY|Codex|Claude|Pi) 会话 ([0-9a-zA-Z_-]+)$/))) return `${m[1]} Session ${m[2]}`;
+  if ((m = s.match(/^(AGY|Codex|Claude|Pi|Grok Build) 会话 ([0-9a-zA-Z_-]+)$/))) return `${m[1]} Session ${m[2]}`;
   if ((m = s.match(/^自定义本地主题 · (.+)$/))) return `Custom local theme · ${m[1]}`;
   if ((m = s.match(/^同步未更新 \((.+)\)$/))) return `Sync skipped (${m[1]})`;
   if ((m = s.match(/^同步失败 \((.+)\)$/))) return `Sync failed (${m[1]})`;
@@ -2876,7 +2933,7 @@ function syncStaticI18n() {
   document.documentElement.lang = isEn() ? 'en' : 'zh-CN';
   document.title = L('Agent Confluo · 多平台 Agent 本地用量与日志分析看板', 'Agent Confluo · Local Multi-Platform Agent Analytics Dashboard');
   document.querySelectorAll('.lang-b').forEach(b => b.classList.toggle('active', b.dataset.lang === ST.lang));
-  const rngMap = { '1h': L('近 1 小时', '1 Hour'), 'today': L('今日', 'Today'), '1d': L('近 24 小时', '24 Hours'), '7d': L('近 7 天', '7 Days'), '30d': L('近 30 天', '30 Days') };
+  const rngMap = { '1h': L('近 1 小时', '1 Hour'), 'today': L('今日', 'Today'), '1d': L('近 24 小时', '24 Hours'), '7d': L('近 7 天', '7 Days'), '14d': L('近 14 天', '14 Days'), '30d': L('近 30 天', '30 Days') };
   document.querySelectorAll('.rng-b').forEach(b => { if (rngMap[b.dataset.rng]) b.textContent = rngMap[b.dataset.rng]; });
   const srcBtn = document.getElementById('open-sources');
   if (srcBtn) srcBtn.dataset.tip = encodeURIComponent(L(
@@ -5850,6 +5907,12 @@ function getSeriesFor(ds, pfId, kpi) {
   if (pfId === 'Antigravity') return kpi==='tok'?ds.aOut.map(v=>+(v*140).toFixed(1)):kpi==='cost'?ds.aCost:kpi==='cache'?ds.aCache:kpi==='tps'?ds.aVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.aCalls[i]?null:+(v*0.76).toFixed(1)):ds.aCalls;
   if (pfId === 'Claude Code') return kpi==='tok'?ds.clOut.map(v=>+(v*232).toFixed(1)):kpi==='cost'?ds.clCost:kpi==='cache'?ds.clCache:kpi==='tps'?ds.clVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.clCalls[i]?null:+(v*0.68).toFixed(1)):ds.clCalls;
   if (pfId === 'Codex') return kpi==='tok'?ds.cOut.map(v=>+(v*425).toFixed(1)):kpi==='cost'?ds.cCost:kpi==='cache'?ds.cCache:kpi==='tps'?ds.visTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.cCalls[i]?null:v):ds.cCalls;
+  if (pfId === 'Grok Build') {
+    const calls = ds.grokCalls;
+    if (kpi === 'calls') return calls;
+    const values = { tok:24.28 / 66, cost:32 / 66, cache:90, tps:36, waste:2.4 };
+    return calls.map(n => n ? +(values[kpi] * (kpi === 'tok' || kpi === 'cost' ? n : 1)).toFixed(2) : null);
+  }
   return kpi==='tok'?ds.piOut.map(v=>+(v*163).toFixed(1)):kpi==='cost'?ds.piCost:kpi==='cache'?ds.piCache:kpi==='tps'?ds.piVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.piCalls[i]?null:+(v*0.60).toFixed(1)):ds.piCalls;
 }
 
@@ -5898,6 +5961,7 @@ function _getRngLabel(rng) {
   return rng==='1h' ? L('近 1 小时','Last 1 Hour')
     : rng==='today' ? L('今日','Today')
     : rng==='1d' ? L('近 24 小时','Last 24 Hours')
+    : rng==='14d' ? L('近 14 天','Last 14 Days')
     : rng==='7d' ? L('近 7 天','Last 7 Days')
     : L('近 30 天','Last 30 Days');
 }
@@ -6497,7 +6561,7 @@ function scheduleLocalRangePrefetch(delayMs = 550) {
   if (ST.isCloud || ST.serverMode !== 'live' || !ST.serverConnected || window.location.protocol === 'file:') return;
   if (navigator.connection && navigator.connection.saveData) return;
   const pf = ST.pf, client = ST.client, mod = ST.mod, modPf = ST.modPf;
-  const order = ['today', '1d', '1h', '7d', '30d'].filter(r => r !== ST.rng);
+  const order = ['today', '1d', '1h', '7d', '14d', '30d'].filter(r => r !== ST.rng);
   const targets = order.filter(r => {
     const e = _snapMemCache.get(`${r}|${pf}|${client}|${mod || ''}|${modPf || ''}`);
     return !(e && _isSnapEntryFresh(e, r));
@@ -7908,7 +7972,7 @@ function fmtCallTs(tsSec, rng, withSec = true) {
   const p2 = v => String(v).padStart(2, '0');
   const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
   const hms = withSec ? `${hm}:${p2(d.getSeconds())}` : hm;
-  if (rng === '7d' || rng === '30d') {
+  if (rng === '7d' || rng === '14d' || rng === '30d') {
     return `${p2(d.getMonth() + 1)}/${p2(d.getDate())} ${hms}`;
   }
   return hms;
@@ -8711,7 +8775,7 @@ async function openArchiveModal() {
     if (!isStillActive()) return;
     const isCloud = !!ST.isCloud;
     const curM = aState.months.find(m => m.month === aState.month);
-    const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi'].filter(p => p === 'all' || ST.installed[p]);
+    const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi', 'Grok Build'].filter(p => p === 'all' || ST.installed[p]);
     const shellKey = `${isCloud ? 1 : 0}|${aState.months.map(m => `${m.month}:${m.sessions}`).join(',')}|${allPfs.join(',')}`;
 
     if (shellKey !== shellRenderedKey || !document.getElementById('arch-rows-host')) {
@@ -9286,7 +9350,7 @@ function openChartZoomModal(spec, opts = {}) {
   let onWireModal = () => {};
 
   const ep = estPfx();
-  const rngPillsHtml = `<div class="pill-grp">${[['1h','1h'],['today',L('今日','Today')],['1d','24h'],['7d','7d'],['30d','30d']].map(([k,l])=>`<button data-zm-rng="${k}" class="pill-b ${ST.rng===k?'active':''}">${l}</button>`).join('')}</div>`;
+  const rngPillsHtml = `<div class="pill-grp">${[['1h','1h'],['today',L('今日','Today')],['1d','24h'],['7d','7d'],['14d','14d'],['30d','30d']].map(([k,l])=>`<button data-zm-rng="${k}" class="pill-b ${ST.rng===k?'active':''}">${l}</button>`).join('')}</div>`;
   const baseModalPfList = spec === 'act' ? (installedHarnesses || activeHarnesses || []) : (activeHarnesses || []);
   const modalPfList = (ST.pf !== 'all' && hById[ST.pf] && !baseModalPfList.some(h => h.id === ST.pf))
     ? [...baseModalPfList, hById[ST.pf]].sort((a, b) => a.id.localeCompare(b.id))
@@ -10139,6 +10203,20 @@ function openChartZoomModal(spec, opts = {}) {
   onWireModal();
 }
 
+function _isQuotaStatusOk(st) {
+  return ['synced', 'cached', 'cooldown_15s', 'local_fresh'].includes(st);
+}
+
+function _formatQuotaFailZh(st) {
+  if (st === 'error:TimeoutExpired') return '同步超时，仍显示旧缓存';
+  if (st === 'agy_not_found') return '未找到 agy CLI';
+  if (st === 'codex_not_found') return '未找到 codex CLI';
+  if (st === 'fail_backoff') return '失败退避中，仍显示旧缓存';
+  if (st === 'empty_payload' || st === 'invalid_payload') return '返回数据异常，仍显示旧缓存';
+  if (st.startsWith('cli_rc_')) return `CLI 异常 (${st})，仍显示旧缓存`;
+  return `同步失败 (${st})，仍显示旧缓存`;
+}
+
 async function syncQuotas(force = true) {
   if (ST.quotaSyncing) return;
   if (ST.isCloud) {
@@ -10180,7 +10258,19 @@ async function syncQuotas(force = true) {
         if (res.synced) {
           ST.quotaSynced = true;
           ST.lastActiveQuotaMs = Date.now();
-          ST.quotaStatusNote = '';
+          const agyAbsent = res.agyStatus === 'agy_not_found' && !res.agyInstalled && !res.agyPools;
+          const agyFailed = res.agyStatus && !(res.agyOk ?? _isQuotaStatusOk(res.agyStatus)) && !agyAbsent;
+          const codexInstalled = res.codexInstalled ?? (res.codexStatus && res.codexStatus !== 'not_installed');
+          const codexFailed = codexInstalled && res.codexStatus && !(res.codexOk ?? _isQuotaStatusOk(res.codexStatus));
+          if (agyFailed) {
+            ST.quotaStatusNote = 'Codex 已同步；AGY ' + _formatQuotaFailZh(res.agyStatus);
+          } else if (codexFailed) {
+            ST.quotaStatusNote = 'AGY 已同步；Codex ' + _formatQuotaFailZh(res.codexStatus);
+          } else {
+            ST.quotaStatusNote = '';
+          }
+        } else if (res.status === 'error:TimeoutExpired') {
+          ST.quotaStatusNote = (res.agyStatus === res.status ? 'AGY ' : '') + _formatQuotaFailZh(res.status);
         } else if (res.agyMissing && res.codexMissing) {
           ST.quotaStatusNote = '需安装官方 agy / codex CLI 才能同步订阅额度';
         } else if (res.agyMissing && res.codexStatus === 'not_installed') {
@@ -10217,6 +10307,7 @@ function buildOfflineSnapshot() {
     'today': { cache:-0.9, ttft:+0.22, vis:-1.8, raw:-1.1, waste:+0.9, pts:Math.max(1, Math.min(24, Math.ceil((ds.labels?.length || 24) / 6))), unit:`逐小时 · ${Math.max(1, Math.min(24, Math.ceil((ds.labels?.length || 24) / 6)))} 点` },
     '1d':    { cache:-1.6, ttft:+0.42, vis:-3.4, raw:-2.1, waste:+1.5, pts:24, unit:'逐小时 · 24 点' },
     '7d':    { cache:0,    ttft:0,     vis:0,    raw:0,    waste:0,    pts:7,  unit:'逐日 · 7 点' },
+    '14d':   { cache:0, ttft:0, vis:0, raw:0, waste:0, pts:14, unit:'逐日 · 14 点' },
     '30d':   { cache:+0.6, ttft:-0.15, vis:+1.3, raw:+0.9, waste:-0.8, pts:30, unit:'逐日 · 30 点' }
   }[ST.rng];
   const activeH = HARNESSES.filter(h => ST.installed[h.id]);
@@ -10282,7 +10373,7 @@ function buildOfflineSnapshot() {
   const rawTpsAvg = rawMs.length ? +(rawMs.reduce((a,b)=>a+b.raw, 0) / rawMs.length).toFixed(1) : null;
   const rawSubTxt = !rawMs.length ? `正文 ${visTps.toFixed(1)}` : `E2E ${e2eTps.toFixed(1)}`;
   const sess = Math.max(1, Math.round(harnesses.filter(x => effPf==='all' || x.id===effPf).reduce((a,x)=>a+x.sess,0) * (selMod ? modShare : 1)));
-  const missCnt = Math.max(1, Math.round((ST.rng==='1h'?2:ST.rng==='today'?5:ST.rng==='1d'?7:19) * (ST.rng==='30d'?3.6:1) * (ST.pf==='all'?1:0.4)));
+  const missCnt = Math.max(1, Math.round((ST.rng==='1h'?2:ST.rng==='today'?5:ST.rng==='1d'?7:19) * (ST.rng==='30d'?3.6:ST.rng==='14d'?1.95:1) * (ST.pf==='all'?1:0.4)));
 
   const quotas = [];
   activeH.forEach(h => h.quotaCols.forEach(q => {
@@ -10316,7 +10407,7 @@ function buildOfflineSnapshot() {
   }
 
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : (todayHoursNow + 696);
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : ST.rng==='14d' ? (todayHoursNow + 312) : (todayHoursNow + 696);
   const sessions = SESSIONS.filter(s => s.ageHours <= maxAgeH && ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod||(s.model===selMod.id && s.pf===selMod.pf)));
 
   return {
@@ -10465,7 +10556,7 @@ function render(opts = {}) {
   }
 
   const kpi = snap.kpi || { totTokM:0, outM:0, costUsd:0, savedUsd:0, cachePct:0, warmCachePct:0, cacheWritePct:null, visTps:0, rawSubTxt:'OTPS N/A', calls:0, sess:0, wastePct:0, missCnt:0, barSummary:L('暂无数据','No data') };
-  const rngLabel = ST.rng==='1h' ? L('近 1 小时','Last 1 Hour') : ST.rng==='today' ? L('今日','Today') : ST.rng==='1d' ? L('近 24 小时','Last 24 Hours') : ST.rng==='7d' ? L('近 7 天','Last 7 Days') : L('近 30 天','Last 30 Days');
+  const rngLabel = _getRngLabel(ST.rng);
 
   // ROW 0: SUBSCRIPTION QUOTA STRIP (Plan B: 7d top + optional 5h below, never fabricates missing windows)
   const quotaCols = (snap.quotas || []).filter(q => ST.installed[q.platform]).map(q => {
@@ -10482,11 +10573,11 @@ function render(opts = {}) {
   const quotaUpdated = quotaKey !== _lastQuotaRenderKey;
   if (quotaUpdated) {
     _lastQuotaRenderKey = quotaKey;
-    if (quotaCols.length === 0) {
+    if (quotaCols.length === 0 && !ST.quotaStatusNote) {
       qStrip.classList.add('hidden');
     } else {
       qStrip.classList.remove('hidden');
-      const qColsCls = `q-cols-${Math.min(4, quotaCols.length)}`;
+      const qColsCls = `q-cols-${Math.max(1, Math.min(4, quotaCols.length))}`;
       const qSyncStatus = ST.isCloud
         ? (ST.quotaSyncing
           ? L('正在刷新云端快照…', 'Refreshing cloud snapshot…')
@@ -10514,7 +10605,7 @@ function render(opts = {}) {
           </div>
           <div id="quota-mid-slot" class="art-mid-slot mid-xl"></div>
           <div class="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
-            <span class="p-lbl">${qSyncStatus}</span>
+            <span class="p-lbl"${ST.quotaStatusNote ? ' style="color:var(--w-tx);font-weight:600;"' : ''}>${qSyncStatus}</span>
             ${ST.isCloud ? '' : `<div class="pill-grp">
               ${QUOTA_POLICIES.map(p => { const pl = isEn() ? p.labelEn : p.label; const pt = isEn() ? p.tipEn : p.tip; return `<button type="button" data-qpol="${p.id}" data-tip="${encodeURIComponent(`<strong>${L('同步策略','Sync Policy')} · ${escHtml(pl)}</strong><div>${escHtml(pt)}</div>`)}" class="qpol-b q-tip-host pill-b ${ST.quotaPolicy===p.id?'active':''}" style="padding:1.5px 6px;font-size:11px;">${escHtml(pl)}</button>`; }).join('')}
             </div>`}
@@ -11104,7 +11195,7 @@ function render(opts = {}) {
   if (platCardsChanged) {
     _lastPlatCardsKey = baseKey;
     const platCardsEl = document.getElementById('plat-cards');
-    const colCount = Math.min(4, Math.max(1, activeHarnesses.length));
+    const colCount = Math.min(5, Math.max(1, activeHarnesses.length));
     platCardsEl.className = `plat-cards-grid plat-cols-${colCount}`;
     const isCompact = colCount >= 3;
 
@@ -11314,7 +11405,7 @@ function render(opts = {}) {
   if (tpsChanged) {
     _lastTpsKey = tpsKey;
     tObj = ST.tm === 'time'
-      ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='today'?Math.max(1, Math.ceil((ser.labels?.length||1)/4)):ST.rng==='1d'?36:ST.rng==='30d'?10:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
+      ? { labels: ser.labels, step: ST.rng==='1h'?15:ST.rng==='today'?Math.max(1, Math.ceil((ser.labels?.length||1)/4)):ST.rng==='1d'?36:ST.rng==='30d'?10:ST.rng==='14d'?4:2, raw: ser.agg.rawTps, rawEst: !!ser.agg.rawEst, e2e: ser.agg.e2eTps, vis: ser.agg.visTps }
       : { labels: lenCur.labels, step: 1, raw: lenCur.raw, rawEst: !!lenCur.rawEst, e2e: lenCur.e2e, vis: lenCur.vis };
 
     const avgArr = arr => {
@@ -11496,7 +11587,7 @@ function render(opts = {}) {
     }
     const maxB = ST.bm==='calls' ? arrMax(bVals.map(v=>v.tot), 10)*1.12 : 100;
     const BW=286, BH=104, bpL=32, bpR=10, bpT=6, bpB=17, bPlot=BW-bpL-bpR, bN=bVals.length, slot=bPlot/Math.max(1,bN), barW=Math.max(3.5,Math.min(18,slot*0.64));
-    const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='1h'?4:ST.rng==='today'?Math.max(1, Math.ceil(bN/4)):ST.rng==='1d'?8:10;
+    const by = v => bpT + (BH-bpT-bpB) - (v/maxB)*(BH-bpT-bpB), bTick = ST.rng==='7d'?2:ST.rng==='14d'?4:ST.rng==='1h'?4:ST.rng==='today'?Math.max(1, Math.ceil(bN/4)):ST.rng==='1d'?8:10;
     document.getElementById('bar-chart').innerHTML = `
       <svg id="b-svg" viewBox="0 0 ${BW} ${BH}" class="w-full h-[104px] block select-none">
         ${[0,maxB/2,maxB].map(v=>`<line x1="${bpL}" y1="${by(v)}" x2="${BW-bpR}" y2="${by(v)}" stroke="${grid}"/><text x="${bpL-4}" y="${by(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${ST.bm==='calls'?(v>=1000?(v/1000).toFixed(1)+'k':Math.round(v)):Math.round(v)+'%'}</text>`).join('')}
@@ -11632,7 +11723,7 @@ function renderSessionsOnly() {
 function renderSessionsSection(sctx, opts = {}) {
   const { snap, t, hById, rngLabel, selMod, ep, sf, rCol, wCol, wTx, ink3, grid } = sctx;
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
-  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : (todayHoursNow + 696);
+  const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : ST.rng==='14d' ? (todayHoursNow + 312) : (todayHoursNow + 696);
   const hasExactWin = snap.meta?.startTs != null && snap.meta?.endTs != null
     && Number.isFinite(Number(snap.meta.startTs)) && Number.isFinite(Number(snap.meta.endTs));
   const winStartTs = hasExactWin ? Number(snap.meta.startTs) : null;

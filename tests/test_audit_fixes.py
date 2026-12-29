@@ -706,8 +706,13 @@ assert.equal((await r.json()).error, "auth_verification_error");
 
         # 2. Warm cloud sync hits cloud slice + turn caches, keeps syncedAt in sync, isolates redacted titles,
         #    and uses a SINGLE shared read-only SQLite connection across all cold session turn queries!
-        now = time.time()
-        with tempfile.TemporaryDirectory() as td:
+        base_ts = float(int(time.time() // 60) * 60 + 15)
+        now = base_ts
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch("agent_confluo.server.time.time", return_value=base_ts) as server_clock,
+            mock.patch("agent_confluo.cloud_sync.time.time", return_value=base_ts) as cloud_clock,
+        ):
             root = Path(td)
             cdx_dir = root / "codex" / "sessions" / "2026" / "12"
             cdx_dir.mkdir(parents=True)
@@ -772,11 +777,11 @@ assert.equal((await r.json()).error, "auth_verification_error");
             self.assertEqual(len(turns_con_ids), 1, "All 5 session turn queries must share ONE RO SQLite connection")
             self.assertEqual(ro_connects_in_turns, 0, "get_session_all_turns must not open per-session SQLite connections")
 
-            # Warm 2nd build (even 2 seconds later -> different syncedAt!) hits BOTH slice & turn caches (0 snapshot/turn rebuilds!)
+            server_clock.return_value = cloud_clock.return_value = base_ts + 5.0
+            # Warm 2nd build (even 5 seconds later -> different syncedAt!) hits BOTH slice & turn caches (0 snapshot/turn rebuilds!)
             with (
                 mock.patch("agent_confluo.server.build_live_snapshot", side_effect=AssertionError("warm cloud sync must hit slice cache")),
                 mock.patch("agent_confluo.cloud_sync.get_session_all_turns", side_effect=AssertionError("warm cloud sync must hit turn cache")),
-                mock.patch("agent_confluo.cloud_sync.time.time", return_value=time.time() + 5.0),
             ):
                 meta2, entries2 = build_cloud_entries(ctx, host_label="WarmTest", include_titles=True)
             self.assertGreater(meta2["syncedAt"], meta1["syncedAt"])
