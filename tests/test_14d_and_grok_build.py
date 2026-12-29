@@ -1,3 +1,4 @@
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -25,53 +26,52 @@ class GrokBuildTests(unittest.TestCase):
             claude_root=root / "claude", pi_root=root / "pi", t3_db_paths=[self.t3],
             cursor_vscdb_paths=[self.cursor],
         )
+        self.addCleanup(self.store.close)
         self.now = int(time.time()) - 200
         self.usage = {"inputTokens": 1000, "cachedInputTokens": 650, "cacheCreationTokens": 100,
                       "outputTokens": 120, "reasoningTokens": 150}
-        db = sqlite3.connect(self.t3)
-        db.executescript("""
-            CREATE TABLE orchestration_v2_projection_threads(thread_id PRIMARY KEY,title);
-            CREATE TABLE orchestration_v2_projection_provider_threads(
-                provider_thread_id PRIMARY KEY,thread_id,provider,driver,payload_json);
-            CREATE TABLE orchestration_v2_projection_runs(run_id PRIMARY KEY,thread_id,provider,payload_json);
-            CREATE TABLE orchestration_v2_projection_provider_turns(
-                provider_turn_id PRIMARY KEY,thread_id,provider_thread_id,node_id,started_at,completed_at,payload_json);
-            CREATE TABLE orchestration_v2_projection_nodes(
-                node_id PRIMARY KEY,thread_id,run_id,parent_node_id,kind,started_at,completed_at);
-        """)
-        for driver in ("cursor", "codex", "pi", "antigravity"):
-            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?)", (driver, "Example"))
-            db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
-                       (driver, driver, driver, driver, json.dumps({"nativeThreadRef": {"nativeId": "agent-" + driver},
-                                                                  "nativeMetadata": {"cursorStoreCwd": "/project"}})))
-            db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?)",
-                       (driver, driver, driver, json.dumps({"modelSelection": {"model": "grok-4.7"}})))
-            db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?)",
-                       ("turn-" + driver, driver, driver, driver, self.now, self.now + 120,
-                        json.dumps({"turnTokenUsage": self.usage})))
-            db.execute("INSERT INTO orchestration_v2_projection_nodes VALUES (?,?,?,NULL,'root_turn',?,?)",
-                       (driver, driver, driver, self.now, self.now + 120))
-        for i, (kind, start, end) in enumerate([
-            ("tool_call", 10, 25), ("tool_call", 15, 32), ("reasoning", 35, 45), ("reasoning", 40, 52)
-        ]):
-            db.execute("INSERT INTO orchestration_v2_projection_nodes VALUES (?,'cursor','cursor','cursor',?,?,?)",
-                       (i, kind, self.now + start, self.now + end))
-        db.commit()
-        db.close()
+        with contextlib.closing(sqlite3.connect(self.t3)) as db:
+            db.executescript("""
+                CREATE TABLE orchestration_v2_projection_threads(thread_id PRIMARY KEY,title);
+                CREATE TABLE orchestration_v2_projection_provider_threads(
+                    provider_thread_id PRIMARY KEY,thread_id,provider,driver,payload_json);
+                CREATE TABLE orchestration_v2_projection_runs(run_id PRIMARY KEY,thread_id,provider,payload_json);
+                CREATE TABLE orchestration_v2_projection_provider_turns(
+                    provider_turn_id PRIMARY KEY,thread_id,provider_thread_id,node_id,started_at,completed_at,payload_json);
+                CREATE TABLE orchestration_v2_projection_nodes(
+                    node_id PRIMARY KEY,thread_id,run_id,parent_node_id,kind,started_at,completed_at);
+            """)
+            for driver in ("cursor", "codex", "pi", "antigravity"):
+                db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?)", (driver, "Example"))
+                db.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?)",
+                           (driver, driver, driver, driver, json.dumps({"nativeThreadRef": {"nativeId": "agent-" + driver},
+                                                                      "nativeMetadata": {"cursorStoreCwd": "/project"}})))
+                db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?)",
+                           (driver, driver, driver, json.dumps({"modelSelection": {"model": "grok-4.7"}})))
+                db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?)",
+                           ("turn-" + driver, driver, driver, driver, self.now, self.now + 120,
+                            json.dumps({"turnTokenUsage": self.usage})))
+                db.execute("INSERT INTO orchestration_v2_projection_nodes VALUES (?,?,?,NULL,'root_turn',?,?)",
+                           (driver, driver, driver, self.now, self.now + 120))
+            for i, (kind, start, end) in enumerate([
+                ("tool_call", 10, 25), ("tool_call", 15, 32), ("reasoning", 35, 45), ("reasoning", 40, 52)
+            ]):
+                db.execute("INSERT INTO orchestration_v2_projection_nodes VALUES (?,'cursor','cursor','cursor',?,?,?)",
+                           (i, kind, self.now + start, self.now + end))
+            db.commit()
 
     def make_cursor(self):
-        db = sqlite3.connect(self.cursor)
-        db.execute("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)")
-        for sid in ("agent-cursor", "other"):
-            db.execute("INSERT INTO cursorDiskKV VALUES (?,?)",
-                       ("composerData:" + sid, json.dumps({"createdAt": self.now, "name": "Example"})))
-            for field, usage in [("tokenCount", self.usage), ("usageData", {"outputTokens": 5}),
-                                 ("zero", {"inputTokens": 0, "outputTokens": 0})]:
-                data = {"tokenCount" if field == "zero" else field: usage}
+        with contextlib.closing(sqlite3.connect(self.cursor)) as db:
+            db.execute("CREATE TABLE cursorDiskKV(key TEXT PRIMARY KEY,value BLOB)")
+            for sid in ("agent-cursor", "other"):
                 db.execute("INSERT INTO cursorDiskKV VALUES (?,?)",
-                           (f"bubbleId:{sid}:{sid}-{field}", json.dumps(data).encode()))
-        db.commit()
-        db.close()
+                           ("composerData:" + sid, json.dumps({"createdAt": self.now, "name": "Example"})))
+                for field, usage in [("tokenCount", self.usage), ("usageData", {"outputTokens": 5}),
+                                     ("zero", {"inputTokens": 0, "outputTokens": 0})]:
+                    data = {"tokenCount" if field == "zero" else field: usage}
+                    db.execute("INSERT INTO cursorDiskKV VALUES (?,?)",
+                               (f"bubbleId:{sid}:{sid}-{field}", json.dumps(data).encode()))
+            db.commit()
 
     def test_t3_measured_turn(self):
         result = parse_t3_grok_build_db(self.t3)
@@ -93,15 +93,14 @@ class GrokBuildTests(unittest.TestCase):
         self.assertEqual(self.store.sync()["totalCalls"], 3)
         self.assertEqual(self.store.sync()["parsedFiles"], 0)
         self.assertTrue(self.store.get_source_summary()[0]["Grok Build"])
-        db = sqlite3.connect(self.t3)
-        self.usage["outputTokens"] = 200
-        db.execute("UPDATE orchestration_v2_projection_provider_turns SET payload_json=? WHERE thread_id='cursor'",
-                   (json.dumps({"turnTokenUsage": self.usage}),))
-        db.commit()
-        db.close()
+        with contextlib.closing(sqlite3.connect(self.t3)) as db:
+            self.usage["outputTokens"] = 200
+            db.execute("UPDATE orchestration_v2_projection_provider_turns SET payload_json=? WHERE thread_id='cursor'",
+                       (json.dumps({"turnTokenUsage": self.usage}),))
+            db.commit()
         with patch("agent_confluo.cache.parse_cursor_vscdb", side_effect=AssertionError("unchanged ownership")):
             self.assertEqual(self.store.sync()["totalCalls"], 3)
-        with self.store._connect(readonly=True) as con:
+        with contextlib.closing(self.store._connect(readonly=True)) as con:
             self.assertEqual(tuple(con.execute("SELECT client,total_tokens FROM calls WHERE call_id='turn-cursor'").fetchone()),
                              ("t3", 1200))
         self.t3.unlink()
@@ -112,9 +111,8 @@ class GrokBuildTests(unittest.TestCase):
 
     def test_legacy_db_and_symlinks(self):
         legacy = self.t3.with_name("state.sqlite")
-        db = sqlite3.connect(legacy)
-        db.execute("CREATE TABLE threads (id TEXT)")
-        db.close()
+        with contextlib.closing(sqlite3.connect(legacy)) as db:
+            db.execute("CREATE TABLE threads (id TEXT)")
         self.assertEqual(parse_t3_grok_build_db(legacy).calls, [])
         link = self.t3.with_name("link.sqlite")
         try:
