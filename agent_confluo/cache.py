@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .paths import default_cache_dir
 from .models import HARNESS_REGISTRY, ParsedFileResult
 from .otlp_receiver import load_claude_otel_timings
 from .parsers import (
@@ -63,7 +64,7 @@ from .parsers.common import (
     sqlite_header_change_counter,
     scandir_safe_regular_files,
 )
-from .parsers.cursor_store import sdk_indexes, safe_child
+from .parsers.cursor_store import StoreReader, safe_child, sdk_indexes, sdk_runs, store_agent_id
 from .parsers.grok_build import (
     cursor_ownership, desktop_files, load_grok_otel_timings, parse_cursor_account, parse_cursor_hooks,
     parse_grok_cli, parse_sdk_index, provider_files,
@@ -97,21 +98,6 @@ _ORIG_PARSE_PI_FILE = parse_pi_file
 _DB_WRITE_SEQ_LOCK = threading.Lock()
 _DB_WRITE_SEQ: OrderedDict[str, int] = OrderedDict()
 _DB_WRITE_SEQ_MAX = 64
-
-
-def default_cache_dir() -> Path:
-    env_dir = os.environ.get("AGENT_CONFLUO_CACHE_DIR")
-    if env_dir:
-        return Path(env_dir).expanduser()
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            return Path(local_app) / "agent-confluo" / "cache"
-    else:
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        if xdg and os.path.isabs(xdg):
-            return Path(xdg) / "agent-confluo"
-    return Path.home() / ".cache" / "agent-confluo"
 
 
 def _format_display_path(path: Path) -> str:
@@ -201,6 +187,8 @@ class TelemetryStore:
         self.cursor_account_usage_path = cursor_account_usage_path or self.cache_dir / "cursor_account_usage.json"
         self.cursor_quota_path = self.cache_dir / "cursor_quota_cache.json"
         self._cursor_owners = {}
+        self._sdk_runs = {}
+        self._store_agents = {}
         self._empty_grok_stamps: dict[str, int] = {}
         self._grok_windows: dict[str, list[tuple[str, float, float]]] = {}
         # Keep isolated test stores hermetically sealed from host Skydive DB unless explicitly set
@@ -1004,14 +992,32 @@ class TelemetryStore:
         existing: dict[str, tuple[str, int, int]],
         current_paths: set[str],
         con: sqlite3.Connection | None,
+        reader: StoreReader,
     ) -> list[tuple[Path, ParsedFileResult]]:
         """Index local sources before account backfills, including ownership and timing dependencies."""
         t3_paths, t3_sig = t3_db_paths_signature(self.t3_db_paths)
         cursor_paths, cursor_sig = t3_db_paths_signature(self.cursor_vscdb_paths)
         indexes, index_sig = t3_db_paths_signature(sdk_indexes(self.cursor_sdk_store_roots))
-        stores = [p for index in indexes for p in index.parent.glob("agents/*/store.db")
-                  if safe_child(p, index.parent)]
-        _, store_sig = t3_db_paths_signature(sorted(stores))
+        # Keep only the latest metadata per live file, including WAL changes.
+        sdk, agents, stores = {}, {}, {}
+        try:
+            for index, sig in zip(indexes, index_sig):
+                runs = self._sdk_runs.get(sig)
+                if runs is None:
+                    runs = sdk_runs(index)
+                sdk[sig] = runs
+                stores[index] = {}
+                paths = sorted(p for p in index.parent.glob("agents/*/store.db") if safe_child(p, index.parent))
+                files, signatures = t3_db_paths_signature(paths)
+                for file, store_sig in zip(files, signatures):
+                    sid = self._store_agents.get(store_sig) or store_agent_id(file, reader)
+                    if sid:
+                        agents[store_sig] = sid
+                        stores[index][sid] = (file, store_sig)
+        except sqlite3.Error:
+            current_paths.update(fp for fp in existing if fp.startswith("grok-build:"))
+            return []
+        self._sdk_runs, self._store_agents = sdk, agents
         cli_paths = sorted({path for root in self.grok_cli_roots if not root.is_symlink()
                             for path, _ in scandir_safe_regular_files(
                                 root if root.name == "sessions" else root / "sessions", ("updates.jsonl",))
@@ -1059,9 +1065,25 @@ class TelemetryStore:
                 fp = f"grok-build:{kind}:{path}"
                 current_paths.add(fp)
                 if kind == "t3":
-                    dependencies = (log_sigs[path], index_sig, store_sig)
+                    owners = self._cursor_owners[path][1]
+                    sids = {sid for _, sid, _ in owners if sid}
+                    rids = {rid for _, _, rid in owners if rid}
+                    related, runs, files = [], {}, {}
+                    for index, key in zip(indexes, index_sig):
+                        matches = {rid: run for rid, run in sdk[key].items()
+                                   if rid in rids or run["agent_id"] in sids}
+                        relevant = sids | {run["agent_id"] for run in matches.values()}
+                        selected = {sid: pair for sid, pair in stores[index].items() if sid in relevant}
+                        if matches or selected:
+                            related.append((key, [pair[1] for pair in selected.values()]))
+                            runs.update(matches)
+                            files.update((sid, pair[0]) for sid, pair in selected.items())
+                    dependencies = (log_sigs[path], related)
                 elif kind == "sdk":
-                    dependencies = (store_sig, sorted(excluded_runs), sorted(owned_agents))
+                    runs = sdk[sig]
+                    files = {sid: pair[0] for sid, pair in stores[path].items()}
+                    dependencies = ([pair[1] for pair in stores[path].values()], sorted(excluded_runs.intersection(runs)),
+                                    sorted(owned_agents.intersection(run["agent_id"] for run in runs.values())))
                 elif kind == "hooks":
                     dependencies = (sorted(excluded), desktop_sig)
                 elif kind == "account":
@@ -1083,9 +1105,9 @@ class TelemetryStore:
                             local.setdefault(sid, []).append((start, end))
                     continue
                 if kind == "t3":
-                    result = parse_t3_grok_build_db(path, log_dirs[path], self.cursor_sdk_store_roots)
+                    result = parse_t3_grok_build_db(path, log_dirs[path], sdk_data=(reader, runs, files))
                 elif kind == "sdk":
-                    result = parse_sdk_index(path, excluded_runs, owned_agents)
+                    result = parse_sdk_index(path, excluded_runs, owned_agents, sdk_data=(reader, runs, files))
                 elif kind == "hooks":
                     result = parse_cursor_hooks(path, excluded, self.cursor_log_roots)
                 elif kind == "account":
@@ -1096,7 +1118,7 @@ class TelemetryStore:
                     result = parse_grok_cli(path, timings)
                 else:
                     result = parse_cursor_vscdb(path, excluded)
-                if result.io_error:
+                if result.io_error or reader.io_error:
                     # Keep ownership and its native exclusions together on transient read failures.
                     if kind in ("cursor", "t3", "sdk", "hooks"):
                         current_paths.update(key for key in existing if key.startswith("grok-build:"))
@@ -1463,7 +1485,8 @@ class TelemetryStore:
                         self._bridge_clean_tail.pop(vpath, None)
                     bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size, bst.st_ino))
 
-                grok_results = self._scan_grok_sources(existing, current_paths, con)
+                with StoreReader() as reader:
+                    grok_results = self._scan_grok_sources(existing, current_paths, con, reader)
 
                 removed: list[tuple[str, str]] = []
                 preserved_codex_jsonl: set[str] = set()

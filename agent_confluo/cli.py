@@ -2,26 +2,15 @@
 
 from __future__ import annotations
 
-import argparse
 import os
 from pathlib import Path
 import sys
-import threading
-import webbrowser
 
 from . import __version__
-from .cloud_sync import CloudSyncWorker, load_cloud_config, run_cloud_cli
-from .server import create_server
-from .service import (
-    MANAGED_SERVICE_ENV_KEY,
-    clear_server_pid_file,
-    run_service_cli,
-    write_server_pid_file,
-)
-from .updater import run_update_cli
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser():
+    import argparse
     p = argparse.ArgumentParser(
         prog="agent-confluo",
         description="Agent Confluo — local-first, read-only usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi & T3 Code).",
@@ -74,14 +63,23 @@ def main(argv: list[str] | None = None) -> int:
         from .cursor_account import run_cursor_cli
         return run_cursor_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "service":
+        from .service import run_service_cli
         return run_service_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "cloud":
+        from .cloud_sync import run_cloud_cli
         return run_cloud_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "update":
+        from .updater import run_update_cli
         return run_update_cli(raw_argv[1:])
 
     _set_process_title("agent-confluo")
     args = build_parser().parse_args(raw_argv)
+    import threading
+    import webbrowser
+    from .cloud_sync import CloudSyncWorker, load_cloud_config
+    from .server import create_server
+    from .service import MANAGED_SERVICE_ENV_KEY, clear_server_pid_file, write_server_pid_file
+
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
     themes_dir = Path(args.themes_dir).expanduser() if args.themes_dir else None
     if cache_dir is not None:

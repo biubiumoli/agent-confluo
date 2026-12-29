@@ -145,6 +145,7 @@ _PRICING_RULES: list[tuple[str, ModelRate]] = [
     ("grok-4.3", ModelRate(1.25, 0.20, 1.25, 2.50)),
     ("grok-4.20", ModelRate(1.25, 0.20, 1.25, 2.50)),
     ("grok-4-20", ModelRate(1.25, 0.20, 1.25, 2.50)),
+    ("grok-4.1-fast", ModelRate(0.20, 0.05, 0.20, 0.50)),
     ("grok-4-1-fast", ModelRate(0.20, 0.05, 0.20, 0.50)),
     ("grok-4-fast", ModelRate(0.20, 0.05, 0.20, 0.50)),
     ("grok-code-fast", ModelRate(1.00, 0.20, 1.00, 2.00)),
@@ -263,7 +264,7 @@ def has_specific_model_rate(model_raw: str) -> bool:
 
 
 _GROK_FLAGSHIP = re.compile(r"^(grok-4(?:\.[7653]|[.-]20))(?=$|[-@:])")
-_GROK_FAST_SKU = re.compile(r"^grok-(?:4-1|4|code)-fast(?:$|[-@:])")
+_GROK_FAST_SKU = re.compile(r"^grok-(?:4[.-]1|4|code)-fast(?:$|[-@:])")
 
 
 @lru_cache(maxsize=4096)
@@ -271,7 +272,7 @@ def grok_fast_model(model_raw: str, fast: bool = False) -> str:
     """Return the flagship base ID for Fast mode, never a standalone Fast SKU."""
     model = normalize_model_id(model_raw)
     match = _GROK_FLAGSHIP.match(model)
-    return match[1] if match and (fast or model.endswith("-fast")) else ""
+    return match[1] if match and (fast or re.search(r"[-@:._]fast(?=$|[-@:._])", model[match.end():])) else ""
 
 
 def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:

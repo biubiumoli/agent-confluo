@@ -196,6 +196,121 @@ class GrokBuildTests(unittest.TestCase):
                 cost, _ = compute_cost_and_savings(model, 1000000, 1000000, 0, 1000000, service_tier=tier)
                 self.assertAlmostEqual(cost, expected)
 
+    def test_grok_fast_sku_and_suffixes(self):
+        from agent_confluo.parsers.pi_agent import _parse_native_cost_parts
+        from agent_confluo.pricing import has_explicit_rate, has_specific_model_rate, service_tier_multiplier
+
+        for model in ("grok-4.1-fast", "x-ai/grok-4.1-fast", "grok-4.1-fast-reasoning"):
+            self.assertEqual(lookup_rate(model), ModelRate(.20, .05, .20, .50))
+            self.assertTrue(has_explicit_rate(model) and has_specific_model_rate(model))
+            self.assertEqual(service_tier_multiplier("fast", model), 1)
+            self.assertEqual(service_tier_multiplier("", model), 1)
+            label, sub = format_model_label(model, "Pi")
+            self.assertTrue(label.startswith("Pi · Grok 4.1 Fast"))
+            self.assertNotEqual(sub, "fast")
+            usage = {"cost": {"total": 123, "totalFromProvider": False}}
+            self.assertIsNone(_parse_native_cost_parts(usage, model)[0])
+            usage["cost"]["totalFromProvider"] = True
+            self.assertEqual(_parse_native_cost_parts(usage, model)[0], 123)
+        for suffix in ("fast-20260401", "fast-preview", "fast:latest", "2026-fast"):
+            model = "grok-4.7-" + suffix
+            self.assertEqual(format_model_label(model, "Grok Build"), ("Grok 4.7", "fast"))
+            self.assertEqual(service_tier_multiplier("", model), 2)
+        for suffix in ("fastest", "breakfast", "ultrafast-preview"):
+            self.assertEqual(service_tier_multiplier("", "grok-4.7-" + suffix), 1)
+
+    def test_hook_subprocess_light_imports(self):
+        import sys
+
+        env = dict(os.environ, AGENT_CONFLUO_CACHE_DIR=str(self.store.cache_dir), PYTHONPROFILEIMPORTTIME="1")
+        hook = ["hook", "cursor", "--event", "stop"]
+        setup = ["setup", "cursor-hooks", "--status", "--hooks-file", str(self.t3.parent / "hooks.json")]
+        for args, payload in ((hook, ""), (hook, '{"conversation_id":"sid","output_tokens":42}'), (setup, "")):
+            proc = subprocess.run([sys.executable, "-m", "agent_confluo", *args], input=payload,
+                                  env=env, capture_output=True, text=True, check=True)
+            if args == hook:
+                self.assertEqual(proc.stdout.strip(), "{}")
+            self.assertIn("agent_confluo.cursor_hooks", proc.stderr)
+            for name in ("server", "cloud_sync", "cache", "parsers", "service", "updater"):
+                self.assertNotIn("agent_confluo." + name, proc.stderr)
+            self.assertNotIn("sqlite3", proc.stderr)
+        self.assertEqual(json.loads(self.store.cursor_hook_events_path.read_bytes())["output_tokens"], 42)
+
+    def test_store_reader_checkpoint_reuse(self):
+        from agent_confluo.parsers import cursor_store as cs
+
+        index = self.make_sdk()
+        store = index.parent / "agents/hashed/store.db"
+        ref = json.loads(cs.sdk_runs(index)["cursor"]["latest_checkpoint_ref_json"])["blobId"]
+        with patch.object(cs, "open_third_party_sqlite_ro_with_state",
+                          return_value=contextlib.nullcontext((None, True))):
+            self.assertFalse(cs.read_run_timing(store, ref, "req").ttft)
+        with patch.object(cs, "open_third_party_sqlite_ro_with_state",
+                          wraps=cs.open_third_party_sqlite_ro_with_state) as opened:
+            with cs.StoreReader() as reader:
+                first = cs.read_run_timing(store, ref, "req", reader)
+                self.assertEqual(first.ttft, [.805, 1.031])
+                self.assertEqual(cs.read_run_timing(store, ref, "", reader).ttft, first.ttft)
+            first.ttft.clear()
+            self.assertEqual(cs.read_run_timing(store, ref, "req").ttft, [.805, 1.031])
+            opened.assert_called_once_with(store)
+            for _ in range(2):
+                self.assertFalse(cs.read_run_timing(store, ref, "missing").ttft)
+            self.assertEqual(opened.call_count, 3)
+
+    def test_sdk_store_changes_are_local(self):
+        from agent_confluo import cache
+
+        index = self.make_sdk()
+        other = self.t3.parent / "standalone"
+        shutil.copytree(index.parent, other)
+        other_store = other / "agents/hashed/store.db"
+        with contextlib.closing(sqlite3.connect(other / "index.db")) as db:
+            db.execute("UPDATE runs SET agent_id='standalone',run_id='other'")
+            db.commit()
+        with contextlib.closing(sqlite3.connect(other_store)) as db:
+            db.execute("UPDATE meta SET value=?", (json.dumps({"agentId": "standalone"}),))
+            db.commit()
+        self.store.cursor_sdk_store_roots.append(other)
+        self.assertEqual(self.store.sync()["totalCalls"], 2)
+        with patch.object(cache, "parse_t3_grok_build_db", wraps=cache.parse_t3_grok_build_db) as t3, \
+                patch.object(cache, "parse_sdk_index", wraps=cache.parse_sdk_index) as sdk:
+            with contextlib.closing(sqlite3.connect(other_store)) as db:
+                db.execute("INSERT INTO meta VALUES ('1','changed')")
+                db.commit()
+            self.assertEqual(self.store.sync()["totalCalls"], 2)
+            t3.assert_not_called()
+            self.assertEqual([c.args[0] for c in sdk.call_args_list], [other / "index.db"])
+            sdk.reset_mock()
+            with contextlib.closing(sqlite3.connect(index.parent / "agents/hashed/store.db")) as db:
+                db.execute("INSERT INTO meta VALUES ('1','changed')")
+                db.commit()
+            self.assertEqual(self.store.sync()["totalCalls"], 2)
+            t3.assert_called_once()
+            self.assertEqual([c.args[0] for c in sdk.call_args_list], [index])
+
+    def test_cached_provider_rotations_and_desktop_logs(self):
+        from agent_confluo.parsers import grok_build as gb
+
+        root = self.t3.parent
+        rotated = root / "events.cursor.log.1"
+        active = root / "events.cursor.log"
+        desktop = root / "Cursor Structured Logs.log"
+        lines = self.protocol_lines()
+        rotated.write_text("".join(lines[:3]), encoding="utf-8")
+        active.write_text("".join(lines[3:5]), encoding="utf-8")
+        desktop.write_text(json.dumps(dict(event="agent.turn.outcome", timestamp=self.now,
+                                           conversation_id="sid", ttft_ms=405)), encoding="utf-8")
+        with patch.object(gb, "_lines", wraps=gb._lines) as reads:
+            self.assertEqual(gb._protocol([root], "cursor")["cursor"]["a"]["think"], 1500)
+            self.assertEqual(gb.load_cursor_desktop_ttft_map([root])["sid", self.now]["ttft_sec"], .405)
+            self.assertEqual(reads.call_count, 3)
+            reads.reset_mock()
+            active.write_text("".join(lines[3:]), encoding="utf-8")
+            self.assertEqual(list(gb._protocol([root], "cursor")["cursor"]), ["a", "b"])
+            self.assertTrue(gb.load_cursor_desktop_ttft_map([root]))
+            self.assertEqual([c.args[0] for c in reads.call_args_list], [active])
+
     def test_grok_fast_sources(self):
         from agent_confluo.parsers.grok_build import parse_cursor_hooks, parse_sdk_index
 

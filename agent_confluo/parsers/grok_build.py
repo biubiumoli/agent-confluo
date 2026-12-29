@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from functools import lru_cache
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import sys
 
 from ..models import CallEvent, ParsedFileResult, SessionMeta
 from ..pricing import format_model_label, grok_fast_model
-from .cursor_store import RunTiming, agent_stores, sdk_indexes, sdk_runs, timing_for
+from .cursor_store import RunTiming, StoreReader, agent_stores, sdk_indexes, sdk_runs, timing_for
 from .common import (
     clean_title, is_safe_regular_file, open_third_party_sqlite_ro_with_state,
     parse_ts, safe_int, scandir_safe_regular_files,
@@ -100,17 +101,25 @@ def _finish(result: ParsedFileResult, sessions: dict[str, SessionMeta], complete
 
 
 def parse_t3_grok_build_db(db_path: Path, t3_provider_log_dirs=None, cursor_sdk_store_roots=None,
-                           covered_run_ids=None) -> ParsedFileResult:
+                           covered_run_ids=None, *, sdk_data=None) -> ParsedFileResult:
     roots = [db_path.parent / "logs/provider"] if t3_provider_log_dirs is None else t3_provider_log_dirs
     if cursor_sdk_store_roots is None:
         cursor_sdk_store_roots = [Path.home() / ".cursor/projects"] if db_path.parent == Path.home() / ".t3/userdata" else []
-    runs, stores, logs, completed = {}, {}, {}, {}
-    for index in sdk_indexes(cursor_sdk_store_roots):
-        try:
-            runs.update(sdk_runs(index))
-            stores.update(agent_stores(index))
-        except sqlite3.Error:
-            continue
+    if sdk_data is None:
+        with StoreReader() as reader:
+            runs, stores = {}, {}
+            for index in sdk_indexes(cursor_sdk_store_roots):
+                try:
+                    runs.update(sdk_runs(index))
+                    stores.update(agent_stores(index, reader))
+                except sqlite3.Error:
+                    continue
+            return _parse_t3(db_path, roots, covered_run_ids, reader, runs, stores)
+    return _parse_t3(db_path, roots, covered_run_ids, *sdk_data)
+
+
+def _parse_t3(db_path, roots, covered_run_ids, reader, runs, stores):
+    logs, completed = {}, {}
     result = ParsedFileResult(_PLATFORM, f"grok-build:t3:{db_path}", 0, 0)
     sessions: dict[str, SessionMeta] = {}
     with open_third_party_sqlite_ro_with_state(db_path) as (con, degraded):
@@ -142,7 +151,7 @@ def parse_t3_grok_build_db(db_path: Path, t3_provider_log_dirs=None, cursor_sdk_
                 if thread not in logs:
                     logs[thread] = _protocol(roots, thread)
                 steps = logs[thread].get(rid, {})
-                timing = timing_for(runs[rid], stores) if steps and rid in runs else RunTiming()
+                timing = timing_for(runs[rid], stores, reader) if steps and rid in runs else RunTiming()
                 fast = (_fast_enabled(selection.get("options")) or _fast_enabled(selection)
                         or _fast_enabled(runs.get(rid, {}).get("model_params_json")))
                 calls = list(_step_calls(steps, sid, model, timing, fast=fast))
@@ -175,7 +184,7 @@ def parse_t3_grok_build_db(db_path: Path, t3_provider_log_dirs=None, cursor_sdk_
                     client="t3", source_path=result.file_path, originator="t3",
                     cwd=str(_obj(meta.get("nativeMetadata")).get("cursorStoreCwd") or ""),
                 )
-        except sqlite3.Error as exc:
+        except (OSError, sqlite3.Error) as exc:
             result.io_error = "no such table" not in str(exc) and "no such column" not in str(exc)
             result.calls.clear()
             return result
@@ -225,7 +234,7 @@ def parse_cursor_vscdb(db_path: Path, exclude_session_ids: set[str] | None = Non
     return _finish(result, sessions)
 
 
-def _lines(path, limit=64 << 20):
+def _lines(path, limit=64 << 20, *, strict=False):
     if not is_safe_regular_file(path):
         return
     try:
@@ -244,7 +253,8 @@ def _lines(path, limit=64 << 20):
                     while stream.tell() < end and line and not line.endswith(b"\n"):
                         line = stream.readline(1 << 20)
     except OSError:
-        return
+        if strict:
+            raise
 
 
 def provider_files(roots, thread):
@@ -258,29 +268,47 @@ def provider_files(roots, thread):
                 yield path
 
 
+def _log_records(path, parse):
+    stat = path.stat()
+    return _cached_records(path, stat.st_mtime_ns, stat.st_size, parse)
+
+
+@lru_cache(maxsize=256)
+def _cached_records(path, mtime_ns, size, parse):
+    return tuple(parse(path))
+
+
+def _provider_records(path):
+    for line in _lines(path, strict=True):
+        if b"] NTIVE: " not in line or b'"cursor"' not in line:
+            continue
+        prefix, _, raw = line.partition(b"] NTIVE: ")
+        record = _obj(raw)
+        if record.get("provider") != "cursor":
+            continue
+        payload = _obj(_obj(record.get("event")).get("payload"))
+        rid = payload.get("runId")
+        update = _obj(payload.get("update"))
+        kind = update.get("type")
+        if not isinstance(rid, str) or kind not in (
+            "step-started", "thinking-completed", "tool-requests-listed",
+            "model-call-completed", "step-completed",
+        ):
+            continue
+        ts = parse_ts(prefix[1:].decode("ascii", "ignore"))
+        if not ts:
+            continue
+        # Keep only timing and accounting fields. A step may span rotated files.
+        fields = {key: update[key] for key in ("stepId", "thinkingDurationMs", "stepDurationMs",
+                                               "modelCallId", "usage") if key in update}
+        yield rid, kind, ts, fields
+
+
 def _protocol(roots, thread):
     active = {}
     runs = {}
     for path in provider_files(roots, thread):
-        for line in _lines(path):
-            if b"] NTIVE: " not in line or b'"cursor"' not in line:
-                continue
-            prefix, _, raw = line.partition(b"] NTIVE: ")
-            record = _obj(raw)
-            if record.get("provider") != "cursor":
-                continue
-            payload = _obj(_obj(record.get("event")).get("payload"))
-            rid = payload.get("runId")
-            update = _obj(payload.get("update"))
-            kind = update.get("type")
-            if not isinstance(rid, str) or kind not in (
-                "step-started", "thinking-completed", "tool-requests-listed",
-                "model-call-completed", "step-completed",
-            ):
-                continue
-            ts = parse_ts(prefix[1:].decode("ascii", "ignore"))
-            if not ts:
-                continue
+        for rid, kind, ts, update in _log_records(path, _provider_records):
             if kind == "step-started":
                 active[rid] = {"start": ts, "index": safe_int(update.get("stepId"), -1)}
             step = active.setdefault(rid, {})
@@ -355,15 +383,20 @@ def _active_duration(call, start, end, spans):
     call.duration_sec = active if start and active > 0.35 else None
 
 
-def parse_sdk_index(path, excluded_run_ids=None, excluded_agents=None):
+def parse_sdk_index(path, excluded_run_ids=None, excluded_agents=None, *, sdk_data=None):
+    if sdk_data is None:
+        with StoreReader() as reader:
+            try:
+                sdk_data = reader, sdk_runs(path), agent_stores(path, reader)
+            except sqlite3.Error:
+                return ParsedFileResult(_PLATFORM, f"grok-build:sdk:{path}", 0, 0, io_error=True)
+            return _parse_sdk(path, excluded_run_ids, excluded_agents, *sdk_data)
+    return _parse_sdk(path, excluded_run_ids, excluded_agents, *sdk_data)
+
+
+def _parse_sdk(path, excluded_run_ids, excluded_agents, reader, runs, stores):
     result = ParsedFileResult(_PLATFORM, f"grok-build:sdk:{path}", 0, 0)
     sessions = {}
-    try:
-        runs = sdk_runs(path)
-    except sqlite3.Error:
-        result.io_error = True
-        return result
-    stores = agent_stores(path)
     for rid, run in runs.items():
         sid = run["agent_id"]
         if run["status"] != "FINISHED" or rid in (excluded_run_ids or ()) or sid in (excluded_agents or ()):
@@ -372,7 +405,7 @@ def parse_sdk_index(path, excluded_run_ids=None, excluded_agents=None):
         call = _event(sid, rid, start or end, run["model"] or "grok", "native", _obj(run["usage_json"]),
                       fast=_fast_enabled(run.get("model_params_json")))
         if call:
-            timing = timing_for(run, stores)
+            timing = timing_for(run, stores, reader)
             _active_duration(call, start, end, timing.tools)
             result.calls.append(call)
             sessions[sid] = SessionMeta(_PLATFORM, sid, clean_title(run["name"], fallback=f"Grok Build 会话 {sid[:12]}"),
@@ -388,25 +421,30 @@ def desktop_files(log_roots):
     return [path for _, path in sorted(files, reverse=True)[:24]]
 
 
+def _desktop_records(path):
+    for line in _lines(path, 4 << 20, strict=True):
+        if b"agent.turn.outcome" not in line and b"Received first token" not in line:
+            continue
+        record = _obj(line[line.find(b"{"):])
+        data = record | _obj(record.get("metadata")) | _obj(record.get("data")) | _obj(record.get("properties"))
+        sid = data.get("conversation_id") or data.get("composerId")
+        ts = parse_ts(data.get("timestamp"))
+        if not ts:
+            # Cursor prefixes the JSON with the desktop's local wall clock.
+            try:
+                ts = datetime.fromisoformat(line[:23].decode("ascii")).timestamp()
+            except (ValueError, OSError, OverflowError):
+                continue
+        ms = safe_int(data.get("ttft_ms", data.get("timeToFirstTokenMs")))
+        if isinstance(sid, str) and sid and ts and 10 <= ms <= 120000:
+            yield sid, ts, ms, data.get("request_id") or data.get("requestId")
+
+
 def load_cursor_desktop_ttft_map(log_roots):
     timings = {}
     for path in desktop_files(log_roots):
-        for line in _lines(path, 4 << 20):
-            if b"agent.turn.outcome" not in line and b"Received first token" not in line:
-                continue
-            record = _obj(line[line.find(b"{"):])
-            data = record | _obj(record.get("metadata")) | _obj(record.get("data")) | _obj(record.get("properties"))
-            sid = data.get("conversation_id") or data.get("composerId")
-            ts = parse_ts(data.get("timestamp"))
-            if not ts:
-                # Cursor prefixes the JSON with the desktop's local wall clock.
-                try:
-                    ts = datetime.fromisoformat(line[:23].decode("ascii")).timestamp()
-                except (ValueError, OSError, OverflowError):
-                    continue
-            ms = safe_int(data.get("ttft_ms", data.get("timeToFirstTokenMs")))
-            if isinstance(sid, str) and sid and ts and 10 <= ms <= 120000:
-                timings[(sid, ts)] = {"ttft_sec": ms / 1000, "request_id": data.get("request_id") or data.get("requestId")}
+        for sid, ts, ms, request_id in _log_records(path, _desktop_records):
+            timings[(sid, ts)] = {"ttft_sec": ms / 1000, "request_id": request_id}
     return timings
 
 
@@ -498,16 +536,17 @@ def cursor_ownership(path):
             return None
         try:
             rows = con.execute("""
-                SELECT t.thread_id,p.payload_json,t.payload_json
+                SELECT t.thread_id,p.payload_json,t.payload_json,root.run_id
                 FROM orchestration_v2_projection_provider_threads p
                 CROSS JOIN orchestration_v2_projection_provider_turns t ON t.provider_thread_id=p.provider_thread_id
+                LEFT JOIN orchestration_v2_projection_nodes root ON root.node_id=t.node_id
                 WHERE p.driver='cursor'
             """)
             owners = set()
-            for thread, provider, turn in rows:
+            for thread, provider, turn, run_id in rows:
                 sid = _obj(_obj(provider).get("nativeThreadRef")).get("nativeId")
                 rid = _obj(_obj(turn).get("nativeTurnRef")).get("nativeId")
-                owners.add((str(thread), str(sid or ""), str(rid or "")))
+                owners.add((str(thread), str(sid or ""), str(rid or run_id or "")))
             return owners
         except sqlite3.Error as exc:
             return set() if "no such" in str(exc) else None
@@ -551,7 +590,11 @@ def parse_cursor_hooks(path, excluded_session_ids=None, log_roots=()):
             amounts = [safe_int(row.get(k)) for k in TOKENS]
             if any(amounts) and ("usage" not in group or event == "stop"):
                 group["usage"] = amounts
-    timings = load_cursor_desktop_ttft_map(log_roots)
+    try:
+        timings = load_cursor_desktop_ttft_map(log_roots)
+    except OSError:
+        result.io_error = True
+        return result
     by_sid = {}
     for (sid, ts), data in timings.items():
         by_sid.setdefault(sid, []).append((ts, data["ttft_sec"]))
