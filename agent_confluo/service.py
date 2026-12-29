@@ -1555,7 +1555,39 @@ def _wait_port_released(host: str, port: int, attempts: int = 12) -> bool:
     return _is_loopback_port_free(host, port)
 
 
+def _service_hooks(path: Path, cache_dir: Path | None, *, uninstall: bool) -> int:
+    from . import cursor_hooks
+    from .cache import default_cache_dir
+
+    try:
+        cache = cache_dir.expanduser().absolute() if cache_dir is not None else None
+        ledger = (cache or default_cache_dir()) / "cursor_hook_events.jsonl"
+        cursor_hooks.setup(path, cache, ledger, status=False, uninstall=uninstall)
+    except (OSError, ValueError, RecursionError):
+        action = "uninstalled" if uninstall else "installed"
+        print(f"[Agent Confluo] Warning: Service {action}, but could not update Cursor hooks in {path}.",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
 def install_service(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7890,
+    themes_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    with_cursor_hooks: bool = False,
+    hooks_file: Path | None = None,
+) -> int:
+    rc = _install_service(host=host, port=port, themes_dir=themes_dir, cache_dir=cache_dir)
+    if rc or not with_cursor_hooks:
+        return rc
+    path = hooks_file.expanduser() if hooks_file else Path.home() / ".cursor/hooks.json"
+    return _service_hooks(path, cache_dir, uninstall=False)
+
+
+def _install_service(
     *,
     host: str = "127.0.0.1",
     port: int = 7890,
@@ -1779,7 +1811,22 @@ def install_service(
     return 1
 
 
-def uninstall_service() -> int:
+def uninstall_service(*, remove_cursor_hooks: bool = False, hooks_file: Path | None = None) -> int:
+    from . import cursor_hooks
+
+    rc = _uninstall_service()
+    if rc:
+        return rc
+    path = hooks_file.expanduser() if hooks_file else Path.home() / ".cursor/hooks.json"
+    if cursor_hooks.hooks_state(path) != "not_installed":
+        if remove_cursor_hooks:
+            return _service_hooks(path, None, uninstall=True)
+        print(f"[Agent Confluo] Note: Cursor hooks are still registered in {path}. "
+              "Run 'confluo setup cursor-hooks --uninstall' to remove them.")
+    return 0
+
+
+def _uninstall_service() -> int:
     if sys.platform == "darwin":
         plist = macos_plist_path()
         launcher_dir = macos_launcher_dir()
@@ -2131,7 +2178,12 @@ def build_service_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--cache-dir", default=None, help="Optional directory for the incremental SQLite index & local cache")
     p_ins.add_argument("--themes-dir", default=None, help="Optional custom external themes directory")
 
-    sub.add_parser("uninstall", help="Stop and remove the background service")
+    p_ins.add_argument("--with-cursor-hooks", action="store_true", help="Also install local Cursor telemetry hooks")
+    p_ins.add_argument("--hooks-file", type=Path, help="Optional custom hooks.json path for --with-cursor-hooks")
+
+    p_un = sub.add_parser("uninstall", help="Stop and remove the background service")
+    p_un.add_argument("--remove-cursor-hooks", action="store_true", help="Remove only Confluo-managed Cursor hooks")
+    p_un.add_argument("--hooks-file", type=Path, help="Optional custom hooks.json path for --remove-cursor-hooks / reminder check")
     sub.add_parser("restart", help="Restart the installed background service")
 
     p_st = sub.add_parser("status", help="Show background service status and live health")
@@ -2146,9 +2198,10 @@ def run_service_cli(argv: list[str]) -> int:
         if args.action == "install":
             td = Path(args.themes_dir) if args.themes_dir else None
             cd = Path(args.cache_dir) if args.cache_dir else None
-            return install_service(host=args.host, port=args.port, themes_dir=td, cache_dir=cd)
+            return install_service(host=args.host, port=args.port, themes_dir=td, cache_dir=cd,
+                                   with_cursor_hooks=args.with_cursor_hooks, hooks_file=args.hooks_file)
         if args.action == "uninstall":
-            return uninstall_service()
+            return uninstall_service(remove_cursor_hooks=args.remove_cursor_hooks, hooks_file=args.hooks_file)
         if args.action == "restart":
             return restart_service()
         if args.action == "status":

@@ -135,7 +135,7 @@ def _managed(entry, event):
             and (len(args) == 7 or (len(args) == 9 and args[7] == "--cache-dir")))
 
 
-def setup(path, cache, ledger, status=False, uninstall=False):
+def _read_config(path):
     _check(path)
     exists = path.exists()
     config = json.loads(path.read_bytes()) if exists else {"version": 1, "hooks": {}}
@@ -145,6 +145,37 @@ def setup(path, cache, ledger, status=False, uninstall=False):
     if (not isinstance(config, dict) or not isinstance(config.get("hooks"), dict)
             or type(config["version"]) is not int or config["version"] < 1):
         raise ValueError("invalid hooks")
+    return config
+
+
+def hooks_state(path: Path | None = None) -> str:
+    path = path or Path.home() / ".cursor/hooks.json"
+    try:
+        hooks = _read_config(path)["hooks"]
+        count = sum(isinstance(hooks.get(event), list) and any(_managed(e, event) for e in hooks[event])
+                    for event in EVENTS)
+    except (OSError, ValueError, RecursionError):
+        return "not_installed"
+    return "installed" if count == len(EVENTS) else "partial" if count else "not_installed"
+
+
+def desktop_detected(roots: list[Path] | None = None) -> bool:
+    if roots is None:
+        home = Path.home()
+        roots = [home / ".grok/agent-host-daemon"]
+        if sys.platform == "darwin":
+            roots.extend([Path("/Applications/Cursor.app"), home / "Library/Application Support/Cursor"])
+        elif sys.platform == "win32":
+            roots.extend([Path(os.getenv("APPDATA") or home / "AppData/Roaming") / "Cursor",
+                          Path(os.getenv("LOCALAPPDATA") or home / "AppData/Local") / "Programs/cursor"])
+        else:
+            roots.append(home / ".config/Cursor")
+    return any(not root.is_symlink() and root.is_dir() for root in roots)
+
+
+def setup(path, cache, ledger, status=False, uninstall=False):
+    config = _read_config(path)
+    exists = path.exists()
     hooks = config["hooks"]
     changed = False
     registered = []

@@ -1173,9 +1173,9 @@ def _build_quotas(
                         cycle_start_ts=q_start,
                     )
 
-    from .cursor_account import quota_column
+    from .cursor_account import select_freshest_cursor_quota
     if hasattr(store, "cursor_quota_path"):
-        cursor = quota_column(store.cursor_quota_path, now_ts)
+        cursor = select_freshest_cursor_quota(store.cursor_quota_path, getattr(store, "t3_cursor_cache_paths", []), now_ts)
         if cursor:
             cols.append(cursor)
             latest_sync_ts = max(latest_sync_ts, cursor.synced_ts)
@@ -3684,6 +3684,13 @@ def _build_live_snapshot_attempt(
         tv_db_sig = ext_sig_fn() if callable(ext_sig_fn) else None
 
         installed, sources = store.get_source_summary(con=con)
+        # Hooks can change independently of telemetry revisions. Probe on each fresh snapshot.
+        from . import cursor_account, cursor_hooks
+        for source in sources:
+            if source["id"] == "Grok Build":
+                source.update(hooksState=cursor_hooks.hooks_state(store.cursor_hooks_file),
+                              desktopDetected=cursor_hooks.desktop_detected(store.cursor_desktop_roots),
+                              accountConfigured=cursor_account.configured())
 
         prev_factory = con.row_factory
         con.row_factory = None

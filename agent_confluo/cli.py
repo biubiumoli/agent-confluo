@@ -27,8 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Agent Confluo — local-first, read-only usage & log analytics dashboard for Agent platforms (Antigravity, Claude Code, Codex, Pi & T3 Code).",
         epilog=(
             "Optional background auto-start service (off by default):\n"
-            "  confluo service install [--port 7890] [--host 127.0.0.1] [--cache-dir DIR] [--themes-dir DIR]\n"
-            "  confluo service status | restart | uninstall\n\n"
+            "  confluo service install [--port 7890] [--host 127.0.0.1] [--cache-dir DIR] [--themes-dir DIR] [--with-cursor-hooks]\n"
+            "  confluo service status | restart | uninstall [--remove-cursor-hooks]\n\n"
             "Opt-in update checker & CLI upgrader (zero background checks by default):\n"
             "  confluo update [--check] [--force] [--no-restart]\n\n"
             "Optional Cursor telemetry:\n  confluo setup cursor-hooks [--status | --uninstall]\n"

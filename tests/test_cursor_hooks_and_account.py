@@ -271,3 +271,216 @@ const fetch = async () => ({ok:true, json:async () => res});
 })().catch(e => {console.error(e); process.exit(1);});
 """
         subprocess.run(["node", "-e", js], check=True)
+
+    def test_read_only_cursor_detection(self):
+        path = self.root / "absent/hooks.json"
+        self.assertEqual(hooks.hooks_state(path), "not_installed")
+        self.assertFalse(path.parent.exists())
+        self.assertFalse(hooks.desktop_detected([path.parent]))
+        path.parent.mkdir()
+        self.assertTrue(hooks.desktop_detected([path.parent]))
+        path.write_text("bad json")
+        self.assertEqual(hooks.hooks_state(path), "not_installed")
+        self.assertEqual(path.read_text(), "bad json")
+        path.unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.setup(path, None, self.ledger)
+        self.assertEqual(hooks.hooks_state(path), "installed")
+        data = json.loads(path.read_bytes())
+        del data["hooks"]["stop"]
+        path.write_text(json.dumps(data))
+        before = path.stat().st_mtime_ns
+        self.assertEqual(hooks.hooks_state(path), "partial")
+        self.assertEqual(path.stat().st_mtime_ns, before)
+
+    def test_cursor_detection_rejects_links(self):
+        target = self.root / "hooks.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            hooks.setup(target, None, self.ledger)
+        link = self.root / "hook-link"
+        desktop = self.root / "desktop-link"
+        try:
+            link.symlink_to(target)
+            desktop.symlink_to(self.cache, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink not available")
+        self.assertEqual(hooks.hooks_state(link), "not_installed")
+        self.assertFalse(hooks.desktop_detected([desktop]))
+
+    def test_cursor_source_rescan(self):
+        path = self.store.cursor_hooks_file
+        self.assertEqual(path, self.cache / "cursor_hooks.json")
+        self.assertEqual(self.store.cursor_desktop_roots, [])
+        ctx = ConfluoContext(store=self.store, demo=False)
+
+        def source():
+            ctx.refresh_logs()
+            snap = json.loads(ctx.get_snapshot_bytes(rng="7d", pf="all", client="all", mod=None, skip_sync=True))
+            for item in snap["sources"]:
+                if item["id"] != "Grok Build":
+                    self.assertFalse({"hooksState", "desktopDetected", "accountConfigured"}.intersection(item))
+            return next(item for item in snap["sources"] if item["id"] == "Grok Build")
+
+        initial = source()
+        self.assertFalse(initial["desktopDetected"] or initial["accountConfigured"] or path.exists())
+        self.assertEqual(initial["hooksState"], "not_installed")
+        self.store.cursor_desktop_roots = [self.root]
+        os.environ["CURSOR_API_KEY"] = "private-test-key"
+        args = ["setup", "cursor-hooks", "--hooks-file", str(path)]
+        self.cli(args)
+        installed = source()
+        self.assertTrue(installed["desktopDetected"] and installed["accountConfigured"])
+        self.assertNotIn("private-test-key", json.dumps(installed))
+        self.assertEqual(installed["hooksState"], "installed")
+        self.cli(args + ["--uninstall"])
+        self.assertEqual(source()["hooksState"], "not_installed")
+
+    def test_cursor_service_opt_in(self):
+        path = self.root / "hooks.json"
+        path.write_text('{"version":1,"hooks":{"stop":[{"command":"user"}]}}')
+        custom = ["--hooks-file", str(path)]
+        with patch("agent_confluo.service._install_service", return_value=0) as install:
+            with patch.object(hooks, "_read_config", side_effect=AssertionError("unexpected hooks access")):
+                self.cli(["service", "install"])
+            args = ["service", "install", "--with-cursor-hooks", *custom]
+            install.return_value = 1
+            self.cli(args, rc=1)
+            self.assertEqual(hooks.hooks_state(path), "not_installed")
+            install.return_value = 0
+            self.cli(args)
+            self.assertEqual(hooks.hooks_state(path), "installed")
+            commands = json.loads(path.read_bytes())["hooks"]["stop"]
+            self.assertEqual(commands[-1]["command"], hooks._command("stop", self.cache.absolute()))
+            with patch.object(hooks, "setup", side_effect=OSError):
+                self.assertIn("Warning", self.cli(args, rc=1))
+        with patch("agent_confluo.service._uninstall_service", return_value=0):
+            args = ["service", "uninstall", *custom]
+            before = path.read_bytes()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(args), 0)
+                self.assertIn("confluo setup cursor-hooks --uninstall", out.getvalue())
+                self.assertEqual(before, path.read_bytes())
+                self.assertEqual(main(args + ["--remove-cursor-hooks"]), 0)
+            self.assertEqual(json.loads(path.read_bytes())["hooks"], {"stop": [{"command": "user"}]})
+
+    @unittest.skipUnless(shutil.which("node"), "Node required")
+    def test_cursor_sources_modal(self):
+        html = (Path(__file__).resolve().parents[1] / "agent_confluo/web/index.html").read_text(encoding="utf-8")
+        js = html[html.index("function openSourcesModal()"):html.index("const _archCache")] + """
+const assert = require('node:assert/strict');
+const h = {id:'Grok Build', desktopDetected:true};
+const ST = {serverConnected:true, serverMode:'live', installed:{}, snap:{sources:[h]}};
+const noop=()=>{}, hideAllFixedTips=noop, closeActiveModal=noop, _activateModalFocus=noop, setTimeout=noop;
+const box = {classList:{remove:noop,contains:()=>false},querySelectorAll:()=>[]};
+const btn={}, document={getElementById:id=>id==='cursor-hooks-copy'?btn:box};
+let en, copied;
+const L=(zh,eng)=>en?eng:zh, escHtml=String, trDyn=String;
+const navigator={clipboard:{writeText:async s=>{copied=s}}};
+function render(state,cloud=false,configured=false,desktop=true) {
+  Object.assign(h,{hooksState:state,accountConfigured:configured,desktopDetected:desktop});
+  ST.isCloud=cloud;
+  openSourcesModal();
+  return box.innerHTML;
+}
+(async()=>{
+ for (en of [false,true]) {
+  for(const cloud of [false,true]) {
+    const installed=render('installed',cloud);
+    assert.ok(installed.includes(L('Hooks 已安装','Hooks installed')));
+    assert.ok(!installed.includes('cursor-hooks'));
+  }
+  assert.ok(render('partial').includes(L('Hooks 配置不完整','hooks incomplete')));
+  const guide=render('not_installed');
+  assert.ok(guide.includes(L('纯桌面端对话不落盘 Token','do not persist tokens without hooks')));
+  assert.ok(guide.includes('CURSOR_API_KEY=... confluo cursor sync'));
+  await btn.onclick();
+  assert.equal(copied,'confluo setup cursor-hooks');
+  assert.equal(btn.textContent,L('✓ 已复制','✓ Copied'));
+  assert.ok(!render('partial',false,true).includes('CURSOR_API_KEY'));
+  assert.ok(!render('not_installed',false,false,false).includes('cursor-hooks'));
+  assert.ok(!render('partial',true).includes('cursor-hooks'));
+  assert.ok(!render('not_installed',true).includes('CURSOR_API_KEY'));
+ }
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+        subprocess.run(["node", "-e", js], check=True)
+
+    def write_t3_quota(self, path, checked, windows=None):
+        if windows is None:
+            windows = [
+                {"id": "apiPercentUsed", "usedPercent": 0},
+                {"id": "autoPercentUsed", "usedPercent": .8833},
+                {"id": "totalPercentUsed", "usedPercent": .8508, "resetsAt": self.now + 11 * 86400},
+            ]
+        path.write_text(json.dumps({
+            "auth": {"private": 'sensitive } " text', "usageLimits": {"checkedAt": checked + 1,
+                     "windows": [{"usedPercent": 100}]}},
+            "usageLimits": {"checkedAt": checked, "windows": windows},
+            "displayName": "Cursor",
+        }), encoding="utf-8")
+
+    def test_passive_t3_quota(self):
+        path = self.root / "cursor.json"
+        self.write_t3_quota(path, self.now)
+        before = path.stat().st_mtime_ns
+        with patch.object(account.json, "loads", wraps=json.loads) as loads:
+            col = account.t3_cursor_quota_column([path], self.now)
+            self.assertNotIn("sensitive", str(loads.call_args_list))
+        self.assertEqual(path.stat().st_mtime_ns, before)
+        self.assertEqual((col.w7d.rem, col.w7d.est, col.w7d.reset), (99, 99, "11d 00h"))
+        self.assertTrue(col.live_local and col.can_sync)
+        self.assertIn("Cursor Models 99% / Other Models 100%", col.source)
+        self.assertNotIn("sensitive", str(col.to_dict()))
+        other = self.root / "other.json"
+        windows = [{"usedPercent": 35}, {"id": "totalPercentUsed", "usedPercent": True},
+                   {"id": "autoPercentUsed", "usedPercent": 20}]
+        self.write_t3_quota(other, self.now + 1, windows)
+        self.assertEqual(account.t3_cursor_quota_column([other, path], self.now).w7d.rem, 80)
+        self.write_t3_quota(other, self.now + 1, windows[:-1])
+        self.assertEqual(account.t3_cursor_quota_column([path, other], self.now).w7d.rem, 65)
+        self.write_t3_quota(other, self.now + 1, [{"usedPercent": x} for x in (-1, 101, "50", True, None)])
+        self.assertIsNone(account.t3_cursor_quota_column([other], self.now))
+        path.write_bytes(path.read_bytes() + b" " * (2 << 20))
+        self.assertIsNone(account.t3_cursor_quota_column([path], self.now))
+
+    def test_passive_t3_rejects_link(self):
+        path = self.root / "cursor.json"
+        self.write_t3_quota(path, self.now)
+        link = self.root / "link.json"
+        try:
+            link.symlink_to(path)
+        except OSError:
+            self.skipTest("symlink not available")
+        self.assertIsNone(account.t3_cursor_quota_column([link], self.now))
+
+    def test_freshest_cursor_quota(self):
+        local = self.root / "cursor.json"
+        api = self.store.cursor_quota_path
+        self.write_t3_quota(local, self.now)
+        self.assertTrue(account.select_freshest_cursor_quota(api, [local], self.now).live_local)
+        api.write_text(json.dumps({"synced_ts": self.now + 1, "rem": 40}))
+        self.assertEqual(account.select_freshest_cursor_quota(api, [local], self.now).w7d.rem, 40)
+        self.write_t3_quota(local, self.now + 2)
+        self.assertEqual(account.select_freshest_cursor_quota(api, [local], self.now).w7d.rem, 99)
+
+    def test_t3_quota_refreshes_aux_revision(self):
+        self.assertEqual(self.store.t3_cursor_cache_paths, [])
+        base = self.root / "custom"
+        path = base / "caches/cursor.json"
+        path.parent.mkdir(parents=True)
+        store = TelemetryStore(cache_dir=self.root / "index", codex_root=self.root / "codex",
+                               agy_root=self.root / "agy", claude_root=self.root / "claude",
+                               pi_root=self.root / "pi", skydive_root=self.root / "sky",
+                               t3_db_paths=[base / "userdata/statev2.sqlite", base / "userdata/state.sqlite"])
+        self.addCleanup(store.close)
+        self.assertEqual(store.t3_cursor_cache_paths, [path])
+        self.write_t3_quota(path, self.now)
+        store.sync()
+        rev, sig = store.aux_revision, store._aux_metadata_signature()
+        self.write_t3_quota(path, self.now + 1, [{"usedPercent": 27}])
+        self.assertNotEqual(sig, store._aux_metadata_signature())
+        store.sync()
+        self.assertGreater(store.aux_revision, rev)
+        col, = build_live_snapshot(store)["quotas"]
+        self.assertEqual((col["id"], col["liveLocal"], col["w7d"]["rem"]), ("cursor-main", True, 73))

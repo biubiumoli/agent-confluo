@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import time
 
 from .cursor_hooks import atomic_write, safe_id
@@ -169,6 +170,75 @@ def quota_column(path, now):
                            can_sync=True, synced_ts=ts)
     except (KeyError, ValueError, OverflowError):
         return None
+
+
+def _t3_limits(path: Path) -> dict:
+    """Decode only the root usageLimits object, never sibling values or nested lookalikes."""
+    limit = 2 << 20
+    if not is_safe_regular_file(path) or path.parent.is_symlink() or path.stat().st_size > limit:
+        return {}
+    with path.open("rb") as stream:
+        buf = stream.read(limit + 1)
+    if len(buf) > limit:
+        return {}
+    depth = 0
+    start = None
+    # Skip quoted strings (including escaped quotes) while tracking object boundaries.
+    for token in re.finditer(rb'"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\]]', buf):
+        pos = token.start()
+        if buf[pos] == 34:
+            if depth == 1 and buf.startswith(b'"usageLimits"', pos):
+                match = re.compile(rb'\s*:\s*(?=\{)').match(buf, token.end())
+                if match:
+                    start = match.end()
+        elif buf[pos] in b"{[":
+            depth += 1
+        else:
+            depth -= 1
+            if start is not None and depth == 1:
+                return json.loads(buf[start:token.end()])
+    return {}
+
+
+def t3_cursor_quota_column(paths: list[Path], now: float) -> QuotaColumn | None:
+    latest = None
+    for path in paths:
+        try:
+            limits = _t3_limits(path)
+            checked = parse_ts(limits.get("checkedAt"))
+            if not checked or (latest and checked <= latest.synced_ts):
+                continue
+            windows = limits.get("windows")
+            if not isinstance(windows, list):
+                continue
+            valid = {}
+            for win in windows:
+                if not isinstance(win, dict):
+                    continue
+                used = win.get("usedPercent")
+                if type(used) in (int, float) and 0 <= used <= 100:
+                    valid.setdefault(win.get("id"), (round(100.0 - used), win))
+            if not valid:
+                continue
+            rem, primary = valid.get("totalPercentUsed") or valid.get("autoPercentUsed") or next(iter(valid.values()))
+            reset = parse_ts(primary.get("resetsAt"))
+            source = "本地 T3 缓存 (~/.t3/caches/cursor.json)"
+            if "autoPercentUsed" in valid and "apiPercentUsed" in valid:
+                source += f" · Cursor Models {valid['autoPercentUsed'][0]}% / Other Models {valid['apiPercentUsed'][0]}%"
+            latest = QuotaColumn(
+                "cursor-main", "Grok Build", "Grok Build", "Cursor", source + "（零网络请求）",
+                w7d=QuotaWindow(rem, rem, format_reset_countdown(reset, rem, now_ts=now), reset),
+                can_sync=True, live_local=True, synced_ts=checked,
+            )
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    return latest
+
+
+def select_freshest_cursor_quota(api_path: Path, t3_cache_paths: list[Path], now: float) -> QuotaColumn | None:
+    api = quota_column(api_path, now)
+    local = t3_cursor_quota_column(t3_cache_paths, now)
+    return local if local and (not api or local.synced_ts > api.synced_ts) else api
 
 
 def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900):

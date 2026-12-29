@@ -142,6 +142,9 @@ class TelemetryStore:
         cursor_sdk_store_roots: list[Path] | None = None,
         grok_cli_roots: list[Path] | None = None,
         cursor_log_roots: list[Path] | None = None,
+        t3_cursor_cache_paths: list[Path] | None = None,
+        cursor_hooks_file: Path | None = None,
+        cursor_desktop_roots: list[Path] | None = None,
         cursor_hook_events_path: Path | None = None,
         cursor_account_usage_path: Path | None = None,
         skydive_root: Path | None = None,
@@ -166,6 +169,12 @@ class TelemetryStore:
         self.claude_root = claude_root
         self.pi_root = pi_root
         self.t3_db_paths = t3_db_paths
+        if t3_cursor_cache_paths is None:
+            candidates = t3_db_paths if t3_db_paths is not None else candidate_t3_db_paths()
+            t3_cursor_cache_paths = list(dict.fromkeys(
+                p.parent.parent / "caches/cursor.json" for p in candidates if p.parent.name == "userdata"
+            ))
+        self.t3_cursor_cache_paths = t3_cursor_cache_paths
         if cursor_vscdb_paths is None:
             cursor_vscdb_paths = default_cursor_vscdb_paths() if t3_db_paths is None and codex_root is None else []
         self.cursor_vscdb_paths = cursor_vscdb_paths
@@ -180,8 +189,13 @@ class TelemetryStore:
                     grok_cli_roots.append(Path(os.environ["GROK_HOME"]).expanduser())
             if cursor_log_roots is None:
                 cursor_log_roots = [default_cursor_vscdb_paths()[0].parents[2] / "logs"]
+        else:
+            cursor_hooks_file = cursor_hooks_file or self.cache_dir / "cursor_hooks.json"
+            cursor_desktop_roots = cursor_desktop_roots or []
         self.cursor_sdk_store_roots = cursor_sdk_store_roots or []
         self.grok_cli_roots = grok_cli_roots or []
+        self.cursor_hooks_file = cursor_hooks_file or Path.home() / ".cursor/hooks.json"
+        self.cursor_desktop_roots = cursor_desktop_roots
         self.cursor_log_roots = cursor_log_roots or []
         self.cursor_hook_events_path = cursor_hook_events_path or self.cache_dir / "cursor_hook_events.jsonl"
         self.cursor_account_usage_path = cursor_account_usage_path or self.cache_dir / "cursor_account_usage.json"
@@ -470,6 +484,7 @@ class TelemetryStore:
             cdx_root / "state_5.sqlite-wal",
         ]
         t3_list = list(self.t3_db_paths) if self.t3_db_paths is not None else candidate_t3_db_paths()
+        candidates.extend(p for p in self.t3_cursor_cache_paths if is_safe_regular_file(p) and not p.parent.is_symlink())
         for tp in t3_list:
             candidates.append(tp)
             candidates.append(tp.with_name(f"{tp.name}-wal"))

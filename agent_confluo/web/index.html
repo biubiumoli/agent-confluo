@@ -2895,6 +2895,7 @@ function trDyn(val) {
   if (_DEMO_TITLES_EN[s]) return _DEMO_TITLES_EN[s];
   let m;
   if (s.includes(' · ') && /^(Cursor|AGY|Codex) /.test(s) && (s.includes('仍显示旧缓存') || s.includes('未找到'))) return s.split(' · ').map(trDyn).join(' · ');
+  if (s.startsWith('本地 T3 缓存 (')) return s.replace('本地 T3 缓存', 'Local T3 cache').replace('（零网络请求）', ' (no network requests)');
   if (s === '认证失败，仍显示旧缓存') return 'Authentication failed, showing cached data';
   if ((m = s.match(/^(Cursor|AGY|Codex) (.+仍显示旧缓存|未找到 .+ CLI)$/)) && !s.includes('已同步；')) return `${m[1]}: ${trDyn(m[2])}`;
   if ((m = s.match(/^(Codex|AGY) 已同步；(AGY|Codex) (.+)$/))) return `${m[1]} synced; ${m[2]}: ${trDyn(m[3])}`;
@@ -8693,17 +8694,33 @@ function openSourcesModal() {
     <div class="mt-2.5 space-y-1.5">
       ${srcList.map(h => {
         const on = ST.installed[h.id];
+        const grok = h.id === 'Grok Build';
+        const installed = grok && h.hooksState === 'installed';
+        const guide = grok && isLive && !ST.isCloud && h.desktopDetected && !installed;
+        const partial = h.hooksState === 'partial';
+        const noUsage = grok && !on && (h.desktopDetected || installed);
         return `<div class="well px-2.5 py-2 flex items-center justify-between gap-2">
           <div class="min-w-0">
             <div class="flex items-center gap-1.5">
               <i class="w-2 h-2 rounded-full" style="background:${on ? `var(--${h.colKey})` : 'var(--ink3)'};opacity:${on?1:0.35}"></i>
               <span class="l4 font-semibold">${escHtml(h.id)}</span>
-              <span class="p-lbl">${on ? L('已自动接入', 'Detected') : L('本机未检测到', 'Not detected')}</span>
+              ${installed ? `<span class="p-lbl px-2 py-0.5 rounded" style="background:var(--pill-bg);color:var(--g-tx)">${L('Hooks 已安装', 'Hooks installed')}</span>` : ''}
+              <span class="p-lbl">${noUsage ? L('暂无用量', 'No usage yet') : on ? L('已自动接入', 'Detected') : L('本机未检测到', 'Not detected')}</span>
             </div>
             <div class="p-lbl truncate mt-0.5">${escHtml(h.path)} · ${escHtml(trDyn(h.status))}</div>
+            ${guide ? `<div class="mt-2 pt-2 text-xs" style="border-top:1px solid var(--edge);color:var(--ink2);overflow-wrap:anywhere">
+              <div style="color:var(--w-tx)">${L('检测到 Cursor / Grok Build 桌面端', 'Cursor / Grok Build Desktop detected')}${partial
+                ? L('（Hooks 配置不完整）', ' (hooks incomplete)')
+                : L('，未装本地 Hook 时纯桌面端对话不落盘 Token', ' — local desktop chats do not persist tokens without hooks')}</div>
+              <div class="flex flex-wrap items-center gap-2 mt-1">
+                <code>confluo setup cursor-hooks</code>
+                <button id="cursor-hooks-copy" type="button" class="pill-b" style="background:var(--pill-bg);border:1px solid var(--edge)">${L('复制命令','Copy')}</button>
+              </div>
+              ${!h.accountConfigured ? `<div class="p-lbl mt-1">${L('可选：同步历史账单和账期额度', 'Optional: sync billing history and cycle quota')} <code>CURSOR_API_KEY=... confluo cursor sync</code></div>` : ''}
+            </div>` : ''}
           </div>
           ${isLive
-            ? `<span class="p-lbl px-2 py-0.5 rounded shrink-0" style="background:var(--pill-bg);color:${on?`var(--${h.txKey})`:'var(--ink3)'}">${on ? L('已就绪', 'Ready') : L('未安装', 'Not found')}</span>`
+            ? `<span class="p-lbl px-2 py-0.5 rounded shrink-0" style="background:var(--pill-bg);color:${on?`var(--${h.txKey})`:'var(--ink3)'}">${noUsage ? L('等待数据', 'Waiting for data') : on ? L('已就绪', 'Ready') : L('未安装', 'Not found')}</span>`
             : `<button data-mtog="${escHtml(h.id)}" class="pill-b ${on?'active':''}" style="border:1px solid var(--edge);">${on ? L('模拟未装', 'Hide') : L('模拟接入', 'Enable')}</button>`}
         </div>`;
       }).join('')}
@@ -8723,6 +8740,25 @@ function openSourcesModal() {
     </div>`;
   _activateModalFocus(isNewModal);
   document.getElementById('close-modal').onclick = closeActiveModal;
+  const copyBtn = document.getElementById('cursor-hooks-copy');
+  if (copyBtn) copyBtn.onclick = async () => {
+    const command = 'confluo setup cursor-hooks';
+    try {
+      await navigator.clipboard.writeText(command);
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = command;
+      ta.style.cssText = 'position:fixed;opacity:0';
+      box.appendChild(ta);
+      ta.select();
+      try {
+        if (!document.execCommand('copy')) return;
+      } catch (_) { return; }
+      finally { ta.remove(); }
+    }
+    copyBtn.textContent = L('✓ 已复制', '✓ Copied');
+    setTimeout(() => { copyBtn.textContent = L('复制命令', 'Copy'); }, 1800);
+  };
   const rescanBtn = document.getElementById('modal-rescan');
   if (rescanBtn) {
     rescanBtn.onclick = async () => {
@@ -10647,7 +10683,7 @@ function render(opts = {}) {
               ? (() => { const d = new Date(Number(q.syncedTs) * 1000); return `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; })()
               : '';
             const cursorCycle = q.id === 'cursor-main';
-            const modeTag = cursorCycle && !q.isEst ? L('官方 API','Official API') : q.sourceKind === 'app_server'
+            const modeTag = cursorCycle && !q.liveLocal && !q.isEst ? L('官方 API','Official API') : q.sourceKind === 'app_server'
               ? L('官方 CLI','Official CLI')
               : q.liveLocal
               ? (isExpired ? L('旧周期快照','Expired local') : isStale ? L('本地旧快照','Stale local') : L('本地实测','Local disk'))
