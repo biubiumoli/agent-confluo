@@ -310,7 +310,7 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
     ttft = row["ttft_sec"]
     has_native = bool(row["has_native_timing"])
 
-    if out <= 0 or dur is None or dur <= 0.35:
+    if out <= 0 or dur is None or (dur <= 0.35 and not (row.get("platform") == "Grok Build" and dur > 0)):
         res = (0, 0, 0.0, None, 0.0)
         row["_tps"] = res
         return res
@@ -330,7 +330,7 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
             dec_f = float(dec_col)
             if dec_f > 0.0 and (out / dec_f) <= 800.0:
                 raw_dec = dec_f
-        elif ttft is not None and dur_f > float(ttft) + 0.15:
+        elif row.get("platform") != "Grok Build" and ttft is not None and dur_f > float(ttft) + 0.15:
             cand_dec = dur_f - float(ttft)
             if (out / cand_dec) <= 1500.0:
                 raw_dec = cand_dec
@@ -1173,6 +1173,12 @@ def _build_quotas(
                         cycle_start_ts=q_start,
                     )
 
+    from .cursor_account import quota_column
+    if hasattr(store, "cursor_quota_path"):
+        cursor = quota_column(store.cursor_quota_path, now_ts)
+        if cursor:
+            cols.append(cursor)
+            latest_sync_ts = max(latest_sync_ts, cursor.synced_ts)
     cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
     out = []
     for c in cols:
@@ -1647,7 +1653,7 @@ def _build_turn_list(
             p_s = round(min(d_meas, max(0.0, float(t_ttft))), 2) if t_ttft is not None else 0.0
             rem_s = max(0.0, d_meas - p_s)
             raw_think_s = r.get("thinking_sec")
-            if has_native_row and t_ttft is not None and raw_think_s is not None:
+            if has_native_row and raw_think_s is not None:
                 r_s = round(min(rem_s, max(0.0, float(raw_think_s))), 2)
                 d_s = round(max(0.0, rem_s - r_s), 2)
                 r_native = True
@@ -1812,7 +1818,7 @@ def _build_turn_list_t(
             p_s = round(min(d_meas, max(0.0, float(t_ttft))), 2) if t_ttft is not None else 0.0
             rem_s = max(0.0, d_meas - p_s)
             raw_think_s = r[_I_THINK]
-            if has_native_row and t_ttft is not None and raw_think_s is not None:
+            if has_native_row and raw_think_s is not None:
                 r_s = round(min(rem_s, max(0.0, float(raw_think_s))), 2)
                 d_s = round(max(0.0, rem_s - r_s), 2)
                 r_native = True
@@ -2100,7 +2106,7 @@ def _enrich_call_tuples(
     for r in raw_rows:
         out = r[9]
         dur = r[15]
-        if out <= 0 or dur is None or dur <= 0.35:
+        if out <= 0 or dur is None or (dur <= 0.35 and not (r[0] == "Grok Build" and dur > 0)):
             vis_out = 0
             tot_out = 0
             dur_f = 0.0
@@ -2128,7 +2134,7 @@ def _enrich_call_tuples(
                             raw_dec = dec_f
                     else:
                         ttft = r[16]
-                        if ttft is not None and dur_f > float(ttft) + 0.15:
+                        if r[_I_PF] != "Grok Build" and ttft is not None and dur_f > float(ttft) + 0.15:
                             cand_dec = dur_f - float(ttft)
                             if (out / cand_dec) <= 1500.0:
                                 raw_dec = cand_dec

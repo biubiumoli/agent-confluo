@@ -35,7 +35,10 @@ from .codex import (
     select_freshest_codex_rate_limits,
     sync_codex_quota,
 )
-from .grok_build import default_cursor_vscdb_paths, parse_cursor_vscdb, parse_t3_grok_build_db
+from .grok_build import (
+    default_cursor_vscdb_paths, load_cursor_desktop_ttft_map, load_grok_otel_timings,
+    parse_cursor_vscdb, parse_grok_cli, parse_sdk_index, parse_t3_grok_build_db,
+)
 from .pi_agent import (
     default_omp_sessions_dir,
     default_pi_root,
@@ -60,6 +63,10 @@ from .t3_code import T3LoadResult, default_t3_db_paths, load_t3_session_map, loa
 
 __all__ = [
     "default_cursor_vscdb_paths",
+    "load_cursor_desktop_ttft_map",
+    "load_grok_otel_timings",
+    "parse_grok_cli",
+    "parse_sdk_index",
     "parse_cursor_vscdb",
     "parse_t3_grok_build_db",
     "agy_file_stat_sig",

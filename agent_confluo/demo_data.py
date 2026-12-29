@@ -116,13 +116,13 @@ _DEMO_HARNESSES: list[dict[str, Any]] = [
         "waste": 3.9,
     },
     {
-        "id": "Grok Build", "short": "Grok", "path": "~/.t3/userdata/statev2.sqlite · ~/.cursor/",
+        "id": "Grok Build", "short": "Grok", "path": "~/.t3/userdata/ · ~/.cursor/projects/ · Cursor/state.vscdb · ~/.grok/sessions/",
         "colKey": "w", "txKey": "wTx", "status": "Grok 4.7 · Cursor 引擎",
         "native": {"out": 0.04, "cost": 2.5, "calls": 12, "sess": 2},
         "t3": {"out": 0.24, "cost": 29.5, "calls": 54, "sess": 8},
         "saved": 44.0, "inTot": 24.0, "uncached": 2.4, "thinkPct": "42%", "cache": 90.0,
         "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 94.0, "note": "Grok 4.7 · Cursor 引擎"},
-        "ttft": None, "vis": 36.0, "raw": None, "stepOut": "4,242 tok", "waste": 2.4,
+        "ttft": 1.05, "vis": 36.0, "raw": 165.0, "stepOut": "4,242 tok", "waste": 2.4,
     },
 ]
 
@@ -133,7 +133,7 @@ _DEMO_MODELS: list[dict[str, Any]] = [
     {"id": "Claude Sonnet 4.6", "sub": "std", "pf": "Claude Code", "calls": 850, "cache": 94.4, "ttft": None, "vis": 32.7, "raw": None, "waste": 3.9, "cost": 21.2, "saved": 36.0, "out": 0.72, "totTok": 164.0, "sp": [29.8, 34.2, 31.5, 35.1, 30.9, 33.8, 32.7]},
     {"id": "GPT-5.4", "sub": "high", "pf": "Codex", "calls": 12750, "cache": 98.7, "ttft": 3.65, "vis": 20.9, "raw": 46.5, "waste": 6.9, "cost": 130.6, "saved": 409.5, "out": 4.18, "totTok": 1742.0, "sp": [21.9, 18.4, 24.8, 19.2, 22.9, 17.8, 20.9]},
     {"id": "GPT-5.3-Codex", "sub": "review", "pf": "Codex", "calls": 1400, "cache": 97.6, "ttft": 1.50, "vis": 29.7, "raw": 47.0, "waste": 1.8, "cost": 5.6, "saved": 19.0, "out": 0.36, "totTok": 192.5, "sp": [26.8, 31.4, 28.2, 32.5, 27.9, 30.6, 29.7]},
-    {"id": "Grok 4.7", "sub": "std", "pf": "Grok Build", "calls": 66, "cache": 90.0, "ttft": None, "vis": 36.0, "raw": None, "waste": 2.4, "cost": 32.0, "saved": 44.0, "out": 0.28, "totTok": 24.28, "sp": [34, 37, 35, 32, 39, 38, 36]},
+    {"id": "Grok 4.7", "sub": "std", "pf": "Grok Build", "calls": 66, "cache": 90.0, "ttft": 1.05, "vis": 36.0, "raw": 165.0, "waste": 2.4, "cost": 32.0, "saved": 44.0, "out": 0.28, "totTok": 24.28, "sp": [34, 37, 35, 32, 39, 38, 36]},
     {"id": "Pi · Sonnet 4.6", "sub": "byok", "pf": "Pi", "calls": 785, "cache": 91.4, "ttft": None, "vis": 28.4, "raw": None, "waste": 3.9, "cost": 24.5, "saved": 38.6, "out": 1.16, "totTok": 189.2, "sp": [25.2, 29.6, 26.8, 31.1, 26.4, 29.8, 28.4]},
 ]
 
@@ -192,6 +192,20 @@ _DEMO_QUOTAS: list[dict[str, Any]] = [
         "w5h": None,
         "canSync": False,
         "liveLocal": True,
+        "isEst": False,
+    },
+    {
+        "id": "cursor-main",
+        "platform": "Grok Build",
+        "colKey": "w",
+        "txKey": "wTx",
+        "label": "Grok Build",
+        "plan": "Cursor Pro",
+        "source": "演示数据 · Cursor 账期额度",
+        "w7d": {"rem": 82, "est": 82, "reset": "12d 04h", "syncedReset": "12d 04h"},
+        "w5h": None,
+        "canSync": True,
+        "liveLocal": False,
         "isEst": False,
     },
 ]
@@ -266,7 +280,7 @@ _DEMO_SESSIONS: list[dict[str, Any]] = [
         "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 90.0, "note": "Grok 4.7 · Cursor 引擎"},
         "turns": [
             {"n": 1, "ageH": 3.0, "cmd": "final", "gap": 0, "inK": 100, "cache": 90, "out": 3600,
-             "reas": 1440, "ttft": "-", "raw": "-", "vis": 36, "p": 0, "r": 24, "d": 36,
+             "reas": 1440, "ttft": 1.05, "raw": 165, "vis": 94.5, "p": 1.05, "r": 8, "d": 13.82,
              "t": 12, "cpt": 0.0866, "miss": False, "retry": False},
         ],
     },

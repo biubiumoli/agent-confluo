@@ -42,7 +42,7 @@ HARNESS_REGISTRY: list[dict[str, str]] = [
     {
         "id": "Grok Build",
         "short": "Grok",
-        "path": "~/.t3/userdata/statev2.sqlite · ~/.cursor/",
+        "path": "~/.t3/userdata/ · ~/.cursor/projects/ · Cursor/state.vscdb · ~/.grok/sessions/",
         "colKey": "w",
         "txKey": "wTx",
         "defaultStatus": "Grok 4.7 · Cursor 引擎",
@@ -98,6 +98,7 @@ class CallEvent:
     native_cache_write_cost_usd: float | None = None
     dedup_key: str = ""
     dedup_rank: int = 0
+    billed_cost_usd: float | None = None
 
     @property
     def total_input(self) -> int:

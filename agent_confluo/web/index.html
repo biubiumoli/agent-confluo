@@ -442,13 +442,18 @@
     @media (min-width: 640px) {
       #app .quota-grid.q-cols-2,
       #app .quota-grid.q-cols-3,
-      #app .quota-grid.q-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #app .quota-grid.q-cols-4,
+      #app .quota-grid.q-cols-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #app .quota-grid.q-cols-5 > :last-child { grid-column: 1 / -1; }
     }
     @media (min-width: 1024px) {
       #app .quota-grid.q-cols-1 { grid-template-columns: minmax(0, 1fr); }
       #app .quota-grid.q-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       #app .quota-grid.q-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       #app .quota-grid.q-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      #app .quota-grid.q-cols-5 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+      #app .quota-grid.q-cols-5 > * { grid-column: span 2; }
+      #app .quota-grid.q-cols-5 > :nth-last-child(-n+2) { grid-column: span 3; }
     }
     #app .q-bar-track { height: 4.5px; border-radius: 99px; background: var(--track); overflow: hidden; }
     #app .q-bar-fill { height: 100%; border-radius: 99px; transition: width 220ms ease, background 180ms ease; }
@@ -2241,12 +2246,16 @@ const HARNESSES = [
     quotaCols:[] // BYOK API billing -> no subscription quota bar
   },
   {
-    id:'Grok Build', short:'Grok', path:'~/.t3/userdata/statev2.sqlite · ~/.cursor/',
+    id:'Grok Build', short:'Grok', path:'~/.t3/userdata/ · ~/.cursor/projects/ · Cursor/state.vscdb · ~/.grok/sessions/',
     colKey:'w', txKey:'wTx', status:'Grok 4.7 · Cursor 引擎',
     native:{ out:0.04, cost:2.5, calls:12, sess:2 }, t3:{ out:0.24, cost:29.5, calls:54, sess:8 },
     saved:44, inTot:24, uncached:2.4, thinkPct:'42%', cache:'90%',
     cacheBreak:{ read:90, write:0, warm:94, note:'Grok 4.7 · Cursor 引擎' },
-    ttft:'N/A', speed:'36 / N/A', stepOut:'4,242 tok', waste:'2.4%', quotaCols:[]
+    ttft:'1.05s', speed:'36 / 165', stepOut:'4,242 tok', waste:'2.4%',
+    quotaCols:[
+      { id:'cursor-main', label:'Grok Build', plan:'Cursor Pro', source:'演示数据 · Cursor 账期额度',
+        w7d:{ rem:82, est:82, reset:'12d 04h', syncedReset:'12d 04h' }, w5h:null, canSync:true, liveLocal:false }
+    ]
   }
 ];
 const H_MAP = Object.fromEntries(HARNESSES.map(h => [h.id, h]));
@@ -2524,7 +2533,7 @@ const MODELS = [
   { id:'Claude Sonnet 4.6', sub:'std', pf:'Claude Code', calls:850, cache:94.4, ttft:null, vis:32.7, raw:null, waste:3.9, cost:21.2, saved:36.0, out:0.72, totTok:164.0, sp:[29.8,34.2,31.5,35.1,30.9,33.8,32.7] },
   { id:'GPT-5.4', sub:'high', pf:'Codex', calls:12750, cache:98.7, ttft:3.65, vis:20.9, raw:46.5, waste:6.9, cost:130.6, saved:409.5, out:4.18, totTok:1742.0, sp:[21.9,18.4,24.8,19.2,22.9,17.8,20.9] },
   { id:'GPT-5.3-Codex', sub:'review', pf:'Codex', calls:1400, cache:97.6, ttft:1.50, vis:29.7, raw:47.0, waste:1.8, cost:5.6, saved:19.0, out:0.36, totTok:192.5, sp:[26.8,31.4,28.2,32.5,27.9,30.6,29.7] },
-  { id:'Grok 4.7', sub:'std', pf:'Grok Build', calls:66, cache:90, ttft:null, vis:36, raw:null, waste:2.4, cost:32, saved:44, out:0.28, totTok:24.28, sp:[34,37,35,32,39,38,36] },
+  { id:'Grok 4.7', sub:'std', pf:'Grok Build', calls:66, cache:90, ttft:1.05, vis:36, raw:165, waste:2.4, cost:32, saved:44, out:0.28, totTok:24.28, sp:[34,37,35,32,39,38,36] },
   { id:'Pi · Sonnet 4.6', sub:'byok', pf:'Pi', calls:785, cache:91.4, ttft:null, vis:28.4, raw:null, waste:3.9, cost:24.5, saved:38.6, out:1.16, totTok:189.2, sp:[25.2,29.6,26.8,31.1,26.4,29.8,28.4] }
 ];
 const HOURS_BY_RNG = {
@@ -2604,8 +2613,8 @@ const SESSIONS = [
   {
     id:'grok01', ageHours:3, when:'3h前', pf:'Grok Build', client:'t3', model:'Grok 4.7', title:'CLI integration tests',
     calls:1, inTot:'100k', outTot:'3.6k', cache:90, cacheBreak:{ read:90, write:0, warm:90, note:'Grok 4.7 · Cursor 引擎' },
-    avgTtft:null, visTps:36, rawTps:null, dur:'1m', wallDur:'1m', idleDur:'0s', cost:0.0866, tag:'零重试',
-    turns:[{ n:1, cmd:'final', gap:0, inK:100, cache:90, out:3600, reas:1440, ttft:'-', raw:'-', vis:36, p:0, r:24, d:36, t:12, cpt:0.0866 }]
+    avgTtft:1.05, visTps:94.5, rawTps:165, dur:'23s', wallDur:'35s', idleDur:'0s', cost:0.0866, tag:'零重试',
+    turns:[{ n:1, cmd:'final', gap:0, inK:100, cache:90, out:3600, reas:1440, ttft:1.05, raw:165, vis:94.5, p:1.05, r:8, d:13.82, t:12, cpt:0.0866 }]
   },
   {
     id:'pi4820b1', ageHours:9.2, when:'9h前', pf:'Pi', client:'native', model:'Pi · Sonnet 4.6', title:'本地 JSONL 增量扫描器压测脚本',
@@ -2866,6 +2875,7 @@ const _EXACT_EN = {
   '官方 CLI `agy usage --json`（需安装 agy CLI；零后台轮询）': 'Official agy usage --json CLI (requires agy CLI; zero background polling)',
   '演示数据 · 实时模式需安装官方 agy CLI（agy usage --json，零后台轮询）': 'Demo data · live mode requires official agy CLI (agy usage --json, zero background polling)',
   '演示数据 · Claude Code 官方 statusLine 本地快照': 'Demo data · local Claude Code statusLine snapshot',
+  '演示数据 · Cursor 账期额度': 'Demo data · Cursor billing cycle quota',
   '演示数据 · 本地 ~/.codex/sessions JSONL 原生 rate_limits': 'Demo data · native rate_limits from local ~/.codex/sessions JSONL',
   '被动快照：Claude Code 官方 statusLine 本地落盘（零网络）': 'Passive local snapshot: Claude Code statusLine (zero network)',
   '实时直读：本地 ~/.codex/sessions JSONL 原生 rate_limits（零网络请求）': 'Local disk read: native rate_limits from ~/.codex/sessions JSONL (zero network)',
@@ -2884,6 +2894,9 @@ function trDyn(val) {
   if (_EXACT_EN[s]) return _EXACT_EN[s];
   if (_DEMO_TITLES_EN[s]) return _DEMO_TITLES_EN[s];
   let m;
+  if (s.includes(' · ') && /^(Cursor|AGY|Codex) /.test(s) && (s.includes('仍显示旧缓存') || s.includes('未找到'))) return s.split(' · ').map(trDyn).join(' · ');
+  if (s === '认证失败，仍显示旧缓存') return 'Authentication failed, showing cached data';
+  if ((m = s.match(/^(Cursor|AGY|Codex) (.+仍显示旧缓存|未找到 .+ CLI)$/)) && !s.includes('已同步；')) return `${m[1]}: ${trDyn(m[2])}`;
   if ((m = s.match(/^(Codex|AGY) 已同步；(AGY|Codex) (.+)$/))) return `${m[1]} synced; ${m[2]}: ${trDyn(m[3])}`;
   if (s === 'AGY 同步超时，仍显示旧缓存') return `AGY: ${trDyn(s.slice(4))}`;
   if (s === '同步超时，仍显示旧缓存') return 'Sync timed out, showing cached data';
@@ -8063,7 +8076,7 @@ function buildCallViewData(ser, kpi, selMod) {
     if (ST.kpi === 'tok') val = tokM;
     else if (ST.kpi === 'cost') val = cost;
     else if (ST.kpi === 'cache') val = cache;
-    else if (ST.kpi === 'tps') val = ST.tpsMetric === 'e2e' ? e2e : ST.tpsMetric === 'otps' ? (otps !== null && otps !== undefined ? otps : e2e) : vis;
+    else if (ST.kpi === 'tps') val = ST.tpsMetric === 'e2e' ? e2e : ST.tpsMetric === 'otps' ? (otps !== null && otps !== undefined ? otps : null) : vis;
     else if (ST.kpi === 'calls') val = outTok;
     else if (ST.kpi === 'waste') val = isErr ? 100 : 0;
     if (ST.kpi === 'tps' && ST.tpsMetric === 'otps' && otpsEst) hasEst = true;
@@ -10208,6 +10221,7 @@ function _isQuotaStatusOk(st) {
 }
 
 function _formatQuotaFailZh(st) {
+  if (st === 'error:auth') return '认证失败，仍显示旧缓存';
   if (st === 'error:TimeoutExpired') return '同步超时，仍显示旧缓存';
   if (st === 'agy_not_found') return '未找到 agy CLI';
   if (st === 'codex_not_found') return '未找到 codex CLI';
@@ -10277,6 +10291,14 @@ async function syncQuotas(force = true) {
           ST.quotaStatusNote = '需安装官方 agy CLI 才能同步 AGY 额度';
         } else if (res.status && res.status !== 'skipped_manual') {
           ST.quotaStatusNote = `同步未更新 (${res.status})`;
+        }
+        if (res.cursorConfigured && res.cursorStatus) {
+          const failures = [];
+          const missingAgy = res.agyStatus === 'agy_not_found' && !res.agyInstalled && !res.agyPools;
+          if (!missingAgy && res.agyStatus && !res.agyOk) failures.push('AGY ' + _formatQuotaFailZh(res.agyStatus));
+          if (res.codexInstalled && !res.codexOk) failures.push('Codex ' + _formatQuotaFailZh(res.codexStatus));
+          if (!(res.cursorOk ?? _isQuotaStatusOk(res.cursorStatus))) failures.push('Cursor ' + _formatQuotaFailZh(res.cursorStatus));
+          ST.quotaStatusNote = failures.join(' · ');
         }
         await fetchSnapshot({ bypassCache: true, noEtag: true, patchQuotas: Boolean(res.synced), keepDemoInstalled: ST.serverMode === 'demo' });
       } else {
@@ -10559,7 +10581,7 @@ function render(opts = {}) {
   const rngLabel = _getRngLabel(ST.rng);
 
   // ROW 0: SUBSCRIPTION QUOTA STRIP (Plan B: 7d top + optional 5h below, never fabricates missing windows)
-  const quotaCols = (snap.quotas || []).filter(q => ST.installed[q.platform]).map(q => {
+  const quotaCols = (snap.quotas || []).filter(q => q.id === 'cursor-main' || ST.installed[q.platform]).map(q => {
     const isEst = ST.serverConnected ? (!!q.isEst && !q.liveLocal) : (!!q.isEst && !ST.quotaSynced && !q.liveLocal);
     const rem7 = q.w7d ? (isEst ? q.w7d.est : q.w7d.rem) : null;
     const rem5 = q.w5h ? (isEst ? q.w5h.est : q.w5h.rem) : null;
@@ -10577,7 +10599,7 @@ function render(opts = {}) {
       qStrip.classList.add('hidden');
     } else {
       qStrip.classList.remove('hidden');
-      const qColsCls = `q-cols-${Math.max(1, Math.min(4, quotaCols.length))}`;
+      const qColsCls = `q-cols-${Math.max(1, Math.min(5, quotaCols.length))}`;
       const qSyncStatus = ST.isCloud
         ? (ST.quotaSyncing
           ? L('正在刷新云端快照…', 'Refreshing cloud snapshot…')
@@ -10593,7 +10615,7 @@ function render(opts = {}) {
           : L(`额度同步 ${escHtml(trDyn(ST.quotaSyncTime))} · 仅额度独立冷却（下方日志 3s 实时）`, `Quota sync: ${escHtml(trDyn(ST.quotaSyncTime))} · Cooldown applies to quotas only (logs refresh every 3s)`));
       const syncBtnTip = ST.isCloud
         ? L('<strong>刷新云端最新订阅额度快照</strong><div>• 直接从云端重新拉取主机最近一次推送的快照（跳过本地缓存）。<br/>• <strong>云端只读</strong>：无法在云端直接执行本机 CLI，主机在线时每 15m 自动同步并推送额度。</div>', '<strong>Refresh Latest Cloud Quota Snapshot</strong><div>• Fetches the latest host-pushed snapshot directly from the cloud (bypassing cache).<br/>• <strong>Cloud Read-Only</strong>: Local CLIs cannot run from the cloud; your online host auto-syncs quotas every 15m.</div>')
-        : L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：调用官方 <code>agy usage --json</code> 获取准确余量（需安装 <code>agy</code> CLI）<br/>• <strong>Codex</strong>：本机有新对话优先零网络直读本地 JSONL；跨设备或快照滞后/跨周期时按需通过官方 <code>codex app-server</code> 拉取实时余量<br/>• <strong>Claude Code</strong>：重扫本地 statusLine 快照（零网络请求）</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires official <code>agy</code> CLI)<br/>• <strong>Codex</strong>: Prefers fresher local JSONL (zero network); syncs live quota via official <code>codex app-server</code> on demand or when stale/expired<br/>• <strong>Claude Code</strong>: Rescans local statusLine snapshot (zero network)</div>');
+        : L('<strong>立即同步全平台订阅额度</strong><div>• <strong>Antigravity</strong>：调用官方 <code>agy usage --json</code> 获取准确余量（需安装 <code>agy</code> CLI）<br/>• <strong>Codex</strong>：本机有新对话优先零网络直读本地 JSONL；跨设备或快照滞后/跨周期时按需通过官方 <code>codex app-server</code> 拉取实时余量<br/>• <strong>Claude Code</strong>：重扫本地 statusLine 快照（零网络请求）<br/>• <strong>Cursor</strong>：仅配置账户环境变量后同步当前账期额度</div>', '<strong>Sync Subscription Quotas Now</strong><div>• <strong>Antigravity</strong>: Runs official <code>agy usage --json</code> (requires official <code>agy</code> CLI)<br/>• <strong>Codex</strong>: Prefers fresher local JSONL (zero network); syncs live quota via official <code>codex app-server</code> on demand or when stale/expired<br/>• <strong>Claude Code</strong>: Rescans local statusLine snapshot (zero network)<br/>• <strong>Cursor</strong>: Syncs the current billing cycle only when account credentials are configured via environment variables</div>');
       const syncBtnLabel = ST.isCloud
         ? (ST.quotaSyncing ? L('刷新中…', 'Refreshing…') : L('↻ 刷新云端', '↻ Refresh Cloud'))
         : (ST.quotaSyncing ? L('同步中…', 'Syncing…') : L('↻ 同步额度', '↻ Sync Quota'));
@@ -10624,7 +10646,8 @@ function render(opts = {}) {
             const syncedClock = (q.syncedTs && Number(q.syncedTs) > 86400)
               ? (() => { const d = new Date(Number(q.syncedTs) * 1000); return `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; })()
               : '';
-            const modeTag = q.sourceKind === 'app_server'
+            const cursorCycle = q.id === 'cursor-main';
+            const modeTag = cursorCycle && !q.isEst ? L('官方 API','Official API') : q.sourceKind === 'app_server'
               ? L('官方 CLI','Official CLI')
               : q.liveLocal
               ? (isExpired ? L('旧周期快照','Expired local') : isStale ? L('本地旧快照','Stale local') : L('本地实测','Local disk'))
@@ -10667,12 +10690,12 @@ function render(opts = {}) {
             const skyTipBlock = skyQ
               ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池已用拆分 · 含 Skydive','Shared Pool Used Split · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div>${skyInLine}${skyCalLine}${skySplitLine}${skyRunsHtml}</div>`
               : '';
-            const tip7 = `<strong>${escHtml(qLbl)} · ${L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${snapTimeLine}${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
+            const tip7 = `<strong>${escHtml(qLbl)} · ${cursorCycle ? L('账期额度','Billing cycle quota') : L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${snapTimeLine}${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
             const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div>${snapTimeLine}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
             const approx7 = (q.isEst || isExpired) ? ep : '';
             const approx5 = (q.isEst || isExpired) ? ep : '';
             const val7Html = has7
-              ? `7d ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
+              ? `${cursorCycle ? L('账期','Cycle') : '7d'} ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
               : `<span class="p-lbl font-normal">${escHtml(w7Reset)}</span>`;
             const skySubRow = skyQ ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
@@ -11318,7 +11341,7 @@ function render(opts = {}) {
   const modelsChanged = baseKey !== _lastModelsKey;
   if (modelsChanged) {
     _lastModelsKey = baseKey;
-    const naTimingTip = encodeURIComponent(L(
+    const regressionTip = encodeURIComponent(L(
       '<strong>为什么是 N/A？</strong><div>本机日志未记录原生首字延迟与解码时间戳，且当前样本量不足（&lt;20）或输出长度跨度较窄，回归模型无法稳定拆分固定延迟与解码斜率，因此如实标 N/A。</div>',
       '<strong>Why N/A?</strong><div>Local logs lack native TTFT/decode timestamps and the current sample count (&lt;20) or output spread is too narrow for reliable regression, so N/A is shown honestly.</div>'
     ));
@@ -11329,7 +11352,13 @@ function render(opts = {}) {
     document.getElementById('mod-tbody').innerHTML = models.map(m => {
       const h = hById[m.pf] || H_MAP[m.pf] || { colKey:'c', txKey:'cTx' };
       const col = t[h.colKey], tx = t[h.txKey];
-      const spArr = (m.sp && m.sp.length) ? m.sp : [];
+      const grokTiming = m.pf === 'Grok Build';
+      const naTimingTip = grokTiming ? encodeURIComponent(L(
+        '聚合轮次无法拆分单步耗时。缺少原生时间戳或有效解码样本时，该指标显示 N/A。',
+        'Aggregate turns lack per-step timing. Missing timestamps or insufficient valid decode data yield N/A.'
+      )) : regressionTip;
+      const useE2e = !(m.sp || []).some(Number.isFinite) && (m.spE2e || []).some(Number.isFinite);
+      const spArr = useE2e ? m.spE2e : (m.sp || []);
       const spNums = spArr.filter(v => v !== null && v !== undefined);
       const mn = spNums.length ? arrMin(spNums, 0) - 2 : 0;
       const mx = spNums.length ? arrMax(spNums, 10) + 2 : 10;
@@ -11340,13 +11369,16 @@ function render(opts = {}) {
       const spAvg = spNums.length ? (spNums.reduce((a,b)=>a+b,0)/spNums.length).toFixed(1) : '—';
       const mE2e = (m.e2e !== undefined && m.e2e !== null) ? m.e2e : m.vis;
       const mDurStr = m.durP50 !== null && m.durP50 !== undefined ? `<div>${L('实测单轮耗时：','Turn duration: ')}<strong>P50 ${m.durP50}s</strong> · <strong>P95 ${m.durP95}s</strong> (n=${m.durN})</div>` : '';
-      const spLbl = m.spEst ? L('OTPS(估)','OTPS (est)') : 'OTPS';
+      const spLbl = useE2e ? 'E2E' : m.spEst ? L('OTPS(估)','OTPS (est)') : 'OTPS';
       const mIdEsc = escHtml(m.id);
-      const spTip = spNums.length
+      const spTip = useE2e
+        ? L('OTPS 暂缺 · 展示实测 E2E 走势', 'OTPS unavailable · showing measured E2E trend')
+        : grokTiming && !spNums.length ? decodeURIComponent(naTimingTip)
+        : spNums.length
         ? `<strong>${mIdEsc} · ${rngLabel} ${spLbl} ${L('速度走势','Speed Trend')}</strong><div style="color:var(--ink2)">${escHtml(trDyn(m.spUnit||''))}${m.spEst?L(' · 虚线为分桶回归估算',' · Dashed = bucket regression est.'):''}</div><div style="margin-top:2px">${spLbl} ${L('均桶','avg')} <strong style="color:var(--ink)">${spAvg}</strong> · ${L('区间','range')} ${spMin}–${spMax} t/s</div><div style="color:var(--ink3)">E2E ${L('实测','meas.')} ${mE2e.toFixed(1)} · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`
         : `<strong>${mIdEsc} · ${L('OTPS 走势暂缺','OTPS Trend Unavailable')}</strong><div style="color:var(--ink2)">${L('无原生首字时间戳且样本不足（&lt;20），不伪造 OTPS 走势。','No native TTFT timestamps and fewer than 20 samples; OTPS trend omitted.')}</div><div style="margin-top:2px">E2E ${L('实测','meas.')} <strong style="color:var(--ink)">${mE2e.toFixed(1)} t/s</strong> · ${L('正文','Text')} ${m.vis.toFixed(1)} t/s</div>${mDurStr}`;
       const spCellHtml = spNums.length
-        ? `<span class="q-tip-host inline-block" data-tip="${encodeURIComponent(spTip)}"><svg width="64" height="20" viewBox="0 0 64 22" class="inline-block align-middle">${renderGapLine(spArr, spX, spY, col, spArr.length>15?1.55:1.85, false, 2.0, sf, true, m.spEst ? '3 2' : '')}</svg></span>`
+        ? `<span class="q-tip-host inline-block" data-tip="${encodeURIComponent(spTip)}"><svg width="64" height="20" viewBox="0 0 64 22" class="inline-block align-middle">${renderGapLine(spArr, spX, spY, col, spArr.length>15?1.55:1.85, false, 2.0, sf, true, useE2e || m.spEst ? '3 2' : '')}</svg>${useE2e ? '<small style="color:var(--ink3);font-size:9px">E2E</small>' : ''}</span>`
         : `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(spTip)}">N/A</span>`;
       const mTokTip = m.uncached !== undefined ? encodeURIComponent(`<strong>${mIdEsc} · ${L('原盘 Token 与调用速率','Tokens & Call Rate')}</strong><div>• ${L('新输入：','Uncached: ')}<strong style="color:var(--w-tx)">${fmtTokM(m.uncached)}</strong> · ${L('缓存读：','Cache Read: ')}<strong style="color:var(--g-tx)">${fmtTokM(m.cacheRead||0)}</strong>${(m.cacheWrite||0)>0?` · ${L('缓存写：','Cache Write: ')}<strong style="color:var(--r-tx)">${fmtTokM(m.cacheWrite)}</strong>`:''}<br/>• ${L('输出：','Output: ')}<strong style="color:var(--ink)">${fmtTokM(m.out)}</strong>${(m.reas||0)>0?L(`（含推理 ${fmtTokM(m.reas)}${m.reasPct?` / ${m.reasPct}%`:''}）`, ` (incl. ${fmtTokM(m.reas)} reasoning${m.reasPct?` / ${m.reasPct}%`:''})`):''}</div>${m.tpmPeakK>0?`<div style="margin-top:3px;color:var(--ink2)">${L('峰值','Peak')} TPM <strong style="color:var(--c-tx)">${fmtTpm(m.tpmPeakK)}</strong> · ${L('峰值','Peak')} RPM <strong style="color:var(--c-tx)">${m.rpmPeak}/m</strong></div>`:''}`) : '';
       const isAutoRev = m.id === 'Codex Auto-Review';
@@ -12555,7 +12587,7 @@ function renderSessionsSection(sctx, opts = {}) {
                         ? (tr.t > 0
                           ? `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L('无模型耗时记录','No Model Duration')}</strong><div>${L(`日志缺本轮模型结束时间戳，不伪造耗时条；仅测得工具执行 <strong>${tr.t.toFixed(2)}s</strong>。`,`Missing model end timestamp; bar omitted. Measured tool execution: <strong>${tr.t.toFixed(2)}s</strong>.`)}</div>`)}">${L('工具','Tool')} ${tr.t.toFixed(1)}s</span>`
                           : `<span class="l5 q-tip-host underline decoration-dotted" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L('未计耗时','Unmeasured')}</strong><div>${tr.cmd==='final'?L('本轮为最终文本回复（不调工具），本地日志只记录开始时间，下一条事件是用户下次发言，无法区分生成耗时与阅读等待，因此如实留空（Token/缓存/费用均完整）。','Final text reply with no tool call: local logs record only start time, so generation vs user think time cannot be separated. Tokens, cache, and cost remain exact.'):L('本轮日志缺少模型结束时间戳，因此如实留空，不合成估算条。','Missing model end timestamp in local log; left blank rather than synthesizing a fake bar.')}</div>`)}">${L('— 未计耗时','— Unmeasured')}</span>`)
-                        : `<div class="flex items-center gap-1 q-tip-host cursor-help" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L(`阶段耗时（实测共 ${tot.toFixed(2)}s）`,`Stage Latency (${tot.toFixed(2)}s total)`)}</strong>${tr.tsFull?`<div style="color:var(--ink3)">${L('时间：','Time: ')}${tsFullEsc}</div>`:''}<div style="margin-top:3px">${L('首字 TTFT','TTFT')}${tr.ttftEst?L('（估）',' (est.)'):''}: <strong style="color:var(--ink)">${tr.p.toFixed(2)}s</strong> (${Math.round(tr.p/tot*100)}%)</div><div>${L('推理思考','Thinking')}${tr.r>0?(tr.rNative?L('（原生实测）',' (native)'):L('（按 Token 比例拆）',' (by token ratio)')):''}: <strong style="color:var(--r-tx)">${tr.r.toFixed(2)}s</strong> (${Math.round(tr.r/tot*100)}%)</div><div>${L('正文输出','Output')}: <strong style="color:${tx}">${tr.d.toFixed(2)}s</strong> (${Math.round(tr.d/tot*100)}%)</div><div>${L('工具执行','Tools')}: <strong style="color:var(--w-tx)">${tr.t.toFixed(2)}s</strong> (${Math.round(tr.t/tot*100)}%)</div>`)}">
+                        : `<div class="flex items-center gap-1 q-tip-host cursor-help" data-tip="${encodeURIComponent(`<strong>Turn #${tr.n} ${cmdEsc} · ${L(`阶段耗时（实测共 ${tot.toFixed(2)}s）`,`Stage Latency (${tot.toFixed(2)}s total)`)}</strong>${tr.tsFull?`<div style="color:var(--ink3)">${L('时间：','Time: ')}${tsFullEsc}</div>`:''}<div style="margin-top:3px">${L('首字 TTFT','TTFT')}${tr.ttftEst?L('（估）',' (est.)'):''}: <strong style="color:var(--ink)">${tr.ttft === '-' || tr.ttft == null ? 'N/A' : `${tr.p.toFixed(2)}s`}</strong>${tr.ttft === '-' || tr.ttft == null ? '' : ` (${Math.round(tr.p/tot*100)}%)`}</div><div>${L('推理思考','Thinking')}${tr.r>0?(tr.rNative?L('（原生实测）',' (native)'):L('（按 Token 比例拆）',' (by token ratio)')):''}: <strong style="color:var(--r-tx)">${tr.r.toFixed(2)}s</strong> (${Math.round(tr.r/tot*100)}%)</div><div>${L('正文输出','Output')}: <strong style="color:${tx}">${tr.d.toFixed(2)}s</strong> (${Math.round(tr.d/tot*100)}%)</div><div>${L('工具执行','Tools')}: <strong style="color:var(--w-tx)">${tr.t.toFixed(2)}s</strong> (${Math.round(tr.t/tot*100)}%)</div>`)}">
                             <div class="flex-1 h-2 rounded-full overflow-hidden flex" style="background:var(--track)">
                               <div style="width:${(tr.p/maxD)*100}%;background:${ink3}"></div>
                               <div style="width:${(tr.r/maxD)*100}%;background:${rCol}"></div>

@@ -39,9 +39,10 @@ from .cache import TelemetryStore
 from .demo_data import build_demo_snapshot
 from .otlp_receiver import (
     MAX_OTLP_RAW_BYTES,
-    append_claude_otlp_records,
+    append_otlp_records,
     decode_otlp_body,
     extract_claude_otlp_timing_records,
+    extract_grok_otlp_timing_records,
 )
 from .parsers import sync_agy_quota, sync_codex_quota
 from .parsers.common import is_safe_regular_file
@@ -1218,7 +1219,12 @@ class ConfluoContext:
                     force=force,
                     min_cooldown_sec=cooldown,
                 )
-            did_refresh = (agy_note == "synced") or (cdx_note == "synced")
+            from .cursor_account import configured, sync_cursor
+            cursor_configured = configured()
+            cursor_note, cursor_ts = "not_configured", 0.0
+            if cursor_configured:
+                cursor_note, cursor_ts = sync_cursor(self.store.cache_dir, force=force, cooldown=cooldown)
+            did_refresh = "synced" in (agy_note, cdx_note, cursor_note)
             if did_refresh:
                 self._quota_rev += 1
         if did_refresh:
@@ -1228,19 +1234,22 @@ class ConfluoContext:
                 self._snap_cache.clear()
         agy_ok = agy_note in ("synced", "cached", "cooldown_15s")
         cdx_ok = cdx_note in ("synced", "cached", "cooldown_15s", "local_fresh")
-        synced_ok = agy_ok or cdx_ok
+        cursor_ok = cursor_note in ("synced", "cached")
+        synced_ok = agy_ok or cdx_ok or cursor_ok
         agy_installed = bool(installed.get("Antigravity"))
         agy_failed = not agy_ok and not (
-            agy_note == "agy_not_found" and not agy_installed and len(cols) == 0 and cdx_ok
+            agy_note == "agy_not_found" and not agy_installed and len(cols) == 0 and (cdx_ok or cursor_ok)
         )
         cdx_failed = cdx_installed and not cdx_ok
-        partial_error = bool(synced_ok and (agy_failed or cdx_failed))
+        partial_error = bool(synced_ok and (agy_failed or cdx_failed or (cursor_configured and not cursor_ok)))
         if did_refresh:
             status = "synced"
         elif agy_ok:
             status = agy_note
         elif cdx_ok:
             status = cdx_note
+        elif cursor_ok or (cursor_configured and not agy_installed and not cdx_installed):
+            status = cursor_note
         elif installed.get("Antigravity") or not installed.get("Codex"):
             status = agy_note
         else:
@@ -1254,7 +1263,10 @@ class ConfluoContext:
             "codexStatus": cdx_note,
             "codexSynced": cdx_note == "synced",
             "codexMissing": cdx_note == "codex_not_found",
-            "syncedTs": max(agy_ts, cdx_ts),
+            "cursorConfigured": cursor_configured,
+            "cursorStatus": cursor_note,
+            "cursorOk": cursor_ok,
+            "syncedTs": max(agy_ts, cdx_ts, cursor_ts),
             "agyPools": len(cols),
             "agyInstalled": agy_installed,
             "codexInstalled": cdx_installed,
@@ -1841,7 +1853,7 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             raw_bytes = self._read_exact_body(clen, MAX_OTLP_RAW_BYTES)
             if raw_bytes is None:
                 return
-            if path in ("/v1/metrics", "/v1/traces"):
+            if path == "/v1/traces":
                 self._send_json({"partialSuccess": {}})
                 return
             try:
@@ -1856,9 +1868,12 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
             if ctx.demo or ctx.store is None:
                 self._send_json({"partialSuccess": {}})
                 return
-            recs = extract_claude_otlp_timing_records(payload)
+            grok_records = extract_grok_otlp_timing_records(payload)
+            if grok_records:
+                append_otlp_records(ctx.store.grok_otel_path, grok_records)
+            recs = extract_claude_otlp_timing_records(payload) if path == "/v1/logs" else []
             if recs:
-                append_claude_otlp_records(ctx.store.claude_otel_path, recs)
+                append_otlp_records(ctx.store.claude_otel_path, recs)
             self._send_json({"partialSuccess": {}})
 
         def do_POST(self) -> None:  # noqa: N802

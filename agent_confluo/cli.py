@@ -30,7 +30,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  confluo service install [--port 7890] [--host 127.0.0.1] [--cache-dir DIR] [--themes-dir DIR]\n"
             "  confluo service status | restart | uninstall\n\n"
             "Opt-in update checker & CLI upgrader (zero background checks by default):\n"
-            "  confluo update [--check] [--force] [--no-restart]"
+            "  confluo update [--check] [--force] [--no-restart]\n\n"
+            "Optional Cursor telemetry:\n  confluo setup cursor-hooks [--status | --uninstall]\n"
+            "  confluo cursor sync [--days 30] | status"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -65,6 +67,12 @@ def _set_process_title(name: str = "agent-confluo") -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in ("hook", "setup"):
+        from .cursor_hooks import run_hooks_cli
+        return run_hooks_cli(raw_argv)
+    if raw_argv and raw_argv[0] == "cursor":
+        from .cursor_account import run_cursor_cli
+        return run_cursor_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "service":
         return run_service_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "cloud":

@@ -1,6 +1,6 @@
-"""Pure-local loopback OTLP/HTTP JSON receiver for official Claude Code telemetry.
+"""Pure-local loopback OTLP/HTTP JSON receiver for Claude Code and Grok Build telemetry.
 
-Accepts ONLY local `POST /v1/logs` OTLP JSON payloads from Claude Code when the user
+Accepts Grok timing metrics and logs (GROK_EXTERNAL_OTEL=1) and local `POST /v1/logs` OTLP JSON payloads from Claude Code when the user
 opts in via official environment variables:
   export CLAUDE_CODE_ENABLE_TELEMETRY=1
   export OTEL_LOGS_EXPORTER=otlp
@@ -73,7 +73,7 @@ def _extract_any_value(val_obj: Any) -> Any:
         try:
             f = float(val_obj["doubleValue"])
             return f if math.isfinite(f) else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
     if "boolValue" in val_obj:
         return bool(val_obj["boolValue"])
@@ -98,7 +98,7 @@ def _positive_float(val: Any) -> float | None:
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if (math.isfinite(f) and f > 0.0) else None
 
@@ -183,7 +183,7 @@ def extract_claude_otlp_timing_records(payload: dict[str, Any]) -> list[dict[str
     return records
 
 
-def append_claude_otlp_records(out_path: Path, records: list[dict[str, Any]]) -> int:
+def append_otlp_records(out_path: Path, records: list[dict[str, Any]]) -> int:
     """Append sanitized timing records atomically (mode 0600) with bounded file rotation."""
     if not records:
         return 0
@@ -216,6 +216,9 @@ def append_claude_otlp_records(out_path: Path, records: list[dict[str, Any]]) ->
         except OSError:
             pass
     return len(records)
+
+
+append_claude_otlp_records = append_otlp_records
 
 
 def load_claude_otel_timings(path: Path, *, bypass_cache: bool = False) -> dict[str, Any]:
@@ -279,3 +282,66 @@ def load_claude_otel_timings(path: Path, *, bypass_cache: bool = False) -> dict[
         while len(_OTEL_CACHE) > _OTEL_CACHE_MAX:
             _OTEL_CACHE.popitem(last=False)
     return result
+
+
+def grok_join_key(value: str) -> int:
+    """Local numeric correlation key. Never persist raw session or prompt IDs."""
+    import hashlib
+    return int.from_bytes(hashlib.blake2b(value.encode(), digest_size=8).digest(), "big")
+
+
+def extract_grok_otlp_timing_records(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    records = []
+
+    def objects(items):
+        return (x for x in items if isinstance(x, dict)) if isinstance(items, list) else ()
+
+    def emit(name, point, value, unit, attrs):
+        if name not in ("grok_code.turn.ttft", "grok_code.turn.ttfm"):
+            return
+        value = _positive_float(value)
+        ts = _positive_float(point.get("timeUnixNano") or point.get("observedTimeUnixNano"))
+        if not value or not ts:
+            return
+        ms = value * {"s": 1000, "us": .001, "ns": .000001}.get(str(unit), 1)
+        if not 0 < ms <= 120000:
+            return
+        record = {"ts": ts / 1e9, name.split(".")[-1] + "_ms": ms}
+        for key, names in (("session", ("session.id", "session_id", "sessionId", "grok_code.session.id")),
+                           ("prompt", ("prompt_id", "prompt.id", "turn.id"))):
+            for attr in names:
+                if isinstance(attrs.get(attr), str) and attrs[attr]:
+                    record[key] = grok_join_key(attrs[attr])
+                    break
+        records.append(record)
+
+    for section in ("Metrics", "Logs"):
+        for res in objects(payload.get("resource" + section)):
+            resource = res.get("resource")
+            base = _attrs_to_dict(resource.get("attributes")) if isinstance(resource, dict) else {}
+            for block in objects(res.get("scope" + section)):
+                scope = block.get("scope")
+                if not isinstance(scope, dict) or scope.get("name") != "ai.xai.grok_code":
+                    continue
+                for metric in objects(block.get("metrics")):
+                    for kind in ("gauge", "sum", "histogram", "exponentialHistogram"):
+                        data = metric.get(kind)
+                        if not isinstance(data, dict):
+                            continue
+                        for point in objects(data.get("dataPoints")):
+                            if kind in ("histogram", "exponentialHistogram"):
+                                if safe_int(point.get("count")) != 1:
+                                    continue
+                                value = point.get("sum")
+                            else:
+                                value = point.get("asDouble", point.get("asInt"))
+                            emit(metric.get("name"), point, value, metric.get("unit"),
+                                 base | _attrs_to_dict(point.get("attributes")))
+                for point in objects(block.get("logRecords")):
+                    attrs = base | _attrs_to_dict(point.get("attributes"))
+                    body = _extract_any_value(point.get("body"))
+                    name = point.get("eventName") or attrs.get("event.name") or body
+                    emit(name, point, attrs.get("value", attrs.get("duration_ms", body)), attrs.get("unit"), attrs)
+                    for key in ("ttft", "ttfm"):
+                        emit("grok_code.turn." + key, point, attrs.get(key + "_ms"), "ms", attrs)
+    return records

@@ -61,6 +61,12 @@ from .parsers.common import (
     jsonl_boundary_fingerprint,
     parse_ts,
     sqlite_header_change_counter,
+    scandir_safe_regular_files,
+)
+from .parsers.cursor_store import sdk_indexes, safe_child
+from .parsers.grok_build import (
+    cursor_ownership, desktop_files, load_grok_otel_timings, parse_cursor_account, parse_cursor_hooks,
+    parse_grok_cli, parse_sdk_index, provider_files,
 )
 from .parsers.pi_agent import default_pi_sessions_dir
 from .parsers.skydive import default_skydive_activity_db, discover_skydive_dbs
@@ -132,6 +138,12 @@ class TelemetryStore:
         pi_root: Path | None = None,
         t3_db_paths: list[Path] | None = None,
         cursor_vscdb_paths: list[Path] | None = None,
+        t3_provider_log_dirs: list[Path] | None = None,
+        cursor_sdk_store_roots: list[Path] | None = None,
+        grok_cli_roots: list[Path] | None = None,
+        cursor_log_roots: list[Path] | None = None,
+        cursor_hook_events_path: Path | None = None,
+        cursor_account_usage_path: Path | None = None,
         skydive_root: Path | None = None,
     ) -> None:
         self.cache_dir = cache_dir or default_cache_dir()
@@ -157,8 +169,26 @@ class TelemetryStore:
         if cursor_vscdb_paths is None:
             cursor_vscdb_paths = default_cursor_vscdb_paths() if t3_db_paths is None and codex_root is None else []
         self.cursor_vscdb_paths = cursor_vscdb_paths
+        self.grok_otel_path = self.cache_dir / "grok_otel_timings.jsonl"
+        self.t3_provider_log_dirs = t3_provider_log_dirs
+        if t3_db_paths is None and codex_root is None:
+            if cursor_sdk_store_roots is None:
+                cursor_sdk_store_roots = [Path.home() / ".cursor/projects"]
+            if grok_cli_roots is None:
+                grok_cli_roots = [Path.home() / ".grok"]
+                if os.getenv("GROK_HOME"):
+                    grok_cli_roots.append(Path(os.environ["GROK_HOME"]).expanduser())
+            if cursor_log_roots is None:
+                cursor_log_roots = [default_cursor_vscdb_paths()[0].parents[2] / "logs"]
+        self.cursor_sdk_store_roots = cursor_sdk_store_roots or []
+        self.grok_cli_roots = grok_cli_roots or []
+        self.cursor_log_roots = cursor_log_roots or []
+        self.cursor_hook_events_path = cursor_hook_events_path or self.cache_dir / "cursor_hook_events.jsonl"
+        self.cursor_account_usage_path = cursor_account_usage_path or self.cache_dir / "cursor_account_usage.json"
+        self.cursor_quota_path = self.cache_dir / "cursor_quota_cache.json"
+        self._cursor_owners = {}
         self._empty_grok_stamps: dict[str, int] = {}
-        self._grok_ids_by_file: dict[str, set[str]] = {}
+        self._grok_windows: dict[str, list[tuple[str, float, float]]] = {}
         # Keep isolated test stores hermetically sealed from host Skydive DB unless explicitly set
         if skydive_root is not None:
             self.skydive_root: Path | None = skydive_root
@@ -960,39 +990,110 @@ class TelemetryStore:
         current_paths: set[str],
         con: sqlite3.Connection | None,
     ) -> list[tuple[Path, ParsedFileResult]]:
-        """Fingerprint DBs including WAL. Only session ownership changes invalidate native bubbles."""
+        """Index local sources before account backfills, including ownership and timing dependencies."""
         t3_paths, t3_sig = t3_db_paths_signature(self.t3_db_paths)
         cursor_paths, cursor_sig = t3_db_paths_signature(self.cursor_vscdb_paths)
+        indexes, index_sig = t3_db_paths_signature(sdk_indexes(self.cursor_sdk_store_roots))
+        stores = [p for index in indexes for p in index.parent.glob("agents/*/store.db")
+                  if safe_child(p, index.parent)]
+        _, store_sig = t3_db_paths_signature(sorted(stores))
+        cli_paths = sorted({path for root in self.grok_cli_roots if not root.is_symlink()
+                            for path, _ in scandir_safe_regular_files(
+                                root if root.name == "sessions" else root / "sessions", ("updates.jsonl",))
+                            if path.name == "updates.jsonl"})
+        cli_paths, cli_sig = t3_db_paths_signature(cli_paths)
+        _, otel_sig = t3_db_paths_signature([self.grok_otel_path])
+        timings = None
+        excluded_runs = set()
+        owned_agents = set()
+        log_dirs = {}
+        log_sigs = {}
+        for path, sig in zip(t3_paths, t3_sig):
+            if path not in self._cursor_owners or self._cursor_owners[path][0] != sig:
+                owners = cursor_ownership(path)
+                if owners is None:
+                    current_paths.update(fp for fp in existing if fp.startswith("grok-build:"))
+                    return []
+                self._cursor_owners[path] = (sig, owners)
+            owners = self._cursor_owners[path][1]
+            excluded_runs.update(rid for _, _, rid in owners if rid)
+            owned_agents.update(sid for _, sid, _ in owners if sid)
+            dirs = self.t3_provider_log_dirs
+            log_dirs[path] = [path.parent / "logs/provider"] if dirs is None else dirs
+            logs = {file for thread in {t for t, _, _ in owners} for file in provider_files(log_dirs[path], thread)}
+            log_sigs[path] = t3_db_paths_signature(sorted(logs))[1]
+        hooks, hook_sig = t3_db_paths_signature([self.cursor_hook_events_path])
+        account, account_sig = t3_db_paths_signature([self.cursor_account_usage_path])
+        desktop_sig = t3_db_paths_signature(desktop_files(self.cursor_log_roots))[1] if hooks else ()
         if con is not None:
-            self._grok_ids_by_file.clear()
-            if self.cursor_vscdb_paths:
-                for sid, fp in con.execute(
-                    "SELECT session_id, file_path FROM sessions WHERE platform='Grok Build' AND client='t3'"
-                ):
-                    self._grok_ids_by_file.setdefault(fp, set()).add(sid)
+            self._grok_windows.clear()
+            for fp, sid, ts, wall in con.execute(
+                "SELECT file_path, session_id, ts, COALESCE(duration_sec,0)+COALESCE(tool_sec,0) "
+                "FROM calls WHERE platform='Grok Build' AND file_path NOT LIKE 'grok-build:account:%'"
+            ):
+                self._grok_windows.setdefault(fp, []).append((sid, ts, ts + wall))
         excluded: set[str] = set()
+        local = {}
+        local_stamps = []
         results = []
-        for kind, paths, signatures in (("t3", t3_paths, t3_sig), ("cursor", cursor_paths, cursor_sig)):
+        for kind, paths, signatures in (
+            ("t3", t3_paths, t3_sig), ("sdk", indexes, index_sig), ("hooks", hooks, hook_sig),
+            ("cursor", cursor_paths, cursor_sig), ("cli", cli_paths, cli_sig), ("account", account, account_sig),
+        ):
             for path, sig in zip(paths, signatures):
                 fp = f"grok-build:{kind}:{path}"
                 current_paths.add(fp)
-                identity = (sig, sorted(excluded)) if kind == "cursor" else sig
+                if kind == "t3":
+                    dependencies = (log_sigs[path], index_sig, store_sig)
+                elif kind == "sdk":
+                    dependencies = (store_sig, sorted(excluded_runs), sorted(owned_agents))
+                elif kind == "hooks":
+                    dependencies = (sorted(excluded), desktop_sig)
+                elif kind == "account":
+                    dependencies = local_stamps
+                elif kind == "cursor":
+                    dependencies = sorted(excluded)
+                else:
+                    dependencies = otel_sig
+                identity = ("v2", sig, dependencies)
                 digest = hashlib.blake2b(repr(identity).encode(), digest_size=8).digest()
                 stamp = int.from_bytes(digest, "big", signed=True)
                 if fp not in existing and self._empty_grok_stamps.get(fp) == stamp:
                     continue
                 if existing.get(fp) == ("Grok Build", stamp, sig[2]):
-                    excluded.update(self._grok_ids_by_file.get(fp, ()))
-                    continue
-                result = parse_t3_grok_build_db(path) if kind == "t3" else parse_cursor_vscdb(path, excluded)
-                if result.io_error:
-                    # Keep ownership and its native exclusions together on transient read failures.
-                    if kind == "cursor" and fp in existing:
-                        return []
-                    excluded.update(self._grok_ids_by_file.get(fp, ()))
+                    if kind != "account":
+                        local_stamps.append((fp, stamp))
+                        for sid, start, end in self._grok_windows.get(fp, ()):
+                            excluded.add(sid)
+                            local.setdefault(sid, []).append((start, end))
                     continue
                 if kind == "t3":
-                    excluded.update(call.session_id for call in result.calls)
+                    result = parse_t3_grok_build_db(path, log_dirs[path], self.cursor_sdk_store_roots)
+                elif kind == "sdk":
+                    result = parse_sdk_index(path, excluded_runs, owned_agents)
+                elif kind == "hooks":
+                    result = parse_cursor_hooks(path, excluded, self.cursor_log_roots)
+                elif kind == "account":
+                    result = parse_cursor_account(path, local)
+                elif kind == "cli":
+                    if timings is None:
+                        timings = load_grok_otel_timings(self.grok_otel_path)
+                    result = parse_grok_cli(path, timings)
+                else:
+                    result = parse_cursor_vscdb(path, excluded)
+                if result.io_error:
+                    # Keep ownership and its native exclusions together on transient read failures.
+                    if kind in ("cursor", "t3", "sdk", "hooks"):
+                        current_paths.update(key for key in existing if key.startswith("grok-build:"))
+                        return []
+                    continue
+                if kind != "account" and result.calls:
+                    local_stamps.append((fp, stamp))
+                    for call in result.calls:
+                        excluded.add(call.session_id)
+                        local.setdefault(call.session_id, []).append(
+                            (call.ts, call.ts + (call.duration_sec or 0) + call.tool_sec)
+                        )
                 if not result.calls and fp not in existing:
                     self._empty_grok_stamps[fp] = stamp
                     continue
@@ -2477,10 +2578,12 @@ class TelemetryStore:
                     new_db_gen = max(new_db_gen, observed_db_gen)
 
                 for _, result in grok_results:
-                    if result.file_path.startswith("grok-build:t3:"):
-                        self._grok_ids_by_file[result.file_path] = {call.session_id for call in result.calls}
+                    if not result.file_path.startswith("grok-build:account:"):
+                        self._grok_windows[result.file_path] = [
+                            (c.session_id, c.ts, c.ts + (c.duration_sec or 0) + c.tool_sec) for c in result.calls
+                        ]
                 for fp in removed_bridge_clean:
-                    self._grok_ids_by_file.pop(fp, None)
+                    self._grok_windows.pop(fp, None)
                     self._bridge_clean_tail.pop(fp, None)
                     self._tail_parse_cache.pop(fp, None)
                 for vp in bridge_clean_del:
@@ -2808,6 +2911,8 @@ class TelemetryStore:
                 native_cache_read_cost_usd=c.native_cache_read_cost_usd,
                 native_cache_write_cost_usd=c.native_cache_write_cost_usd,
             )
+            if c.billed_cost_usd is not None and c.billed_cost_usd > 0:
+                cost = c.billed_cost_usd
             dur_v = float(c.duration_sec) if c.duration_sec is not None else None
             ttft_v = float(c.ttft_sec) if c.ttft_sec is not None else None
             dec_v = float(c.decode_sec) if c.decode_sec is not None else None
