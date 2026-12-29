@@ -324,7 +324,7 @@
       position: fixed;
       top: -9999px;
       left: -9999px;
-      max-width: 318px;
+      max-width: min(318px, calc(100vw - 20px));
       padding: 8px 10px;
       border-radius: 9px;
       background: var(--tip-bg);
@@ -342,7 +342,7 @@
       transform: translateY(3px);
       transition: opacity 110ms ease, transform 110ms ease;
     }
-    #act-ftip { max-width: 240px; padding: 6px 9px; z-index: 9998; white-space: nowrap; }
+    #act-ftip { max-width: min(240px, calc(100vw - 20px)); padding: 6px 9px; z-index: 9998; white-space: nowrap; }
     #global-qpop.show, #act-ftip.show {
       opacity: 1;
       visibility: visible;
@@ -1715,14 +1715,12 @@
     <section id="overview-card" class="card p-3.5 space-y-2.5 relative">
       <div id="kpi-strip" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5"></div>
       <div>
-        <div class="flex flex-wrap items-center justify-between gap-2 mb-1 px-1">
-          <span id="main-title" class="l3 shrink-0"></span>
+        <div class="flex items-center justify-between gap-2 mb-1 px-1">
+          <span id="main-title" class="l3 min-w-0 truncate"></span>
           <div id="ov-mid-slot" class="art-mid-slot mid-lg"></div>
-          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-            <div id="main-legend" class="flex flex-wrap items-center gap-1.5"></div>
-            <button data-zoom="main" class="zoom-btn" title="放大查看趋势图" aria-label="放大查看趋势图"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
-          </div>
+          <button data-zoom="main" class="zoom-btn shrink-0" title="放大查看趋势图" aria-label="放大查看趋势图"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
         </div>
+        <div id="main-legend" class="flex flex-wrap items-center gap-1.5 mb-1.5 px-1"></div>
         <div id="main-chart" class="relative"></div>
       </div>
       <div id="ov-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
@@ -3690,12 +3688,20 @@ function fitArtMidSlots() {
     const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
     const avail = item.slot.clientWidth - padX;
     const cw = avail > 0 ? (item.child.getBoundingClientRect().width || 120) : 0;
-    return { ...item, avail, cw };
+    // A wrapping header may leave the ornament alone or beside only one control.
+    const slot = item.slot;
+    const center = slot.offsetTop + slot.offsetHeight / 2;
+    const wrapped = [slot.previousElementSibling, slot.nextElementSibling].some(el =>
+      el && el.offsetHeight && (center < el.offsetTop || center > el.offsetTop + el.offsetHeight));
+    return { ...item, avail, cw, wrapped };
   });
   // Phase 3 (Writes): trim wings or hide overflowing slots
   const recheck = [];
   for (const m of measurements) {
-    if (m.avail <= 0) continue;
+    if (m.wrapped || m.avail <= 0) {
+      m.slot.style.display = 'none';
+      continue;
+    }
     if (m.avail < m.cw + 14) {
       if (m.wings.length) {
         for (const w of m.wings) w.style.display = 'none';
@@ -8050,7 +8056,7 @@ function buildCallViewData(ser, kpi, selMod) {
   const pfsSeen = new Set();
   let ttlCnt = 0;
   let errCnt = 0;
-  let hasEst = false;
+  const estPfs = new Set();
   for (let i = 0; i < ct.pts.length; i++) {
     const p = ct.pts[i];
     if (!Array.isArray(p) || p.length < 12) continue;
@@ -8081,7 +8087,7 @@ function buildCallViewData(ser, kpi, selMod) {
     else if (ST.kpi === 'tps') val = ST.tpsMetric === 'e2e' ? e2e : ST.tpsMetric === 'otps' ? (otps !== null && otps !== undefined ? otps : null) : vis;
     else if (ST.kpi === 'calls') val = outTok;
     else if (ST.kpi === 'waste') val = isErr ? 100 : 0;
-    if (ST.kpi === 'tps' && ST.tpsMetric === 'otps' && otpsEst) hasEst = true;
+    if (ST.kpi === 'tps' && ST.tpsMetric === 'otps' && otpsEst && val != null) estPfs.add(pf);
     if (cmr === 'ttl_expired') ttlCnt += 1;
     if (isErr) errCnt += 1;
     if (pf) pfsSeen.add(pf);
@@ -8099,53 +8105,76 @@ function buildCallViewData(ser, kpi, selMod) {
     ttlCnt,
     errTotal: Number(ct.errTotal || errCnt),
     errCnt,
-    hasEst: hasEst || Boolean(ST.kpi === 'tps' && ST.tpsMetric === 'otps' && kpi?.rawEst),
+    estPfs,
     pfsPresent: Array.from(pfsSeen),
     pts
   };
 }
 
-function renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, strokeW, dotR, isEstGlobal) {
-  if (!pts || !pts.length) return '';
-  const pfs = new Set(pts.map(p => p.pf));
-  const dashAttr = isEstGlobal ? ' stroke-dasharray="5 3"' : '';
-  if (pfs.size <= 1) {
-    const pf0 = pts[0].pf;
-    const h = hById[pf0] || H_MAP[pf0] || { colKey: 'c' };
-    const col = t[h.colKey] || t.c;
-    const vals = pts.map(p => p.val);
-    return renderGapLine(vals, xAt, yAt, col, strokeW, pts.length <= 72, dotR, sf, true, isEstGlobal ? '5 3' : '');
+function calcNiceAxisBounds(kpiKey, ys, { perCall = false, ttlCnt = 0 } = {}) {
+  if (kpiKey === 'cache') {
+    const low = arrMin(ys, 80);
+    const minY = ttlCnt > 0 || low <= 20 ? 0 : Math.min(80, Math.floor(low / 20) * 20);
+    return { minY, maxY: 100 };
   }
-  const byPfPath = {};
-  const isoDots = [];
-  let prev = null;
-  for (let i = 0; i < pts.length; i++) {
-    const p = pts[i];
-    if (p.val === null || p.val === undefined) {
-      prev = null;
-      continue;
+  if (kpiKey === 'waste' && perCall) return { minY: 0, maxY: 100 };
+  const peak = arrMax(ys, 0);
+  const target = peak > 0 ? peak * 1.1 : 1;
+  const scale = 10 ** Math.floor(Math.log10(target));
+  let maxY = [1, 2, 4, 5, 6, 8, 10].find(n => n * scale >= target) * scale;
+  if (kpiKey === 'waste' || kpiKey === 'calls') maxY = Math.ceil(maxY / 4) * 4;
+  if (kpiKey === 'waste') maxY = Math.min(100, maxY);
+  if (kpiKey === 'tps' && maxY < 10) maxY = [0.4, 0.8, 2, 4, 6, 8, 10].find(n => n >= target);
+  return { minY: 0, maxY };
+}
+
+function fmtAxisY(kpiKey, v) {
+  const compact = n => String(Number(n.toPrecision(4)));
+  if (kpiKey === 'cache' || kpiKey === 'waste') return Math.round(v) + '%';
+  if (kpiKey === 'tps') return String(Number(v.toFixed(1)));
+  if (kpiKey === 'cost') return '$' + compact(v);
+  if (kpiKey === 'tok' && v) return v >= 1000 ? compact(v/1000)+'B' : v >= 1 ? compact(v)+'M' : compact(v*1000)+'k';
+  return v >= 1000 ? compact(v/1000)+'k' : compact(v);
+}
+
+function renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, strokeW, dotR, zoom = false) {
+  if (!pts?.length) return '';
+  const otps = ST.kpi === 'tps' && ST.tpsMetric === 'otps';
+  const prevByPf = new Map(), paths = new Map(), dots = [];
+  function finish(point) {
+    if (!point) return;
+    const { x, y, col, connected } = point;
+    if (!connected) {
+      dots.push(`<circle cx="${x}" cy="${y}" r="${Math.max(2.2, dotR)}" fill="${col}" stroke="${sf}" stroke-width="1.2"/>`);
+    } else if (pts.length <= 96) {
+      dots.push(`<circle cx="${x}" cy="${y}" r="${dotR}" fill="${sf}" stroke="${col}" stroke-width="1.35"/>`);
     }
-    const x = xAt(i), y = yAt(p.val);
+  }
+  pts.forEach((p, i) => {
+    const prev = prevByPf.get(p.pf);
+    if (p.val == null) {
+      finish(prev);
+      prevByPf.delete(p.pf);
+      return;
+    }
     const h = hById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
     const col = t[h.colKey] || t.c;
+    const x = xAt(i).toFixed(1), y = yAt(p.val).toFixed(1);
+    const est = otps && p.otpsEst === true;
     if (prev) {
-      if (!byPfPath[col]) byPfPath[col] = [];
-      byPfPath[col].push(`M${prev.x.toFixed(1)},${prev.y.toFixed(1)}L${x.toFixed(1)},${y.toFixed(1)}`);
-    } else if (i === pts.length - 1 || pts[i + 1].val === null || pts[i + 1].val === undefined) {
-      isoDots.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${Math.max(2.2, dotR)}" fill="${col}" stroke="${sf}" stroke-width="1.2"/>`);
+      const dash = est || prev.est ? ` stroke-dasharray="${zoom ? '7 4' : '5 3'}"` : '';
+      const key = col + dash;
+      if (!paths.has(key)) paths.set(key, { col, dash, segments: [] });
+      paths.get(key).segments.push(`M${prev.x},${prev.y}L${x},${y}`);
+      prev.connected = true;
+      finish(prev);
     }
-    prev = { x, y };
-  }
-  const paths = Object.entries(byPfPath).map(([col, segs]) =>
-    `<path d="${segs.join('')}" fill="none" stroke="${col}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}/>`
-  ).join('');
-  const dots = pts.length <= 96 ? pts.map((p, i) => {
-    if (p.val === null || p.val === undefined) return '';
-    const h = hById[p.pf] || H_MAP[p.pf] || { colKey: 'c' };
-    const col = t[h.colKey] || t.c;
-    return `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(p.val).toFixed(1)}" r="${dotR}" fill="${sf}" stroke="${col}" stroke-width="1.35"/>`;
-  }).join('') : '';
-  return paths + dots + isoDots.join('');
+    prevByPf.set(p.pf, { x, y, col, est, connected: !!prev });
+  });
+  prevByPf.forEach(finish);
+  return Array.from(paths.values(), ({ col, dash, segments }) =>
+    `<path d="${segments.join('')}" fill="none" stroke="${col}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"${dash}/>`
+  ).join('') + dots.join('');
 }
 
 function fmtCallMetricVal(pt, kpiKey, tpsMetric) {
@@ -9657,12 +9686,10 @@ function openChartZoomModal(spec, opts = {}) {
       const pts = callView.pts;
       const n = pts.length;
       const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
-      const rawMaxY = arrMax(ys, 0);
-      const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.15);
-      const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), callView.ttlCnt > 0 ? 0 : 80) - (callView.ttlCnt > 0 ? 0 : 6)) : 0;
+      const { minY, maxY } = calcNiceAxisBounds(ST.kpi, ys, { perCall: true, ttlCnt: callView.ttlCnt });
       const xAt = i => n === 1 ? (pL + W - pR) / 2 : pL + (i / Math.max(1, n - 1)) * (W - pL - pR);
-      const yAt = v => pT + (H - pT - pB) - ((v - minY) / Math.max(0.01, maxY - minY)) * (H - pT - pB);
-      const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const yAt = v => pT + (H - pT - pB) - ((v - minY) / (maxY - minY)) * (H - pT - pB);
+      const fmtY = v => fmtAxisY(ST.kpi, v);
       const tickSet = new Set(pickNiceTickIndices(n, xAt, 96));
       const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
         ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
@@ -9680,7 +9707,7 @@ function openChartZoomModal(spec, opts = {}) {
         + ttlBtn;
       svgInner = `
         ${[0,0.25,0.5,0.75,1].map(f => { const v = minY + f*(maxY-minY); return `<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-10}" y="${yAt(v)+4}" text-anchor="end" fill="${ink3}" font-size="12.5">${fmtY(v)}</text>`; }).join('')}
-        ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 2.1, 3.0, callView.hasEst)}
+        ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 2.1, 3.0, true)}
         ${ttlLines}
         ${errDiamonds}
         <line id="zm-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="3 2" opacity="0"/>
@@ -9736,13 +9763,9 @@ function openChartZoomModal(spec, opts = {}) {
       };
     } else {
       const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
-      const rawMaxY = arrMax(ys, 0);
-      const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.15);
-      const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
       const n = ser.labels.length;
       const xAt = i => n === 1 ? (pL + W - pR) / 2 : pL + (i / Math.max(1, n - 1)) * (W - pL - pR);
-      const yAt = v => pT + (H - pT - pB) - ((v - minY) / Math.max(0.01, maxY - minY)) * (H - pT - pB);
-      const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const fmtY = v => fmtAxisY(ST.kpi, v);
       const fmtV = v => ST.kpi==='cost'?`$${v.toFixed(2)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${v.toFixed(1)}%`:ST.kpi==='calls'?`${v}`:ST.kpi==='tps'?`${v} t/s`:fmtTokM(v);
       const tickSet = new Set(pickNiceTickIndices(n, xAt, 76));
       const showDots = n <= 48;
@@ -9756,6 +9779,8 @@ function openChartZoomModal(spec, opts = {}) {
           }
         }
       }
+      const { minY, maxY } = calcNiceAxisBounds(ST.kpi, ys, { ttlCnt: ttlBucketCnt });
+      const yAt = v => pT + (H - pT - pB) - ((v - minY) / (maxY - minY)) * (H - pT - pB);
       const ttlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, true);
       const errDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s => s.show).map(s => {
         const rArr = s.retryCnt || [];
@@ -10998,7 +11023,7 @@ function render(opts = {}) {
   }
 
   const ser = snap.series;
-  const W=980, H=136, pL=44, pR=16, pT=9, pB=20;
+  const W=980, H=136, pL=44, pR=16, pT=12, pB=20;
   const mainChartKey = `${baseKey}|${ST.kpi}|${ST.mainGran}|${ST.tpsMetric}|${JSON.stringify(ST.visMain)}|${JSON.stringify(ST.zoomOpt)}`;
   const mainChartChanged = mainChartKey !== _lastMainChartKey;
   let activeSeries, xAt, yAt, mainCallCtx = null;
@@ -11060,7 +11085,7 @@ function render(opts = {}) {
           h: { ...selModHarness, id: selMod.id },
           show: true,
           inScope: true,
-          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[selMod.id]?.otpsEst ?? kpi.rawEst),
+          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!selModBucket?.otpsEst,
           vals: pickSeriesVals(selModBucket),
           retryCnt: selModBucket?.retryCnt || [],
           errBreak: selModBucket?.errBreak || null,
@@ -11070,23 +11095,43 @@ function render(opts = {}) {
           h,
           show: ST.visMain[h.id] && (ST.pf === 'all' || ST.pf === h.id),
           inScope: ST.pf === 'all' || ST.pf === h.id,
-          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!(ser.byPf[h.id]?.otpsEst ?? kpi.rawEst),
+          isEst: ST.kpi === 'tps' && ST.tpsMetric === 'otps' && !!ser.byPf[h.id]?.otpsEst,
           vals: pickSeriesVals(ser.byPf[h.id]),
           retryCnt: ser.byPf[h.id]?.retryCnt || [],
           errBreak: ser.byPf[h.id]?.errBreak || null,
           cacheMissBreak: ser.byPf[h.id]?.cacheMissBreak || null
         }));
 
+    if (mainCallView?.pts.length) {
+      for (const series of activeSeries) {
+        series.isEst = selMod ? mainCallView.estPfs.size > 0 : mainCallView.estPfs.has(series.h.id);
+      }
+    }
+    const legendMark = series => {
+      const color = `var(--${series.h.colKey})`;
+      const style = series.isEst ? `border-top:2px dashed ${color};height:0` : `background:${color};height:2px`;
+      return `<i class="w-3 rounded" style="${style}"></i>`;
+    };
+
+    const renderMainLegend = ttlLeg => {
+      document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
+        ? `<span class="leg-btn" style="cursor:default;">${legendMark(activeSeries[0])}${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
+        : activeSeries.map(series => {
+            const h = series.h;
+            const off = !series.show;
+            return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}">${legendMark(series)}${escHtml(h.id)}</button>`;
+          }).join(''))
+        + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
+        + ttlLeg;
+    };
     if (useCallMode && mainCallView && mainCallView.pts.length > 0) {
       const pts = mainCallView.pts;
       const cn = pts.length;
       const ys = pts.map(p => p.val).filter(v => v !== null && v !== undefined);
-      const rawMaxY = arrMax(ys, 0);
-      const maxY = ST.kpi==='cache' ? 102 : ST.kpi==='waste' ? 108 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
-      const minY = ST.kpi==='cache' ? Math.max(0, Math.min(arrMin(ys, 80), mainCallView.ttlCnt > 0 ? 0 : 80) - (mainCallView.ttlCnt > 0 ? 0 : 6)) : 0;
+      const { minY, maxY } = calcNiceAxisBounds(ST.kpi, ys, { perCall: true, ttlCnt: mainCallView.ttlCnt });
       xAt = i => cn===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, cn-1))*(W-pL-pR);
-      yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
-      const fmtY = v => ST.kpi==='cost'?`$${v<0.1?v.toFixed(3):v<10?v.toFixed(2):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      yAt = v => pT + (H-pT-pB) - ((v-minY)/(maxY-minY))*(H-pT-pB);
+      const fmtY = v => fmtAxisY(ST.kpi, v);
       const ttlXs = (ST.kpi === 'cache' && ST.zoomOpt.showTtl)
         ? pts.map((p, i) => p.cmr === 'ttl_expired' ? xAt(i) : null).filter(x => x !== null)
         : [];
@@ -11099,18 +11144,11 @@ function render(opts = {}) {
       const ttlLeg = ST.kpi === 'cache'
         ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${mainCallView.ttlCnt?` (${mainCallView.ttlCnt})`:''}</button>`
         : '';
-      document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
-        ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
-        : activeHarnesses.map(h => {
-            const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
-            return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
-          }).join(''))
-        + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
-        + ttlLeg;
+      renderMainLegend(ttlLeg);
       document.getElementById('main-chart').innerHTML = `
         <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
           ${[minY,(minY+maxY)/2,maxY].map(v=>`<line x1="${pL}" y1="${yAt(v)}" x2="${W-pR}" y2="${yAt(v)}" stroke="${grid}"/><text x="${pL-7}" y="${yAt(v)+3.5}" text-anchor="end" fill="${ink3}" font-size="11">${fmtY(v)}</text>`).join('')}
-          ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 1.5, 1.8, mainCallView.hasEst)}
+          ${renderCallTimelineSvgCurves(pts, xAt, yAt, t, hById, sf, 1.5, 1.8)}
           ${mainTtlLines}
           ${mainErrDiamonds}
           <line id="m-xh" x1="-10" y1="${pT}" x2="-10" y2="${H-pB}" stroke="${ink3}" stroke-dasharray="2 2" opacity="0"/>
@@ -11127,14 +11165,10 @@ function render(opts = {}) {
       mainCallCtx = { pts, pL, pR, t, hById };
     } else {
       const ys = activeSeries.filter(s => s.show).flatMap(s => s.vals).filter(v => v !== null && v !== undefined);
-      const rawMaxY = arrMax(ys, 0);
-      const maxY = ST.kpi==='cache' ? 102 : (rawMaxY <= 0 ? (ST.kpi==='tok'||ST.kpi==='cost' ? 1.0 : 10) : rawMaxY * 1.16);
-      const minY = ST.kpi==='cache' ? Math.max(0, arrMin(ys, 80) - 6) : 0;
       const n = ser.labels.length;
       xAt = i => n===1 ? (pL + W - pR)/2 : pL + (i/Math.max(1, n-1))*(W-pL-pR);
-      yAt = v => pT + (H-pT-pB) - ((v-minY)/Math.max(0.01,maxY-minY))*(H-pT-pB);
       const showDots = n <= 32, dotR = n > 14 ? 1.6 : 2.5;
-      const fmtY = v => ST.kpi==='cost'?`$${v<10?v.toFixed(1):Math.round(v)}`:ST.kpi==='cache'||ST.kpi==='waste'?`${Math.round(v)}%`:ST.kpi==='calls'?(v>=1000?`${(v/1000).toFixed(1)}k`:`${Math.round(v)}`):ST.kpi==='tok'?(v===0?'0':v>=1000?`${(v/1000).toFixed(1)}B`:v>=10?`${Math.round(v)}M`:v>=1?`${v.toFixed(1)}M`:`${Math.round(v*1000)}k`):v.toFixed(1);
+      const fmtY = v => fmtAxisY(ST.kpi, v);
       const ttlBucketXs = [];
       let ttlBucketCnt = 0;
       if (ST.kpi === 'cache') {
@@ -11145,6 +11179,8 @@ function render(opts = {}) {
           }
         }
       }
+      const { minY, maxY } = calcNiceAxisBounds(ST.kpi, ys, { ttlCnt: ttlBucketCnt });
+      yAt = v => pT + (H-pT-pB) - ((v-minY)/(maxY-minY))*(H-pT-pB);
       const mainTtlLines = renderTtlLinesSvg(ttlBucketXs, pT, pB, H, rCol, false);
       const mainErrDiamonds = ST.zoomOpt.showErr ? activeSeries.filter(s=>s.show).map(s => (s.retryCnt||[]).map((rc, i) => {
         const val = s.vals[i];
@@ -11154,14 +11190,7 @@ function render(opts = {}) {
       const ttlLeg = ST.kpi === 'cache'
         ? `<button data-mopt="showTtl" class="leg-btn ${!ST.zoomOpt.showTtl?'off':''}" title="${L('点击显示/隐藏缓存过期竖线','Toggle TTL-expired vertical lines')}"><svg width="9" height="9" viewBox="0 0 10 10"><line x1="5" y1="1" x2="5" y2="9" stroke="${rCol}" stroke-width="1.8" stroke-dasharray="2.2 1.8"/></svg>${L('缓存过期','TTL')}${ttlBucketCnt?` (${ttlBucketCnt})`:''}</button>`
         : '';
-      document.getElementById('main-legend').innerHTML = granSwitch + tpsSubSwitch + (selMod
-        ? `<span class="leg-btn" style="cursor:default;"><i class="w-2.5 h-[2px] rounded" style="background:var(--${selModHarness.colKey})"></i>${escHtml(selMod.id)}${selMod.pf ? ` (${escHtml(selMod.pf)})` : ''}</span>`
-        : activeHarnesses.map(h => {
-            const off = !ST.visMain[h.id] || (ST.pf !== 'all' && ST.pf !== h.id);
-            return `<button data-ml="${escHtml(h.id)}" class="leg-btn ${off?'off':''}"><i class="w-2.5 h-[2px] rounded" style="background:var(--${h.colKey})"></i>${escHtml(h.id)}</button>`;
-          }).join(''))
-        + `<button data-mopt="showErr" class="leg-btn ${!ST.zoomOpt.showErr?'off':''}" title="${L('点击显示/隐藏报错重试菱形标记','Toggle retry diamonds')}"><svg width="9" height="9" viewBox="0 0 10 10"><polygon points="5,1 9,5 5,9 1,5" fill="${wCol}"/></svg>${L('报错/重试','Err/Retry')}</button>`
-        + ttlLeg;
+      renderMainLegend(ttlLeg);
 
       document.getElementById('main-chart').innerHTML = `
         <svg id="m-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[136px] select-none">
@@ -12999,9 +13028,11 @@ function placeFixedTip(el, anchorRect, htmlStr, preferAbove = false) {
   const pw = el.offsetWidth || 240, ph = el.offsetHeight || 60;
   let left = preferAbove ? (anchorRect.left + anchorRect.width / 2 - pw / 2) : (anchorRect.left - 8);
   left = Math.max(10, Math.min(left, window.innerWidth - pw - 10));
-  let top = preferAbove ? (anchorRect.top - ph - 8) : (anchorRect.bottom + 8);
-  if (preferAbove && top < 10) top = anchorRect.bottom + 8;
-  if (!preferAbove && top + ph > window.innerHeight - 10) top = Math.max(10, anchorRect.top - ph - 8);
+  const above = anchorRect.top - 8 - 10;
+  const below = window.innerHeight - anchorRect.bottom - 8 - 10;
+  const useAbove = preferAbove ? above >= ph || above > below : below < ph && above > below;
+  const desired = useAbove ? anchorRect.top - ph - 8 : anchorRect.bottom + 8;
+  const top = Math.max(10, Math.min(desired, window.innerHeight - ph - 10));
   el.style.left = `${Math.round(left)}px`;
   el.style.top = `${Math.round(top)}px`;
 }
@@ -13738,6 +13769,7 @@ document.querySelectorAll('.bgfit-b').forEach(b => {
 });
 
 window.addEventListener('scroll', hideAllFixedTips, { passive: true });
+window.addEventListener('resize', hideAllFixedTips, { passive: true });
 
 let _lastAutoSyncMs = 0;
 let _lastFullRenderMs = Date.now();
