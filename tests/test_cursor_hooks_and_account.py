@@ -409,8 +409,8 @@ function render(state,cloud=false,configured=false,desktop=true) {
     def write_t3_quota(self, path, checked, windows=None):
         if windows is None:
             windows = [
-                {"id": "apiPercentUsed", "usedPercent": 0},
-                {"id": "autoPercentUsed", "usedPercent": .8833},
+                {"id": "apiPercentUsed", "usedPercent": 0, "resetsAt": self.now + 12 * 86400},
+                {"id": "autoPercentUsed", "usedPercent": .8833, "resetsAt": self.now + 11 * 86400},
                 {"id": "totalPercentUsed", "usedPercent": .8508, "resetsAt": self.now + 11 * 86400},
             ]
         path.write_text(json.dumps({
@@ -430,7 +430,8 @@ function render(state,cloud=false,configured=false,desktop=true) {
         self.assertEqual(path.stat().st_mtime_ns, before)
         self.assertEqual((col.w7d.rem, col.w7d.est, col.w7d.reset), (99, 99, "11d 00h"))
         self.assertTrue(col.live_local and col.can_sync)
-        self.assertIn("Cursor Models 99% / Other Models 100%", col.source)
+        self.assertEqual((col.w5h.rem, col.w5h.reset), (100, "12d 00h"))
+        self.assertIn("总计 99%", col.source)
         self.assertNotIn("sensitive", str(col.to_dict()))
         other = self.root / "other.json"
         windows = [{"usedPercent": 35}, {"id": "totalPercentUsed", "usedPercent": True},
@@ -484,3 +485,73 @@ function render(state,cloud=false,configured=false,desktop=true) {
         self.assertGreater(store.aux_revision, rev)
         col, = build_live_snapshot(store)["quotas"]
         self.assertEqual((col["id"], col["liveLocal"], col["w7d"]["rem"]), ("cursor-main", True, 73))
+
+    def test_t3_monthly_pool_priority(self):
+        path = self.root / "cursor.json"
+        windows = [{"id": "totalPercentUsed", "usedPercent": 31}]
+        self.write_t3_quota(path, self.now, windows)
+        single = account.t3_cursor_quota_column([path], self.now)
+        self.assertEqual(single.w7d.rem, 69)
+        self.assertIsNone(single.w5h)
+        windows.extend([{"id": "autoPercentUsed", "usedPercent": 18},
+                        {"id": "apiPercentUsed", "usedPercent": 6}])
+        self.write_t3_quota(path, self.now, windows)
+        dual = account.t3_cursor_quota_column([path], self.now)
+        self.assertEqual((dual.w7d.rem, dual.w5h.rem), (82, 94))
+        self.assertIn("总计 69%", dual.source)
+
+    def test_api_monthly_pools_and_legacy_cache(self):
+        path = self.store.cursor_quota_path
+        plan = self.quota["planUsage"]
+        plan.update(autoPercentUsed=18, apiPercentUsed=6)
+        data = account._quota(self.quota)
+        self.assertEqual([data[k] for k in ("rem", "auto_rem", "api_rem", "overall_rem")], [82, 82, 94, 75])
+        path.write_text(json.dumps(data))
+        col = account.quota_column(path, self.now)
+        self.assertEqual((col.w7d.rem, col.w5h.rem), (82, 94))
+        self.assertEqual(col.w7d.reset_ts, col.w5h.reset_ts)
+        self.assertEqual(col.source, "Cursor Dashboard API · Overall 75%")
+        path.write_text(json.dumps(dict(rem=0, synced_ts=self.now)))
+        legacy = account.quota_column(path, self.now)
+        self.assertEqual(legacy.w7d.rem, 0)
+        self.assertIsNone(legacy.w5h)
+        for key in ("autoPercentUsed", "apiPercentUsed", "totalPercentUsed"):
+            for invalid in (-1, 101, True, float("nan")):
+                with self.assertRaises(ValueError):
+                    account._quota({"planUsage": {key: invalid}})
+        self.assertEqual(account._quota({"planUsage": {"totalSpend": 10, "limit": 40}})["rem"], 75)
+        self.assertEqual(account._quota({"planUsage": {"autoPercentUsed": 100, "apiPercentUsed": 0}})["rem"], 0)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required")
+    def test_monthly_quota_markup(self):
+        from agent_confluo.demo_data import build_demo_snapshot
+
+        demo = next(q for q in build_demo_snapshot()["quotas"] if q["id"] == "cursor-main")
+        self.assertEqual((demo["w7d"]["rem"], demo["w5h"]["rem"]), (82, 94))
+        html = (Path(__file__).resolve().parents[1] / "agent_confluo/web/index.html").read_text(encoding="utf-8")
+        tr = html[html.index("function trDyn("):html.index("function thName(")]
+        start = html.index("quotaCols.map(q => {")
+        render = html[start:html.index("}).join('')", start) + 2]
+        js = tr + """
+const assert = require('node:assert/strict');
+const _EXACT_EN={}, _DEMO_TITLES_EN={}, escHtml=String, ep='~';
+let en;
+const isEn=()=>en, L=(zh,eng)=>en?eng:zh;
+const render=quotaCols=>""" + render + """[0];
+for(en of [true,false]) {
+  const q={id:'cursor-main', label:'Grok Build', plan:'Cursor',liveLocal:true,
+    source:'本地 T3 缓存 (~/.t3/caches/cursor.json) · 总计 99%（零网络请求）',
+    rem7:99,w7d:{reset:'11d 16h'},rem5:100,w5h:{reset:'11d 16h'}};
+  const dual=render([q]).replace(/data-tip="([^"]*)"/g, (_,tip)=>decodeURIComponent(tip));
+  for(const part of ['30d 99%',L('自家','Own'),L('其他模型','Other models'),
+      L('30d 自家模型池','30d Cursor Models'),L('30d 其他模型池','30d Other Models'),
+      L('总计 99%','Overall 99%'),L('本地实测','Local disk')]) assert.ok(dual.includes(part),part);
+  assert.ok(!dual.includes('5h'));
+  q.w5h=null;
+  const single=render([q]);
+  assert.ok(single.includes(encodeURIComponent(L('30d 月度额度','30d Monthly Quota'))));
+  assert.ok(!single.includes(L('自家','Own')));
+  assert.equal(single.match(/q-bar-fill/g).length,1);
+}
+"""
+        subprocess.run(["node", "-e", js], check=True)

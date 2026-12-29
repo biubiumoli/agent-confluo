@@ -203,7 +203,7 @@ _DEMO_QUOTAS: list[dict[str, Any]] = [
         "plan": "Cursor Pro",
         "source": "演示数据 · Cursor 账期额度",
         "w7d": {"rem": 82, "est": 82, "reset": "12d 04h", "syncedReset": "12d 04h"},
-        "w5h": None,
+        "w5h": {"rem": 94, "est": 94, "reset": "12d 04h", "syncedReset": "12d 04h"},
         "canSync": True,
         "liveLocal": False,
         "isEst": False,

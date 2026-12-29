@@ -2254,7 +2254,8 @@ const HARNESSES = [
     ttft:'1.05s', speed:'36 / 165', stepOut:'4,242 tok', waste:'2.4%',
     quotaCols:[
       { id:'cursor-main', label:'Grok Build', plan:'Cursor Pro', source:'演示数据 · Cursor 账期额度',
-        w7d:{ rem:82, est:82, reset:'12d 04h', syncedReset:'12d 04h' }, w5h:null, canSync:true, liveLocal:false }
+        w7d:{ rem:82, est:82, reset:'12d 04h', syncedReset:'12d 04h' },
+        w5h:{ rem:94, est:94, reset:'12d 04h', syncedReset:'12d 04h' }, canSync:true, liveLocal:false }
     ]
   }
 ];
@@ -2895,7 +2896,7 @@ function trDyn(val) {
   if (_DEMO_TITLES_EN[s]) return _DEMO_TITLES_EN[s];
   let m;
   if (s.includes(' · ') && /^(Cursor|AGY|Codex) /.test(s) && (s.includes('仍显示旧缓存') || s.includes('未找到'))) return s.split(' · ').map(trDyn).join(' · ');
-  if (s.startsWith('本地 T3 缓存 (')) return s.replace('本地 T3 缓存', 'Local T3 cache').replace('（零网络请求）', ' (no network requests)');
+  if (s.startsWith('本地 T3 缓存 (')) return s.replace('本地 T3 缓存', 'Local T3 cache').replace('总计', 'Overall').replace('（零网络请求）', ' (no network requests)');
   if (s === '认证失败，仍显示旧缓存') return 'Authentication failed, showing cached data';
   if ((m = s.match(/^(Cursor|AGY|Codex) (.+仍显示旧缓存|未找到 .+ CLI)$/)) && !s.includes('已同步；')) return `${m[1]}: ${trDyn(m[2])}`;
   if ((m = s.match(/^(Codex|AGY) 已同步；(AGY|Codex) (.+)$/))) return `${m[1]} synced; ${m[2]}: ${trDyn(m[3])}`;
@@ -10726,12 +10727,12 @@ function render(opts = {}) {
             const skyTipBlock = skyQ
               ? `<div style="margin-top:4px;padding-top:3px;border-top:1px dashed var(--edge)"><strong style="color:var(--r-tx)">${L('共享池已用拆分 · 含 Skydive','Shared Pool Used Split · Incl. Skydive')}</strong><div>• Skydive ${L('活跃时长','active')}: <strong>${skyQ.activeHours}h</strong> (${skyQ.sessions}${L('会话',' sess')} · ${skyQ.taskCount}${L('任务',' tasks')} · ${Number(skyQ.commands||0).toLocaleString()}${L('操控',' cmds')})</div>${skyInLine}${skyCalLine}${skySplitLine}${skyRunsHtml}</div>`
               : '';
-            const tip7 = `<strong>${escHtml(qLbl)} · ${cursorCycle ? L('账期额度','Billing cycle quota') : L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${snapTimeLine}${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
-            const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div>${snapTimeLine}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
+            const tip7 = `<strong>${escHtml(qLbl)} · ${cursorCycle ? (has5 ? L('30d 自家模型池','30d Cursor Models') : L('30d 月度额度','30d Monthly Quota')) : L('7d 周额度','7d Weekly Quota')} (${escHtml(qPlan)})</strong><div>${has7 ? L(`剩余 ${q.rem7}%（${modeTag}）· ${escHtml(r7Txt)}`, `${q.rem7}% remaining (${modeTag}) · ${escHtml(r7Txt)}`) : `${escHtml(r7Txt)} (${modeTag})`}</div>${snapTimeLine}${skyTipBlock}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>`;
+            const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${cursorCycle ? L('30d 其他模型池','30d Other Models') : L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div>${snapTimeLine}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
             const approx7 = (q.isEst || isExpired) ? ep : '';
             const approx5 = (q.isEst || isExpired) ? ep : '';
             const val7Html = has7
-              ? `${cursorCycle ? L('账期','Cycle') : '7d'} ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
+              ? `${cursorCycle ? '30d' : '7d'} ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
               : `<span class="p-lbl font-normal">${escHtml(w7Reset)}</span>`;
             const skySubRow = skyQ ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
@@ -10748,7 +10749,7 @@ function render(opts = {}) {
               <div class="min-w-0 space-y-1.5">
                 <div class="q-tip-host min-w-0" data-tip="${encodeURIComponent(tip7)}">
                   <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}${staleBadgeHtml}</span>
+                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${cursorCycle && has5 ? `<span class="p-lbl font-normal">${L('自家','Own')}</span>` : ''}${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}${staleBadgeHtml}</span>
                     <span class="p-val shrink-0" style="color:${(low7||isExpired)?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
                   </div>
                   <div class="q-bar-track mt-1"><div class="q-bar-fill" style="width:${has7?q.rem7:0}%;background:${(low7||isExpired)?'var(--w)':col};${isExpired?'opacity:0.48;':''}"></div></div>
@@ -10757,7 +10758,7 @@ function render(opts = {}) {
                 ${q.w5h ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip5)}">
                   <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl">${L('5h 短窗口', '5h window')}</span>
+                    <span class="p-lbl">${cursorCycle ? L('其他模型', 'Other models') : L('5h 短窗口', '5h window')}</span>
                     <span class="p-val shrink-0" style="color:${(low5||isExpired)?'var(--w-tx)':'var(--ink2)'}">${has5?`${approx5}${q.rem5}%`:'—'} <span class="p-lbl font-normal">· ${escHtml(w5Reset)}</span></span>
                   </div>
                   <div class="q-bar-track mt-0.5"><div class="q-bar-fill" style="width:${has5?q.rem5:0}%;background:${(low5||isExpired)?'var(--w)':col};opacity:${isExpired?'0.45':'0.72'}"></div></div>

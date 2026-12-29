@@ -62,14 +62,29 @@ def _quota(data):
     plan = data["planUsage"]
     used = _number(plan.get("totalSpend", 0))
     limit = _number(plan.get("limit", 0))
-    pct = plan.get("totalPercentUsed")
-    if pct is None:
+    pools = {}
+    for field, key in (("autoPercentUsed", "auto_rem"), ("apiPercentUsed", "api_rem"),
+                       ("totalPercentUsed", "overall_rem")):
+        if field in plan:
+            pct = _number(plan[field])
+            if pct > 100:
+                raise ValueError
+            pools[key] = round(100 - pct)
+    if not pools:
         if not limit or "totalSpend" not in plan:
             raise ValueError
-        pct = 100 * used / limit
-    return dict(rem=max(0, round(100 - _number(pct))), reset=parse_ts(data.get("billingCycleEnd")),
+        pools["overall_rem"] = max(0, round(100 - 100 * used / limit))
+    if "auto_rem" in pools and "api_rem" in pools:
+        rem = pools["auto_rem"]
+    else:
+        rem = pools.get("overall_rem", pools.get("auto_rem", pools.get("api_rem")))
+    return dict(rem=rem, reset=parse_ts(data.get("billingCycleEnd")),
                 plan=safe_id(data.get("plan")) or "Cursor", used_cents=used, limit_cents=limit,
-                synced_ts=time.time())
+                synced_ts=time.time(), **pools)
+
+
+def _window(rem, reset, now):
+    return QuotaWindow(rem, rem, format_reset_countdown(reset, rem, now_ts=now), reset)
 
 
 def _event(row, start, end):
@@ -160,14 +175,22 @@ def quota_column(path, now):
     if not isinstance(data, dict):
         return None
     try:
-        rem = int(_number(data["rem"]))
         reset = parse_ts(data.get("reset"))
         ts = parse_ts(data["synced_ts"])
-        if not ts or rem > 100:
+        pools = {key: round(value) for key in ("rem", "auto_rem", "api_rem", "overall_rem")
+                 if type(value := data.get(key)) in (int, float) and 0 <= value <= 100}
+        if not ts or "rem" not in pools:
             return None
+        rem = pools["rem"]
+        other = None
+        source = "Cursor Dashboard API"
+        if "auto_rem" in pools and "api_rem" in pools:
+            rem = pools["auto_rem"]
+            other = _window(pools["api_rem"], reset, now)
+            if "overall_rem" in pools:
+                source += f" · Overall {pools['overall_rem']}%"
         return QuotaColumn("cursor-main", "Grok Build", "Grok Build", safe_id(data.get("plan")) or "Cursor",
-                           "Cursor Dashboard API", w7d=QuotaWindow(rem, rem, format_reset_countdown(reset, rem, now), reset),
-                           can_sync=True, synced_ts=ts)
+                           source, w7d=_window(rem, reset, now), w5h=other, can_sync=True, synced_ts=ts)
     except (KeyError, ValueError, OverflowError):
         return None
 
@@ -220,14 +243,19 @@ def t3_cursor_quota_column(paths: list[Path], now: float) -> QuotaColumn | None:
                     valid.setdefault(win.get("id"), (round(100.0 - used), win))
             if not valid:
                 continue
-            rem, primary = valid.get("totalPercentUsed") or valid.get("autoPercentUsed") or next(iter(valid.values()))
-            reset = parse_ts(primary.get("resetsAt"))
             source = "本地 T3 缓存 (~/.t3/caches/cursor.json)"
+            other = None
             if "autoPercentUsed" in valid and "apiPercentUsed" in valid:
-                source += f" · Cursor Models {valid['autoPercentUsed'][0]}% / Other Models {valid['apiPercentUsed'][0]}%"
+                rem, primary = valid["autoPercentUsed"]
+                api_rem, api = valid["apiPercentUsed"]
+                other = _window(api_rem, parse_ts(api.get("resetsAt")), now)
+                if "totalPercentUsed" in valid:
+                    source += f" · 总计 {valid['totalPercentUsed'][0]}%"
+            else:
+                rem, primary = valid.get("totalPercentUsed") or valid.get("autoPercentUsed") or next(iter(valid.values()))
             latest = QuotaColumn(
                 "cursor-main", "Grok Build", "Grok Build", "Cursor", source + "（零网络请求）",
-                w7d=QuotaWindow(rem, rem, format_reset_countdown(reset, rem, now_ts=now), reset),
+                w7d=_window(rem, parse_ts(primary.get("resetsAt")), now), w5h=other,
                 can_sync=True, live_local=True, synced_ts=checked,
             )
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
