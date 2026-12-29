@@ -183,7 +183,7 @@ def sdk_runs(index):
         if not {"run_id", "agent_id", "status", "usage_json", "model", "started_at", "finished_at"} <= cols:
             return {}
         select = [f"r.{k}" if k in cols else f"NULL AS {k}" for k in
-                  ("request_id", "latest_checkpoint_ref_json")]
+                  ("request_id", "latest_checkpoint_ref_json", "model_params_json")]
         select.extend(f"a.{k}" if k in agents else f"NULL AS {k}" for k in ("name", "workspace_ref"))
         join = "LEFT JOIN agents a ON a.agent_id=r.agent_id" if agents else ""
         rows = con.execute(f"""SELECT r.run_id,r.agent_id,r.model,r.status,r.started_at,r.finished_at,

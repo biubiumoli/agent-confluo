@@ -173,6 +173,76 @@ class GrokBuildTests(unittest.TestCase):
                 long = compute_cost_and_savings(model, 200000, 160000, 40000, 2000)[0]
                 self.assertAlmostEqual(long, 2 * multiplier * base)
 
+    def test_grok_platform_pricing_and_fast_aliases(self):
+        for tokens in (200000, 200001, 220000, 256000, 256001, 260000):
+            for platform in ("Grok Build", "Pi", ""):
+                threshold = 256000 if platform == "Grok Build" else 200000
+                factor = 2 if tokens > threshold else 1
+                expected = (2 * (tokens - 10000) + .5 * 10000 + 6 * 1000) / 1e6 * factor
+                for model, tier, speed in [("grok-4.7", "", 1), ("grok-4.7", "fast", 2),
+                                           ("grok-4.7-fast", "", 2), ("xai/grok-4.7-high-fast", "fast", 2)]:
+                    with self.subTest(tokens=tokens, platform=platform, model=model, tier=tier):
+                        cost, saved = compute_cost_and_savings(model, tokens - 10000, 10000, 0, 1000,
+                                                               platform=platform, service_tier=tier)
+                        self.assertAlmostEqual(cost, expected * speed)
+                        self.assertAlmostEqual(saved, .015 * factor * speed)
+        for version in ("4.7", "4.6", "4.5", "4.3", "4.20"):
+            for suffix in ("-fast", "-high-fast"):
+                model = f"xai/grok-{version}{suffix}"
+                self.assertEqual(format_model_label(model, "Pi"), (f"Pi · Grok {version}", "fast"))
+                self.assertEqual(format_model_label(model, "Grok Build"), (f"Grok {version}", "fast"))
+        for model, expected in [("grok-4-fast", .75), ("grok-4-1-fast", .75), ("grok-code-fast", 3.2)]:
+            for tier in ("", "fast"):
+                cost, _ = compute_cost_and_savings(model, 1000000, 1000000, 0, 1000000, service_tier=tier)
+                self.assertAlmostEqual(cost, expected)
+
+    def test_grok_fast_sources(self):
+        from agent_confluo.parsers.grok_build import parse_cursor_hooks, parse_sdk_index
+
+        def check(calls):
+            self.assertTrue(calls)
+            for call in calls:
+                self.assertEqual((call.service_tier, call.model_sub), ("fast", "fast"))
+
+        for options in ({"options": {"fast": True}}, {"fast": "true"}, {}):
+            with contextlib.closing(sqlite3.connect(self.t3)) as db:
+                model = "grok-4.7" if options else "grok-4.7-high-fast"
+                db.execute("UPDATE orchestration_v2_projection_runs SET payload_json=? WHERE provider='cursor'",
+                           (json.dumps({"modelSelection": {"model": model, **options}}),))
+                db.commit()
+            check(parse_t3_grok_build_db(self.t3).calls)
+        with contextlib.closing(sqlite3.connect(self.t3)) as db:
+            db.execute("UPDATE orchestration_v2_projection_runs SET payload_json=? WHERE provider='cursor'",
+                       (json.dumps({"modelSelection": {"model": "grok-4.7"}}),))
+            db.commit()
+        index = self.make_sdk()
+        with contextlib.closing(sqlite3.connect(index)) as db:
+            db.execute("ALTER TABLE runs ADD COLUMN model_params_json TEXT")
+            db.execute("UPDATE runs SET model_params_json=?", (json.dumps([{"id": "fast", "value": "true"}]),))
+            db.commit()
+        check(parse_sdk_index(index).calls)
+        logs = self.t3.parent / "logs/provider"
+        logs.mkdir(parents=True)
+        path = logs / "events.cursor.log"
+        path.write_text("".join(self.protocol_lines()).replace('"inputTokens": 120000', '"inputTokens": 220000'))
+        check(parse_t3_grok_build_db(self.t3, [logs], [index.parent]).calls)
+        self.store.sync()
+        with contextlib.closing(self.store._connect(readonly=True)) as db:
+            rows = db.execute("SELECT model_sub, cost_usd FROM calls").fetchall()
+            self.assertEqual(len(rows), 2)
+            for sub, cost in rows:
+                self.assertEqual(sub, "fast")
+                self.assertAlmostEqual(cost, 2 * (.24 + .05 + .0018))
+        for value in (True, "true", False, "false"):
+            hook = self.store.cursor_hook_events_path
+            hook.write_text(json.dumps(dict(event="stop", ts=self.now, conversation_id="session",
+                                            model="grok-4.7", model_params={"fast": value}, output_tokens=50)))
+            call, = parse_cursor_hooks(hook).calls
+            if value in (True, "true"):
+                check([call])
+            else:
+                self.assertEqual(call.service_tier, "")
+
     def make_sdk(self):
         import hashlib
 

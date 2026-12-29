@@ -11,7 +11,7 @@ import sqlite3
 import sys
 
 from ..models import CallEvent, ParsedFileResult, SessionMeta
-from ..pricing import format_model_label
+from ..pricing import format_model_label, grok_fast_model
 from .cursor_store import RunTiming, agent_stores, sdk_indexes, sdk_runs, timing_for
 from .common import (
     clean_title, is_safe_regular_file, open_third_party_sqlite_ro_with_state,
@@ -48,7 +48,21 @@ def _union_seconds(intervals: list[tuple[float, float]]) -> float:
     return total
 
 
-def _event(sid: str, cid: str, ts: float, model: str, client: str, usage: dict) -> CallEvent | None:
+def _fast_enabled(params) -> bool:
+    if isinstance(params, (str, bytes)):
+        try:
+            params = json.loads(params)
+        except (ValueError, RecursionError):
+            return False
+    for item in params if isinstance(params, list) else (params,):
+        if isinstance(item, dict):
+            value = item.get("value") if item.get("id") == "fast" else item.get("fast")
+            if value is True or value == "true":
+                return True
+    return False
+
+
+def _event(sid: str, cid: str, ts: float, model: str, client: str, usage: dict, *, fast=False) -> CallEvent | None:
     inp = safe_int(usage.get("inputTokens"))
     out = safe_int(usage.get("outputTokens"))
     if not (inp or out) or not ts or not sid or inp + out > 2**63 - 1:
@@ -58,9 +72,10 @@ def _event(sid: str, cid: str, ts: float, model: str, client: str, usage: dict) 
     if read + write + out > 2**63 - 1:
         return None
     label, sub = format_model_label(model, _PLATFORM)
+    tier = "fast" if grok_fast_model(model, fast) else ""
     return CallEvent(
         platform=_PLATFORM, session_id=sid, call_id=cid, ts=ts, model_raw=model,
-        model_display=label, model_sub=sub, client=client,
+        model_display=label, model_sub=tier or sub, client=client, service_tier=tier,
         uncached_input=max(0, inp - read - write), cache_read_tokens=read,
         cache_write_tokens=write, output_tokens=out,
         reasoning_tokens=min(out, safe_int(usage.get("reasoningTokens"))),
@@ -118,7 +133,8 @@ def parse_t3_grok_build_db(db_path: Path, t3_provider_log_dirs=None, cursor_sdk_
             for cid, thread, start, stop, raw, provider, run, title, node, run_id in rows:
                 meta = _obj(provider)
                 sid = str(_obj(meta.get("nativeThreadRef")).get("nativeId") or thread)
-                model = str(_obj(_obj(run).get("modelSelection")).get("model") or "grok")
+                selection = _obj(_obj(run).get("modelSelection"))
+                model = str(selection.get("model") or "grok")
                 turn = _obj(raw)
                 rid = str(_obj(turn.get("nativeTurnRef")).get("nativeId") or run_id)
                 if covered_run_ids is not None:
@@ -127,10 +143,12 @@ def parse_t3_grok_build_db(db_path: Path, t3_provider_log_dirs=None, cursor_sdk_
                     logs[thread] = _protocol(roots, thread)
                 steps = logs[thread].get(rid, {})
                 timing = timing_for(runs[rid], stores) if steps and rid in runs else RunTiming()
-                calls = list(_step_calls(steps, sid, model, timing))
+                fast = (_fast_enabled(selection.get("options")) or _fast_enabled(selection)
+                        or _fast_enabled(runs.get(rid, {}).get("model_params_json")))
+                calls = list(_step_calls(steps, sid, model, timing, fast=fast))
                 usage = _obj(turn.get("turnTokenUsage"))
                 begin, end = parse_ts(start), parse_ts(stop)
-                call = _event(sid, cid, begin or end, model, "t3", usage)
+                call = _event(sid, cid, begin or end, model, "t3", usage, fast=fast)
                 if not calls and not call:
                     continue
                 if calls:
@@ -287,7 +305,7 @@ def _protocol(roots, thread):
     return runs
 
 
-def _step_calls(steps, sid, model, timing):
+def _step_calls(steps, sid, model, timing, *, fast=False):
     offset = 0
     for ordinal, (cid, step) in enumerate(steps.items()):
         end = step["end"]
@@ -314,7 +332,7 @@ def _step_calls(steps, sid, model, timing):
         raw = round(max(0, raw), 3)
         tool_wall = max(0, end - tools) if tools else 0.0
         duration = round((ttft or 0) + raw, 3)
-        call = _event(sid, cid, round(end - tool_wall - duration, 3), model, "t3", step["usage"])
+        call = _event(sid, cid, round(end - tool_wall - duration, 3), model, "t3", step["usage"], fast=fast)
         if not call:
             continue
         valid = raw >= 0.2 and call.output_tokens >= 20 and call.output_tokens / raw <= 800
@@ -351,7 +369,8 @@ def parse_sdk_index(path, excluded_run_ids=None, excluded_agents=None):
         if run["status"] != "FINISHED" or rid in (excluded_run_ids or ()) or sid in (excluded_agents or ()):
             continue
         start, end = parse_ts(run["started_at"]), parse_ts(run["finished_at"])
-        call = _event(sid, rid, start or end, run["model"] or "grok", "native", _obj(run["usage_json"]))
+        call = _event(sid, rid, start or end, run["model"] or "grok", "native", _obj(run["usage_json"]),
+                      fast=_fast_enabled(run.get("model_params_json")))
         if call:
             timing = timing_for(run, stores)
             _active_duration(call, start, end, timing.tools)
@@ -516,6 +535,8 @@ def parse_cursor_hooks(path, excluded_session_ids=None, log_roots=()):
             if event == "stop":
                 pending.pop(sid, None)
         group = groups.setdefault((sid, gid), {})
+        if _fast_enabled(row.get("model_params")):
+            group["fast"] = True
         model = safe_id(row.get("model_id")) or safe_id(row.get("model"))
         if model:
             group["model"] = model
@@ -544,7 +565,8 @@ def parse_cursor_hooks(path, excluded_session_ids=None, log_roots=()):
             start = end
         inp, out, read, write = group["usage"]
         call = _event(sid, f"hook:{sid}:{gid}", start, group.get("model", "grok"), "native",
-                      dict(inputTokens=inp, outputTokens=out, cacheReadTokens=read, cacheWriteTokens=write))
+                      dict(inputTokens=inp, outputTokens=out, cacheReadTokens=read, cacheWriteTokens=write),
+                      fast=group.get("fast", False))
         if not call:
             continue
         call.has_native_timing = True

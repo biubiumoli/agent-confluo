@@ -262,6 +262,18 @@ def has_specific_model_rate(model_raw: str) -> bool:
     return hit is not None and hit[0] not in _GENERIC_FAMILY_PREFIXES
 
 
+_GROK_FLAGSHIP = re.compile(r"^(grok-4(?:\.[7653]|[.-]20))(?=$|[-@:])")
+_GROK_FAST_SKU = re.compile(r"^grok-(?:4-1|4|code)-fast(?:$|[-@:])")
+
+
+@lru_cache(maxsize=4096)
+def grok_fast_model(model_raw: str, fast: bool = False) -> str:
+    """Return the flagship base ID for Fast mode, never a standalone Fast SKU."""
+    model = normalize_model_id(model_raw)
+    match = _GROK_FLAGSHIP.match(model)
+    return match[1] if match and (fast or model.endswith("-fast")) else ""
+
+
 def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
     """Return official API billing multiplier for a provider service tier.
 
@@ -270,8 +282,12 @@ def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
     - `flex` = `0.5x`
     """
     st = (service_tier or "").strip().lower()
+    if not st and grok_fast_model(model_raw):
+        st = "fast"
     if st in ("priority", "fast"):
         m = normalize_model_id(model_raw)
+        if st == "fast" and _GROK_FAST_SKU.match(m):
+            return 1.0
         if m.startswith("gemini"):
             return 1.8
         return 2.0
@@ -280,18 +296,21 @@ def service_tier_multiplier(service_tier: str, model_raw: str = "") -> float:
     return 1.0
 
 
-def long_context_multipliers(model_raw: str, total_input: int) -> tuple[float, float]:
+def long_context_multipliers(model_raw: str, total_input: int, *, platform: str = "") -> tuple[float, float]:
     """Return `(input_mult, output_mult)` for published long-context pricing tiers.
 
     - OpenAI flagship/GPT-6 models (`gpt-6*`, `gpt-5.6*`, `gpt-5.4` non-mini/nano):
       requests with `total_input > 272_000` bill 2.0x input/cached-input and 1.5x output.
+    - Grok flagships: 2x above 256k on Grok Build, 200k elsewhere.
     - Google `gemini-2.5-pro`: requests with `total_input > 200_000` bill 2.0x input/cached-input and 1.5x output.
     - Gemini 4 and Claude 4/5 have flat context pricing (no >200K surcharge).
     """
     if total_input <= 200_000:
         return 1.0, 1.0
     m = normalize_model_id(model_raw)
-    if re.match(r"^grok-4(?:\.[7653]|[.-]20)(?:$|[-@:])", m):
+    if _GROK_FLAGSHIP.match(m):
+        if platform == "Grok Build" and total_input <= 256_000:
+            return 1.0, 1.0
         return 2.0, 2.0
     if m.startswith("gemini-2.5-pro"):
         return 2.0, 1.5
@@ -326,6 +345,7 @@ def compute_cost_and_savings(
     native_cost_usd: float | None = None,
     service_tier: str = "",
     *,
+    platform: str = "",
     cache_write_1h: int = 0,
     call_ts: float | None = None,
     native_input_cost_usd: float | None = None,
@@ -346,7 +366,7 @@ def compute_cost_and_savings(
 
     tier_mult = service_tier_multiplier(service_tier, model_raw)
     total_in = max(0, uncached_input) + max(0, cache_read) + max(0, cache_write)
-    lc_in_mult, lc_out_mult = long_context_multipliers(model_raw, total_in)
+    lc_in_mult, lc_out_mult = long_context_multipliers(model_raw, total_in, platform=platform)
     in_mult = tier_mult * lc_in_mult
     out_mult = tier_mult * lc_out_mult
 
@@ -427,8 +447,10 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
 
     normalized = normalize_model_id(raw)
     if normalized.startswith(("grok", "composer")):
-        label = normalized.replace("grok-4-20", "grok-4.20").replace("grok-4-1-fast", "grok-4.1-fast")
-        return _finish(label.replace("-", " ").title(), "std")
+        fast_base = grok_fast_model(normalized)
+        label = (fast_base or normalized).replace("grok-4-20", "grok-4.20").replace("grok-4-1-fast", "grok-4.1-fast")
+        display, sub = _finish(label.replace("-", " ").title(), "std")
+        return display, "fast" if fast_base else sub
 
     # Antigravity / Gemini
     if low.startswith("gemini-4-neon"):

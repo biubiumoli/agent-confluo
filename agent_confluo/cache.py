@@ -1070,7 +1070,7 @@ class TelemetryStore:
                     dependencies = sorted(excluded)
                 else:
                     dependencies = otel_sig
-                identity = ("v2", sig, dependencies)
+                identity = ("v3", sig, dependencies)
                 digest = hashlib.blake2b(repr(identity).encode(), digest_size=8).digest()
                 stamp = int.from_bytes(digest, "big", signed=True)
                 if fp not in existing and self._empty_grok_stamps.get(fp) == stamp:
@@ -2920,6 +2920,7 @@ class TelemetryStore:
                 c.output_tokens,
                 native_cost_usd=c.native_cost_usd,
                 service_tier=c.service_tier,
+                platform=c.platform,
                 cache_write_1h=c.cache_write_1h_tokens,
                 call_ts=c.ts,
                 native_input_cost_usd=c.native_input_cost_usd,
