@@ -14,9 +14,13 @@ def section(start, end):
 
 class OverviewTests(unittest.TestCase):
     def test_layout_and_wiring(self):
-        header = section('<span id="main-title"', '<div id="main-chart"')
-        self.assertLess(header.index('id="ov-mid-slot"'), header.index('data-zoom="main" class="zoom-btn shrink-0"'))
-        self.assertIn('</button>\n        </div>\n        <div id="main-legend"', header)
+        header = section('<section id="overview-card"', '<div id="main-chart"')
+        self.assertIn('flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 mb-1.5 px-1', header)
+        self.assertIn('id="main-title" class="l3 shrink-0 max-w-full truncate"', header)
+        self.assertIn('flex flex-wrap items-center justify-end gap-1.5 ml-auto shrink-0 max-w-full', header)
+        self.assertLess(header.index('id="ov-mid-slot"'), header.index('id="main-legend"'))
+        self.assertLess(header.index('id="main-legend"'), header.index('data-zoom="main" class="zoom-btn shrink-0"'))
+        self.assertIn('else if (mainChartChanged || headerChanged) {\n    scheduleFitArtMidSlots();', HTML)
         self.assertEqual(HTML.count("calcNiceAxisBounds(ST.kpi,"), 4)
         self.assertEqual(HTML.count("renderMainLegend(ttlLeg)"), 2)
         self.assertNotRegex(HTML, r"'(?:cache|waste)'\s*\?\s*(?:102|108)\b")
@@ -30,6 +34,53 @@ class OverviewTests(unittest.TestCase):
               + section("function buildCallViewData(", "function fmtCallMetricVal(")
               + section("function placeFixedTip(", "function hideFixedTip(") + code)
         subprocess.run(["node"], input=js, text=True, check=True)
+
+    def test_sticker_union_and_wrap_recovery(self):
+        self.run_js(section("function fitArtMidSlots()", "function syncDynamicArtSlots(") + """
+const child = left => ({getBoundingClientRect:()=>({left,right:left+30,width:30})});
+const slot = {children:[child(10),child(60)],style:{},querySelectorAll:()=>[],
+  previousElementSibling:{offsetTop:0,offsetHeight:20},nextElementSibling:{offsetTop:0,offsetHeight:20},
+  offsetTop:0,offsetHeight:20,clientWidth:93};
+const document={querySelectorAll:()=>[slot]}, getComputedStyle=()=>({});
+function check(display) { fitArtMidSlots(); assert.equal(slot.style.display,display); }
+check('none');
+slot.clientWidth=94;
+check('');
+slot.nextElementSibling.offsetTop=26;
+check('none');
+slot.nextElementSibling.offsetTop=0;
+const img={complete:false,addEventListener(){}};
+const scheduleFitArtMidSlots=()=>{};
+slot.querySelectorAll=q=>q==='img'?[img]:[];
+check('');
+assert.equal(slot.style.visibility,'hidden');
+img.complete=true;
+check('');
+assert.equal(slot.style.visibility,'');
+""")
+
+    def test_compact_titles_and_details(self):
+        titles = section("const tpsSubTitles =", "const selModHarness =")
+        self.assertNotIn('mr-1', titles)
+        self.run_js("""
+let ST;
+function renderTitle(en, k, mode, sampled) {
+  const L=(zh,eng)=>en?eng:zh, trDyn=x=>x, el={}, document={getElementById:()=>el};
+  ST={kpi:k,mainGran:mode,tpsMetric:'otps'};
+  const kpi={rawEst:true}, selMod=null, rngLabel='7d';
+  const ser={unitNote:'Daily',callTimeline:{total:sampled?80:2,sampled,pts:[0,1].map(i=>[i,0,0,0,0,0,1,1,0,0,1,0])}};
+  ST.pf='all'; ST.visMain={};
+""" + titles + """
+  return {...el,granSwitch};
+}
+const zh=renderTitle(false,'cache','call',true);
+assert.equal(zh.textContent,'单次缓存命中率 (%) · 7d (2/80 次)');
+assert.ok(zh.title.includes('按每次调用 · 保异常展示 2/80 次'));
+assert.ok(zh.granSwitch.includes('>时间桶<') && zh.granSwitch.includes('>逐次<'));
+assert.equal(renderTitle(true,'tok','call',false).textContent,'Per-Call Tokens · 7d (2 calls)');
+assert.equal(renderTitle(true,'tps','bucket',false).textContent,'OTPS est. (tok/s) · 7d (Daily)');
+assert.ok(renderTitle(true,'tps','call',true).title.includes('anomalies kept'));
+""")
 
     def test_axis_ticks(self):
         self.run_js("""

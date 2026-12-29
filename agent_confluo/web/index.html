@@ -740,6 +740,12 @@
     }
     #app:not(.is-art) .art-card-wm { display: none; }
     #app.is-full-trans .art-card-wm { opacity: 0.42; }
+    #overview-card .gap-x-2 { column-gap: 0.5rem; }
+    #overview-card .gap-y-1\.5 { row-gap: 0.375rem; }
+    #overview-card .ml-auto { margin-left: auto; }
+    #overview-card .justify-end { justify-content: flex-end; }
+    #main-legend { max-width: calc(100% - 22px - 0.375rem); } /* Reserve the zoom button and gap. */
+    .art-mid-slot > * { flex-shrink: 0; }
     .art-mid-slot {
       display: none;
       flex: 1 1 0%;
@@ -1715,12 +1721,14 @@
     <section id="overview-card" class="card p-3.5 space-y-2.5 relative">
       <div id="kpi-strip" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5"></div>
       <div>
-        <div class="flex items-center justify-between gap-2 mb-1 px-1">
-          <span id="main-title" class="l3 min-w-0 truncate"></span>
+        <div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 mb-1.5 px-1">
+          <span id="main-title" class="l3 shrink-0 max-w-full truncate"></span>
           <div id="ov-mid-slot" class="art-mid-slot mid-lg"></div>
-          <button data-zoom="main" class="zoom-btn shrink-0" title="放大查看趋势图" aria-label="放大查看趋势图"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
+          <div class="flex flex-wrap items-center justify-end gap-1.5 ml-auto shrink-0 max-w-full">
+            <div id="main-legend" class="flex flex-wrap items-center gap-1.5"></div>
+            <button data-zoom="main" class="zoom-btn shrink-0" title="放大查看趋势图" aria-label="放大查看趋势图"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2h4v4M6 14H2v-4M14 2l-5 5M2 14l5-5"/></svg></button>
+          </div>
         </div>
-        <div id="main-legend" class="flex flex-wrap items-center gap-1.5 mb-1.5 px-1"></div>
         <div id="main-chart" class="relative"></div>
       </div>
       <div id="ov-wm" class="art-card-wm !mt-0" aria-hidden="true"></div>
@@ -3663,31 +3671,42 @@ function fitArtMidSlots() {
   const ready = [];
   // Phase 1 (Writes): reset visibility across all ready slots before performing any layout read
   for (const slot of slots) {
-    const child = slot.firstElementChild;
-    if (!child) continue;
+    if (!slot.children.length) continue;
+    // A previous theme may have hidden the slot. Lazy images need a layout box to load.
+    slot.style.display = '';
     const imgs = slot.querySelectorAll('img');
     let allLoaded = true;
     for (const im of imgs) {
       if (!im.complete) {
         im.addEventListener('load', scheduleFitArtMidSlots, { once: true });
+        im.addEventListener('error', scheduleFitArtMidSlots, { once: true });
         allLoaded = false;
         break;
       }
     }
+    slot.style.visibility = allLoaded ? '' : 'hidden';
     if (!allLoaded) continue;
-    slot.style.display = '';
-    slot.style.visibility = '';
     const wings = Array.from(slot.querySelectorAll('.art-wing-svg'));
     for (const w of wings) w.style.display = '';
-    ready.push({ slot, child, wings });
+    ready.push({ slot, wings });
   }
   if (!ready.length) return;
   // Phase 2 (Reads): single batched layout measurement pass
+  function contentWidth(slot) {
+    let left = Infinity, right = -Infinity;
+    for (const child of slot.children) {
+      const rect = child.getBoundingClientRect();
+      if (!rect.width) continue;
+      left = Math.min(left, rect.left);
+      right = Math.max(right, rect.right);
+    }
+    return Math.max(0, right - left);
+  }
   const measurements = ready.map(item => {
     const cs = getComputedStyle(item.slot);
     const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
     const avail = item.slot.clientWidth - padX;
-    const cw = avail > 0 ? (item.child.getBoundingClientRect().width || 120) : 0;
+    const cw = avail > 0 ? (contentWidth(item.slot) || 120) : 0;
     // A wrapping header may leave the ornament alone or beside only one control.
     const slot = item.slot;
     const center = slot.offsetTop + slot.offsetHeight / 2;
@@ -3713,7 +3732,7 @@ function fitArtMidSlots() {
   }
   // Phase 4 (Batched 2nd read + write only for trimmed winged slots)
   if (recheck.length) {
-    const widths = recheck.map(m => m.child.getBoundingClientRect().width || 40);
+    const widths = recheck.map(m => contentWidth(m.slot) || 40);
     for (let i = 0; i < recheck.length; i++) {
       if (recheck[i].avail < widths[i] + 14) {
         recheck[i].slot.style.display = 'none';
@@ -11030,42 +11049,55 @@ function render(opts = {}) {
   if (mainChartChanged) {
     _lastMainChartKey = mainChartKey;
     const tpsSubTitles = {
-      vis: L('正文速率趋势 (tok/s)', 'Visible Text Speed Trend (tok/s)'),
-      e2e: L('端到端速率 E2E 趋势 (tok/s)', 'End-to-End Speed (E2E) Trend (tok/s)'),
-      otps: kpi.rawEst ? L('输出速率 OTPS 估算趋势 (tok/s)', 'Decode Speed (OTPS est.) Trend (tok/s)') : L('输出速率 OTPS 趋势 (tok/s)', 'Decode Speed (OTPS) Trend (tok/s)')
+      vis: L('正文速率 (tok/s)', 'Text Speed (tok/s)'),
+      e2e: L('端到端速率 E2E (tok/s)', 'E2E (tok/s)'),
+      otps: kpi.rawEst ? L('输出速率 OTPS 估 (tok/s)', 'OTPS est. (tok/s)') : L('输出速率 OTPS (tok/s)', 'OTPS (tok/s)')
     };
     const kTitle = {
-      tok: L('总消耗 Token 趋势（含缓存输入 + 输出）', 'Total Token Trend (Cached Input + Output)'),
-      cost: L('等价费用趋势 (USD)', 'Est. API Cost Trend (USD)'),
-      cache: L('缓存命中率趋势 (%)', 'Cache Hit Rate Trend (%)'),
+      tok: L('总 Token 趋势', 'Total Tokens'),
+      cost: L('等价费用 (USD)', 'Est. API Cost (USD)'),
+      cache: L('缓存命中率 (%)', 'Cache Hit (%)'),
       tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
-      calls: L('模型调用次数趋势', 'Model Calls Trend'),
-      waste: L('错误/重试率趋势 (%)', 'Error / Retry Rate Trend (%)')
+      calls: L('模型调用次数', 'Model Calls'),
+      waste: L('错误/重试率 (%)', 'Error / Retry Rate (%)')
     };
     const hasCallData = Boolean(ser?.callTimeline && ser.callTimeline.total > 0);
     const useCallMode = ST.mainGran === 'call' && hasCallData;
     const mainCallView = useCallMode ? buildCallViewData(ser, kpi, selMod) : null;
     const kTitleCall = {
-      tok: L('单次调用 Token 趋势（按每次调用）', 'Per-Call Token Trend'),
-      cost: L('单次调用费用趋势 (USD)', 'Per-Call Cost Trend (USD)'),
-      cache: L('单次调用缓存命中率 (%)', 'Per-Call Cache Hit Rate (%)'),
-      tps: tpsSubTitles[ST.tpsMetric] || tpsSubTitles.otps,
-      calls: L('单次调用输出 Token 趋势', 'Per-Call Output Tokens'),
-      waste: L('每次调用错误/重试分布', 'Per-Call Error / Retry Events')
+      tok: L('单次 Token 趋势', 'Per-Call Tokens'),
+      cost: L('单次费用 (USD)', 'Per-Call Cost (USD)'),
+      cache: L('单次缓存命中率 (%)', 'Per-Call Cache Hit (%)'),
+      tps: kTitle.tps,
+      calls: L('单次输出 Token', 'Per-Call Output'),
+      waste: L('单次错误/重试', 'Per-Call Errors')
     };
-    const callNoteStr = mainCallView
-      ? (mainCallView.sampled
-          ? L(`按每次调用 · 展示 ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} 次 · 保异常`, `Per Call · ${mainCallView.shown.toLocaleString()}/${mainCallView.total.toLocaleString()} calls · anomalies kept`)
-          : L(`按每次调用 · ${mainCallView.shown.toLocaleString()} 次`, `Per Call · ${mainCallView.shown.toLocaleString()} calls`))
-      : trDyn(ser.unitNote);
-    document.getElementById('main-title').textContent = `${(useCallMode ? kTitleCall : kTitle)[ST.kpi]}${selMod?` · ${selMod.id}`:''} · ${rngLabel} (${useCallMode ? callNoteStr : trDyn(ser.unitNote)})`;
+    const shown = mainCallView?.shown.toLocaleString();
+    const total = mainCallView?.total.toLocaleString();
+    const callNoteStr = !mainCallView ? trDyn(ser.unitNote) : mainCallView.sampled
+      ? L(`${shown}/${total} 次`, `${shown}/${total}`)
+      : L(`${shown} 次`, `${shown} calls`);
+    const title = (useCallMode ? kTitleCall : kTitle)[ST.kpi];
+    const scope = `${selMod ? ` · ${selMod.id}` : ''} · ${rngLabel}`;
+    const mainTitleEl = document.getElementById('main-title');
+    mainTitleEl.textContent = `${title}${scope} (${callNoteStr})`;
+    const fullTitle = ST.kpi === 'tps' ? ({
+      vis: L('正文速率趋势 (tok/s)', 'Visible Text Speed Trend (tok/s)'),
+      e2e: L('端到端速率 E2E 趋势 (tok/s)', 'End-to-End Speed (E2E) Trend (tok/s)'),
+      otps: kpi.rawEst ? L('输出速率 OTPS 估算趋势 (tok/s)', 'Decode Speed (OTPS est.) Trend (tok/s)') : L('输出速率 OTPS 趋势 (tok/s)', 'Decode Speed (OTPS) Trend (tok/s)')
+    })[ST.tpsMetric] : !useCallMode && ST.kpi === 'tok'
+      ? L('总消耗 Token 趋势（含缓存输入 + 输出）', 'Total Token Trend (Cached Input + Output)') : title;
+    const detail = !mainCallView ? callNoteStr : mainCallView.sampled
+      ? L(`按每次调用 · 保异常展示 ${shown}/${total} 次`, `Per Call · ${shown}/${total} calls · anomalies kept`)
+      : L(`按每次调用 · ${shown} 次`, `Per Call · ${shown} calls`);
+    mainTitleEl.title = `${fullTitle}${scope} (${detail})`;
     const granSwitch = hasCallData ? `
-      <div class="pill-grp mr-1">
-        <button data-mgran="bucket" class="pill-b ${!useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按时间桶','Bucket')}</button>
-        <button data-mgran="call" class="pill-b ${useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('按每次调用','Per Call')}</button>
+      <div class="pill-grp">
+        <button data-mgran="bucket" title="${L('按时间桶','By time bucket')}" class="pill-b ${!useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('时间桶','Bucket')}</button>
+        <button data-mgran="call" title="${L('按每次调用','Per call')}" class="pill-b ${useCallMode?'active':''}" style="padding:1px 6px;font-size:11px;">${L('逐次','Per Call')}</button>
       </div>` : '';
     const tpsSubSwitch = ST.kpi === 'tps' ? `
-      <div class="pill-grp mr-1">
+      <div class="pill-grp">
         <button data-tmet="otps" class="tmet-b pill-b ${ST.tpsMetric==='otps'?'active':''}" style="padding:1px 6px;font-size:11px;">${kpi.rawEst?L('OTPS(估)','OTPS (est)'):'OTPS'}</button>
         <button data-tmet="e2e" class="tmet-b pill-b ${ST.tpsMetric==='e2e'?'active':''}" style="padding:1px 6px;font-size:11px;">E2E</button>
         <button data-tmet="vis" class="tmet-b pill-b ${ST.tpsMetric==='vis'?'active':''}" style="padding:1px 6px;font-size:11px;">${L('正文','Text')}</button>
@@ -11792,6 +11824,8 @@ function render(opts = {}) {
 
   if (verdictChanged || quotaUpdated || sessionsChanged || !opts.skipThemeChrome) {
     syncDynamicArtSlots({ updateQuota: quotaUpdated });
+  } else if (mainChartChanged || headerChanged) {
+    scheduleFitArtMidSlots();
   }
   LAST_CTX = { t, ser, activeSeries, activeHarnesses, installedHarnesses, effPf, gapSeries, gapData, bVals, tObj, rngLabel, selMod, kpi, sessFullMap, sessGapMap, hById, actDays, actMonthCols, actVals, actCol, actRamp, actTotal, actActiveDays, actPeak, actMaxDay, maxStrk, weeklySums, actDefaultReadout };
   wire(ser, activeSeries, gapSeries, gapData, hoursData, sessDispMap, sessGapMap, tpsDefTxt, gapDefTxt, barDefTxt, heatDefTxt, xAt, yAt, W, H, tObj, tx, gx, bVals, activeHarnesses, dmVal, dnCenterVal, dnCenterSub, fmtPM, mainCallCtx, {
