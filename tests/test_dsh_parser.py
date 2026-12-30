@@ -439,4 +439,4 @@ for (const rng of Object.keys(DATA)) {
   assert.ok(!result.quotas.some(q=>q.platform==='DSH'));
 }
 """
-        subprocess.run(["node"], input=code, text=True, check=True)
+        subprocess.run(["node"], input=code, text=True, encoding="utf-8", check=True)

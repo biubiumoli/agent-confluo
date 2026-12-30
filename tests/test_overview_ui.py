@@ -33,7 +33,7 @@ class OverviewTests(unittest.TestCase):
               + section("const arrMax =", "function hidePetBubble")
               + section("function buildCallViewData(", "function fmtCallMetricVal(")
               + section("function placeFixedTip(", "function hideFixedTip(") + code)
-        subprocess.run(["node"], input=js, text=True, check=True)
+        subprocess.run(["node"], input=js, text=True, encoding="utf-8", check=True)
 
     def test_sticker_union_and_wrap_recovery(self):
         self.run_js(section("function fitArtMidSlots()", "function syncDynamicArtSlots(") + """
