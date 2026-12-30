@@ -172,10 +172,10 @@
       #alpha-pop { left: 10px !important; right: 10px !important; width: auto !important; max-width: 348px; margin: 0 auto; }
       #alpha-pop > div:nth-of-type(2) { flex-wrap: wrap; row-gap: 4px; }
       #modal-mask { padding: 10px !important; }
-      #modal-box { max-width: calc(100vw - 20px) !important; max-height: calc(100dvh - 20px) !important; padding: 12px !important; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+      #modal-box { max-width: calc(100vw - 20px) !important; max-height: calc(100dvh - 20px) !important; }
       #modal-box.modal-chart .truncate { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
       #modal-box.modal-chart .pill-grp { flex-wrap: wrap; max-width: 100%; }
-      #modal-box.modal-chart > div > svg { height: auto !important; min-height: 165px; max-height: 240px; }
+      #modal-box.modal-chart .modal-body > div > svg { height: auto !important; min-height: 165px; max-height: 240px; }
       #zm-rd { height: auto !important; min-height: 30px; white-space: normal !important; overflow: visible !important; line-height: 1.4; padding: 6px 8px; }
     }
     #modal-box.modal-chart .zm-act-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
@@ -548,17 +548,34 @@
     }
     #modal-mask.open { display: flex; }
     #modal-box {
-      width: 100%; max-width: 448px; background: var(--sf); border: 1px solid var(--edge-strong);
-      border-radius: 14px; box-shadow: var(--tip-sh); padding: 14px 16px;
+      width: 100%; max-width: 480px; max-height: 86vh;
+      display: flex; flex-direction: column; overflow: hidden; padding: 0;
+      background: var(--modal-sf, var(--sf));
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--edge-strong); border-radius: 16px; box-shadow: var(--tip-sh);
     }
-    #modal-box.modal-wide {
-      max-width: 740px; max-height: 84vh; overflow-y: auto; padding: 16px 18px;
-    }
+    #modal-box.modal-wide { max-width: 760px; max-height: 86vh; }
     #modal-box.modal-chart {
-      max-width: 1380px; width: min(96vw, 1380px); max-height: 92vh; overflow-y: auto; padding: 18px 22px;
+      max-width: 1380px; width: min(96vw, 1380px); max-height: 92vh;
     }
-    #modal-box.modal-chart.modal-act {
-      max-width: 960px; width: min(94vw, 960px);
+    #modal-box.modal-chart.modal-act { max-width: 960px; width: min(94vw, 960px); }
+    #modal-box .modal-hdr {
+      flex-shrink: 0; display: flex; align-items: flex-start; justify-content: space-between;
+      gap: 12px; padding: 15px 20px 13px; border-bottom: 1px solid var(--edge);
+    }
+    #modal-box .modal-hdr .pill-b:not(.pill-grp .pill-b) {
+      background: var(--pill-bg); border: 1px solid var(--edge); color: var(--ink);
+    }
+    #modal-box .modal-hdr .pill-b:not(.pill-grp .pill-b):hover { filter: brightness(0.95); }
+    .items-start { align-items: flex-start; }
+    #modal-box .modal-body {
+      flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 14px 20px 18px;
+    }
+    @media (max-width: 640px) {
+      #modal-box { padding: 0 !important; overflow: hidden !important; }
+      #modal-box .modal-hdr { padding: 12px 14px 10px; }
+      #modal-box .modal-body { padding: 12px 14px 14px; }
     }
     .zoom-btn {
       display: inline-flex; align-items: center; justify-content: center;
@@ -3171,6 +3188,8 @@ function _activateModalFocus(isNewModal, opts = {}) {
   if (!mask || !box) return;
   const wasOpen = mask.classList.contains('open');
   if (isNewModal || !wasOpen) {
+    const body = box.querySelector?.('.modal-body');
+    if (body) body.scrollTop = 0;
     const cur = document.activeElement;
     if (cur && cur !== document.body && cur !== document.documentElement && (!box.contains || !box.contains(cur))) {
       _modalTriggerEl = cur;
@@ -3443,7 +3462,7 @@ function applyThemeTokens(t) {
   document.body.style.background = t.bg;
   document.body.style.color = t.ink;
   const map = {
-    '--bg':t.bg, '--sf':sfCol, '--well':wellCol, '--hov':t.hov, '--card-blur':blurPx,
+    '--bg':t.bg, '--sf':sfCol, '--modal-sf':applyAlphaToColor(t.sfHex || t.sf, Math.max(0.94, op01)), '--well':wellCol, '--hov':t.hov, '--card-blur':blurPx,
     '--pill-bg':t.pillBg, '--pill-act':t.pillAct, '--pill-sh':t.pillSh,
     '--edge':t.edge, '--edge-strong':t.edgeStrong, '--grid':t.grid,
     '--track':t.track, '--scroll-thumb':t.scrollThumb, '--tile-hov':t.tileHov,
@@ -8771,17 +8790,17 @@ function openUpdateModal() {
   }
 
   box.innerHTML = `
-    <div class="flex items-center justify-between pb-2.5 gap-2" style="border-bottom:1px solid var(--edge);">
-      <div>
+    <div class="modal-hdr">
+      <div class="min-w-0">
         <div id="modal-title" class="l3">${L('版本与更新检查', 'Version & Updates')}</div>
         <div class="p-lbl mt-0.5">${L('默认零自动外网请求 · 仅只读比对 GitHub 版本，绝不自动下载或静默执行代码', 'Zero auto-network by default · Read-only GitHub version check; never auto-downloads or runs remote code')}</div>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
-        <button id="upd-check-btn" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${ST.updateChecking ? L('检查中…', 'Checking…') : L('↻ 立即检查', '↻ Check Now')}</button>
-        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+        <button id="upd-check-btn" type="button" class="pill-b">${ST.updateChecking ? L('检查中…', 'Checking…') : L('↻ 立即检查', '↻ Check Now')}</button>
+        <button id="close-modal" type="button" class="pill-b">${L('关闭', 'Close')}</button>
       </div>
     </div>
-    <div class="mt-2.5 space-y-1.5">
+    <div class="modal-body space-y-1.5">
       <div class="well px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
           <div class="flex items-center gap-1.5">
@@ -8848,17 +8867,17 @@ function openSourcesModal() {
   }));
   const activeCnt = srcList.filter(h => ST.installed[h.id]).length;
   box.innerHTML = `
-    <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
-      <div>
+    <div class="modal-hdr">
+      <div class="min-w-0">
         <div id="modal-title" class="l3">${isLive ? L('本机数据源只读探测', 'Local Read-Only Data Sources') : L('数据源自动探测（演示模拟）', 'Data Source Discovery (Demo Simulator)')} (${activeCnt}/${srcList.length} ${L('引擎', 'engines')}${ST.installed.T3 ? L(' · 含 T3 归并', ' · with T3 attribution') : ''})</div>
         <div class="p-lbl mt-0.5">${isLive ? L('严格只读本地磁盘日志与 SQLite (?mode=ro)，绝不触碰任何 auth.json / 密钥；未安装平台自动隐藏', 'Strictly read-only local logs and isolated SQLite copies; never accesses credentials. Uninstalled platforms auto-hide.') : L('按字母顺序排列 · 未安装或零数据平台在主看板自动隐藏，绝不留空卡', 'Alphabetical order · Uninstalled or empty platforms auto-hide without leaving empty cards.')}</div>
       </div>
-      <div class="flex items-center gap-1.5">
-        ${isLive ? `<button id="modal-rescan" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('↻ 重新扫描', '↻ Rescan')}</button>` : ''}
-        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+      <div class="flex items-center gap-1.5 shrink-0">
+        ${isLive ? `<button id="modal-rescan" type="button" class="pill-b">${L('↻ 重新扫描', '↻ Rescan')}</button>` : ''}
+        <button id="close-modal" type="button" class="pill-b">${L('关闭', 'Close')}</button>
       </div>
     </div>
-    <div class="mt-2.5 space-y-1.5">
+    <div class="modal-body space-y-1.5">
       ${srcList.map(h => {
         const on = ST.installed[h.id];
         const grok = h.id === 'Grok Build';
@@ -8866,7 +8885,7 @@ function openSourcesModal() {
         const guide = grok && isLive && !ST.isCloud && h.desktopDetected && !installed;
         const partial = h.hooksState === 'partial';
         const noUsage = grok && !on && (h.desktopDetected || installed);
-        return `<div class="well px-2.5 py-2 flex items-center justify-between gap-2">
+        return `<div class="well px-2.5 py-2 flex items-start justify-between gap-2">
           <div class="min-w-0">
             <div class="flex items-center gap-1.5">
               <i class="w-2 h-2 rounded-full" style="background:${on ? `var(--${h.colKey})` : 'var(--ink3)'};opacity:${on?1:0.35}"></i>
@@ -8894,7 +8913,7 @@ function openSourcesModal() {
             : `<button data-mtog="${escHtml(h.id)}" class="pill-b ${on?'active':''}" style="border:1px solid var(--edge);">${on ? L('模拟未装', 'Hide') : L('模拟接入', 'Enable')}</button>`}
         </div>`;
       }).join('')}
-      <div class="well px-2.5 py-2 flex items-center justify-between gap-2">
+      <div class="well px-2.5 py-2 flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="flex items-center gap-1.5">
             <span class="t3-badge">T3</span>
@@ -9066,26 +9085,28 @@ async function openArchiveModal() {
     if (shellKey !== shellRenderedKey || !document.getElementById('arch-rows-host')) {
       shellRenderedKey = shellKey;
       box.innerHTML = `
-        <div class="flex items-center justify-between pb-2.5" style="border-bottom:1px solid var(--edge);">
-          <div>
+        <div class="modal-hdr">
+          <div class="min-w-0">
             <div id="modal-title" class="l3">🗂 ${L('历史会话按月归档', 'Monthly Session Archives')}</div>
             <div class="p-lbl mt-0.5">${isCloud
               ? L('按自然月只读归档历史会话（超出 30 天热窗依然随时可查）', 'Read-only monthly historical archives (browse older sessions beyond the 30d hot window)')
               : L('直查本地 SQLite 全部历史月份（不限 30 天），点击任意会话可展开完整逐轮记录', 'Queries full local SQLite history across all calendar months; click any row to inspect turns')}</div>
           </div>
-          <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);">${L('关闭', 'Close')}</button>
+          <button id="close-modal" type="button" class="pill-b shrink-0">${L('关闭', 'Close')}</button>
         </div>
-        ${aState.months.length ? `
-        <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <div class="pill-grp flex-wrap">${aState.months.map(m => `<button type="button" data-arch-m="${escHtml(m.month)}" class="pill-b ${m.month === aState.month ? 'active' : ''}">${escHtml(m.month)} <span class="opacity-70">(${m.sessions})</span></button>`).join('')}</div>
-        </div>
-        <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
-          <div class="pill-grp">${allPfs.map(p => `<button type="button" data-arch-pf="${escHtml(p)}" class="pill-b ${aState.pf === p ? 'active' : ''}">${p === 'all' ? L('全部平台', 'All') : escHtml(p)}</button>`).join('')}</div>
-          <input id="arch-search" type="search" value="${escHtml(aState.q)}" placeholder="${L('搜索标题 / 模型 / ID…', 'Search title / model / ID…')}" class="px-2.5 py-1 rounded-lg l5" style="background:var(--pill-bg);border:1px solid var(--edge);color:var(--ink);min-width:190px;outline:none;" />
-        </div>
-        <div id="arch-summary-host" class="mt-1.5 p-lbl"></div>` : ''}
-        <div id="arch-rows-host" class="mt-2"></div>
-        <div id="arch-pager-host"></div>`;
+        <div class="modal-body">
+          ${aState.months.length ? `
+          <div class="flex flex-wrap items-center gap-1.5">
+            <div class="pill-grp flex-wrap">${aState.months.map(m => `<button type="button" data-arch-m="${escHtml(m.month)}" class="pill-b ${m.month === aState.month ? 'active' : ''}">${escHtml(m.month)} <span class="opacity-70">(${m.sessions})</span></button>`).join('')}</div>
+          </div>
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2">
+            <div class="pill-grp flex-wrap">${allPfs.map(p => `<button type="button" data-arch-pf="${escHtml(p)}" class="pill-b ${aState.pf === p ? 'active' : ''}">${p === 'all' ? L('全部平台', 'All') : escHtml(p)}</button>`).join('')}</div>
+            <input id="arch-search" type="search" value="${escHtml(aState.q)}" placeholder="${L('搜索标题 / 模型 / ID…', 'Search title / model / ID…')}" class="px-2.5 py-1 rounded-lg l5" style="background:var(--pill-bg);border:1px solid var(--edge);color:var(--ink);min-width:190px;outline:none;" />
+          </div>
+          <div id="arch-summary-host" class="mt-1.5 p-lbl"></div>` : ''}
+          <div id="arch-rows-host" class="mt-2"></div>
+          <div id="arch-pager-host"></div>
+        </div>`;
 
       document.getElementById('close-modal').onclick = closeActiveModal;
       box.querySelectorAll('[data-arch-m]').forEach(b => b.onclick = () => {
@@ -9517,18 +9538,18 @@ function openMetricsModal(focusSec = null) {
   ];
 
   box.innerHTML = `
-    <div class="flex items-center justify-between gap-2 pb-2.5 sticky top-0 z-10" style="background:var(--sf);border-bottom:1px solid var(--edge);">
-      <div>
+    <div class="modal-hdr">
+      <div class="min-w-0">
         <div id="modal-title" class="l3 flex items-center gap-2"><span>${L('ⓘ 指标含义与计算口径说明', 'ⓘ Metrics Definitions & Methodology')}</span></div>
-        <div class="p-lbl mt-0.5 flex flex-wrap items-center gap-1.5">
+        <div class="p-lbl mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
           ${tagRaw}<span>${L('来自本地日志原生字段', 'From native local logs')}</span>
           ${tagCalc}<span>${L('按官方精确公式汇总', 'Exact official formulas')}</span>
           ${tagEst}<span>${L('基于统计拟合，悬停可见 n 与 r', 'Statistical fit; hover for n & r')}</span>
         </div>
       </div>
-      <button id="close-modal" type="button" class="pill-b shrink-0" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)', 'Close (Esc)')}</button>
+      <button id="close-modal" type="button" class="pill-b shrink-0">${L('关闭 (Esc)', 'Close (Esc)')}</button>
     </div>
-    <div class="mt-3 space-y-2.5">
+    <div class="modal-body space-y-2.5">
       ${sections.map(sec => `
         <div id="msec-${sec.id}" class="well p-3 space-y-1.5" style="${focusSec===sec.id?'box-shadow:0 0 0 1.5px var(--c);':''}">
           <div class="flex flex-wrap items-center justify-between gap-1.5">
@@ -10454,24 +10475,26 @@ function openChartZoomModal(spec, opts = {}) {
   }
 
   box.innerHTML = `
-    <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5" style="border-bottom:1px solid var(--edge);">
+    <div class="modal-hdr flex-wrap">
       <div class="min-w-0">
         <div id="modal-title" class="l3 truncate">${escHtml(title)}</div>
         <div class="p-lbl mt-0.5 truncate">${escHtml(subtitle)}</div>
       </div>
-      <div class="flex flex-wrap items-center gap-2 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 min-w-0">
         ${topControls}
-        <button id="close-modal" type="button" class="pill-b" style="background:var(--pill-bg);color:var(--ink);">${L('关闭 (Esc)','Close (Esc)')}</button>
+        <button id="close-modal" type="button" class="pill-b">${L('关闭 (Esc)','Close (Esc)')}</button>
       </div>
     </div>
-    <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">${filterBar}</div>
-      <div class="flex flex-wrap items-center gap-1.5">${legendHtml}</div>
-    </div>
-    ${customChartHtml || `<div class="mt-2.5 rounded-xl p-2.5" style="background:var(--well);border:1px solid var(--edge);">
-      <svg id="zm-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
-    </div>`}
-    <div id="zm-rd" class="readout-lock mt-2.5" style="min-height:30px;"><span>${escHtml(defaultRd)}</span></div>`;
+    <div class="modal-body">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">${filterBar}</div>
+        <div class="flex flex-wrap items-center gap-1.5">${legendHtml}</div>
+      </div>
+      ${customChartHtml || `<div class="mt-2.5 rounded-xl p-2.5" style="background:var(--well);border:1px solid var(--edge);">
+        <svg id="zm-svg" viewBox="0 0 ${W} ${H}" class="w-full h-[min(56vh,460px)] block select-none">${svgInner}</svg>
+      </div>`}
+      <div id="zm-rd" class="readout-lock mt-2.5" style="min-height:30px;"><span>${escHtml(defaultRd)}</span></div>
+    </div>`;
   _activateModalFocus(!isSameOpenChart);
   document.getElementById('close-modal').onclick = closeActiveModal;
   box.querySelectorAll('[data-zm-rng]').forEach(b => b.onclick = () => {

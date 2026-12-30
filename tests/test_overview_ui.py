@@ -14,6 +14,31 @@ def section(start, end):
 
 
 class OverviewTests(unittest.TestCase):
+    def test_modal_shell_keeps_header_outside_scroll_body(self):
+        shell = section("#modal-mask.open", "#modal-box.modal-wide")
+        for rule in ("display: flex", "flex-direction: column", "overflow: hidden",
+                     "padding: 0", "background: var(--modal-sf, var(--sf))"):
+            self.assertIn(rule, shell)
+        self.assertIn("'--modal-sf':applyAlphaToColor(t.sfHex || t.sf, Math.max(0.94, op01))", HTML)
+        header = section("#modal-box .modal-hdr {", "}")
+        self.assertNotRegex(header, r"sticky|background")
+        body = section("#modal-box .modal-body {", "}")
+        self.assertIn("min-height: 0", body)
+        self.assertIn("overflow-y: auto", body)
+        if re.search(r'''\bclass=["'][^"']*\bitems-start\b''', HTML):
+            styles = "\n".join(re.findall(r"<style\b[^>]*>(.*?)</style>", HTML, re.S))
+            self.assertRegex(styles, r"\.items-start\s*\{\s*align-items:\s*flex-start\s*;?\s*\}")
+        self.assertIn("#modal-box.modal-chart .modal-body > div > svg", HTML)
+        for name in ("Update", "Sources", "Archive", "Metrics", "ChartZoom"):
+            with self.subTest(modal=name):
+                fn = section(f"function open{name}Modal(", "\n}")
+                template = fn.split("box.innerHTML = `", 1)[1]
+                hdr, sep, _ = template.partition('<div class="modal-body')
+                self.assertTrue(sep)
+                self.assertRegex(hdr, r'^\s*<div class="modal-hdr(?: flex-wrap)?">')
+                self.assertIn('id="close-modal"', hdr)
+                self.assertNotRegex(hdr, r"sticky top-0|background:\s*var\(--sf\)")
+
     def test_no_truncation_on_flex_containers(self):
         for match in re.finditer(r"""\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')""", HTML):
             classes = set((match[1] or match[2] or "").split())
