@@ -26,6 +26,9 @@ class CursorTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name)
+        auth_env = patch.dict(os.environ, AGENT_CONFLUO_CURSOR_CONFIG=str(root / "cursor_auth.json"))
+        auth_env.start()
+        self.addCleanup(auth_env.stop)
         self.cache = root / "private cache"
         self.ledger = self.cache / "cursor_hook_events.jsonl"
         self.store = TelemetryStore(cache_dir=self.cache, codex_root=root / "codex", pi_root=root / "pi",
@@ -75,14 +78,14 @@ class CursorTests(unittest.TestCase):
 
     def test_hook_refuses_symlinks(self):
         target = self.root / "target"
-        target.write_text('{"version":1,"hooks":{}}')
+        target.write_text('{"version":1,"hooks":{}}', encoding="utf-8")
         try:
             self.ledger.symlink_to(target)
         except OSError:
             self.skipTest("symlink not available")
         self.cli(["setup", "cursor-hooks", "--hooks-file", str(self.ledger)], rc=1)
         self.assertEqual(self.cli(["hook", "cursor"], '{"event":"stop","conversation_id":"x"}'), "{}\n")
-        self.assertEqual(target.read_text(), '{"version":1,"hooks":{}}')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"version":1,"hooks":{}}')
 
     def test_stdin_privacy_rotation(self):
         args = ["hook", "cursor", "--event", "stop"]
@@ -96,7 +99,7 @@ class CursorTests(unittest.TestCase):
         self.ledger.write_bytes(b'{"old":true}\n' * 9000)
         with patch.object(hooks, "_ROTATE", 100000):
             self.assertEqual(self.cli(args, json.dumps(data)), "{}\n")
-        lines = self.ledger.read_text().splitlines()
+        lines = self.ledger.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(lines), 8000)
         self.assertNotIn("sensitive", lines[-1])
         self.assertEqual(json.loads(lines[-1])["model_params"], {"fast": True})
@@ -158,7 +161,7 @@ class CursorTests(unittest.TestCase):
             self.assertEqual(json.loads(calls[5][2])["teamId"], 10)
             self.assertEqual(calls[-1][3]["x-cursor-client-type"], "cli")
         for path in (self.store.cursor_account_usage_path, self.store.cursor_quota_path):
-            self.assertNotIn("sensitive", path.read_text())
+            self.assertNotIn("sensitive", path.read_text(encoding="utf-8"))
             if os.name != "nt":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.store.sync()
@@ -209,7 +212,7 @@ class CursorTests(unittest.TestCase):
                 [sys.executable, "-m", "agent_confluo", "hook", "cursor", "--event", "stop",
                  "--cache-dir", str(self.cache)],
                 input=json.dumps({"conversation_id": "abc", "generation_id": str(i), "output_tokens": 100}),
-                text=True, capture_output=True, timeout=20, check=True,
+                text=True, capture_output=True, timeout=20, check=True, encoding="utf-8",
             ).stdout.strip()
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(fire, range(8))), ["{}"] * 8)
@@ -242,7 +245,7 @@ class CursorTests(unittest.TestCase):
         logs = self.root / "logs"
         logs.mkdir()
         (logs / "Cursor Structured Logs.log").write_text(json.dumps(dict(
-            event="agent.turn.outcome", conversation_id="abc", ttft_ms=805, timestamp=self.now + 25)))
+            event="agent.turn.outcome", conversation_id="abc", ttft_ms=805, timestamp=self.now + 25)), encoding="utf-8")
         hooks.collect(self.ledger, dict(conversation_id="abc", generation_id="gen",
                                         child_conversation_id="child", subagent_id="agent1",
                                         output_tokens=22, duration_ms=3000), "subagentStop")
@@ -270,7 +273,7 @@ const fetch = async () => ({ok:true, json:async () => res});
   assert.equal(ST.quotaStatusNote, '');
 })().catch(e => {console.error(e); process.exit(1);});
 """
-        subprocess.run(["node", "-e", js], check=True)
+        subprocess.run(["node", "-e", js], check=True, encoding="utf-8")
 
     def test_read_only_cursor_detection(self):
         path = self.root / "absent/hooks.json"
@@ -279,16 +282,16 @@ const fetch = async () => ({ok:true, json:async () => res});
         self.assertFalse(hooks.desktop_detected([path.parent]))
         path.parent.mkdir()
         self.assertTrue(hooks.desktop_detected([path.parent]))
-        path.write_text("bad json")
+        path.write_text("bad json", encoding="utf-8")
         self.assertEqual(hooks.hooks_state(path), "not_installed")
-        self.assertEqual(path.read_text(), "bad json")
+        self.assertEqual(path.read_text(encoding="utf-8"), "bad json")
         path.unlink()
         with contextlib.redirect_stdout(io.StringIO()):
             hooks.setup(path, None, self.ledger)
         self.assertEqual(hooks.hooks_state(path), "installed")
         data = json.loads(path.read_bytes())
         del data["hooks"]["stop"]
-        path.write_text(json.dumps(data))
+        path.write_text(json.dumps(data), encoding="utf-8")
         before = path.stat().st_mtime_ns
         self.assertEqual(hooks.hooks_state(path), "partial")
         self.assertEqual(path.stat().st_mtime_ns, before)
@@ -337,7 +340,7 @@ const fetch = async () => ({ok:true, json:async () => res});
 
     def test_cursor_service_opt_in(self):
         path = self.root / "hooks.json"
-        path.write_text('{"version":1,"hooks":{"stop":[{"command":"user"}]}}')
+        path.write_text('{"version":1,"hooks":{"stop":[{"command":"user"}]}}', encoding="utf-8")
         custom = ["--hooks-file", str(path)]
         with patch("agent_confluo.service._install_service", return_value=0) as install:
             with patch.object(hooks, "_read_config", side_effect=AssertionError("unexpected hooks access")):
@@ -392,6 +395,11 @@ function render(state,cloud=false,configured=false,desktop=true) {
   }
   assert.ok(render('partial').includes(L('Hooks 配置不完整','hooks incomplete')));
   const guide=render('not_installed');
+  assert.ok(guide.includes('data-auth-action="login/start"'));
+  assert.ok(!render('installed',true).includes('cursor-account'));
+  assert.ok(cursorAccountHtml({phase:'waiting',authorizationUrl:'https://cursor.com/loginDeepControl?'}).includes('login/cancel'));
+  assert.ok(cursorAccountHtml({configured:true,canLogout:true}).includes('data-auth-action="logout"'));
+  assert.ok(!cursorAccountHtml({configured:true,canLogout:false}).includes('data-auth-action="logout"'));
   assert.ok(guide.includes(L('纯桌面端对话不落盘 Token','do not persist tokens without hooks')));
   assert.ok(guide.includes('CURSOR_API_KEY=... confluo cursor sync'));
   await btn.onclick();
@@ -404,7 +412,7 @@ function render(state,cloud=false,configured=false,desktop=true) {
  }
 })().catch(e=>{console.error(e);process.exit(1)});
 """
-        subprocess.run(["node", "-e", js], check=True)
+        subprocess.run(["node", "-e", js], check=True, encoding="utf-8")
 
     def write_t3_quota(self, path, checked, windows=None):
         if windows is None:
@@ -460,7 +468,7 @@ function render(state,cloud=false,configured=false,desktop=true) {
         api = self.store.cursor_quota_path
         self.write_t3_quota(local, self.now)
         self.assertTrue(account.select_freshest_cursor_quota(api, [local], self.now).live_local)
-        api.write_text(json.dumps({"synced_ts": self.now + 1, "rem": 40}))
+        api.write_text(json.dumps({"synced_ts": self.now + 1, "rem": 40}), encoding="utf-8")
         self.assertEqual(account.select_freshest_cursor_quota(api, [local], self.now).w7d.rem, 40)
         self.write_t3_quota(local, self.now + 2)
         self.assertEqual(account.select_freshest_cursor_quota(api, [local], self.now).w7d.rem, 99)
@@ -506,12 +514,12 @@ function render(state,cloud=false,configured=false,desktop=true) {
         plan.update(autoPercentUsed=18, apiPercentUsed=6)
         data = account._quota(self.quota)
         self.assertEqual([data[k] for k in ("rem", "auto_rem", "api_rem", "overall_rem")], [82, 82, 94, 75])
-        path.write_text(json.dumps(data))
+        path.write_text(json.dumps(data), encoding="utf-8")
         col = account.quota_column(path, self.now)
         self.assertEqual((col.w7d.rem, col.w5h.rem), (82, 94))
         self.assertEqual(col.w7d.reset_ts, col.w5h.reset_ts)
         self.assertEqual(col.source, "Cursor Dashboard API · Overall 75%")
-        path.write_text(json.dumps(dict(rem=0, synced_ts=self.now)))
+        path.write_text(json.dumps(dict(rem=0, synced_ts=self.now)), encoding="utf-8")
         legacy = account.quota_column(path, self.now)
         self.assertEqual(legacy.w7d.rem, 0)
         self.assertIsNone(legacy.w5h)
@@ -534,7 +542,7 @@ function render(state,cloud=false,configured=false,desktop=true) {
         render = html[start:html.index("}).join('')", start) + 2]
         js = tr + """
 const assert = require('node:assert/strict');
-const _EXACT_EN={}, _DEMO_TITLES_EN={}, escHtml=String, ep='~';
+const _EXACT_EN={'待登录':'Sign-in required'}, _DEMO_TITLES_EN={}, escHtml=String, ep='~';
 let en;
 const isEn=()=>en, L=(zh,eng)=>en?eng:zh;
 const render=quotaCols=>""" + render + """[0];
@@ -547,6 +555,17 @@ for(en of [true,false]) {
       L('30d 自家模型池','30d Cursor Models'),L('30d 其他模型池','30d Other Models'),
       L('总计 99%','Overall 99%'),L('本地实测','Local disk')]) assert.ok(dual.includes(part),part);
   assert.ok(!dual.includes('5h'));
+  const stale=render([{...q,stale:true,canUpgradeAuth:true,syncedAge:'1天前',syncedTs:1700000000}]);
+  assert.ok(stale.includes(encodeURIComponent(L('在「数据源」登录','sign in under Sources'))));
+  assert.ok(!stale.includes(encodeURIComponent(L('点击右上','Snapshot may be stale'))));
+  assert.ok(stale.includes('data-cursor-login="1"'));
+  const fresh=render([{...q,stale:false,canUpgradeAuth:true,syncedTs:1700000000}]);
+  assert.ok(fresh.includes(encodeURIComponent(L('本地 T3 缓存','Local T3 cache'))));
+  assert.ok(!fresh.includes(encodeURIComponent(L('时效徽章','age badge'))));
+  assert.ok(!dual.includes('data-cursor-login'));
+  const placeholder=render([{...q,liveLocal:false,needsLogin:true,w5h:null,rem7:null,w7d:{reset:'待登录'}}]);
+  assert.ok(placeholder.includes(encodeURIComponent(L('待登录 (未同步)','Sign-in required (Not synced)'))));
+  assert.ok(placeholder.includes('q-login-btn'));
   q.w5h=null;
   const single=render([q]);
   assert.ok(single.includes(encodeURIComponent(L('30d 月度额度','30d Monthly Quota'))));
@@ -554,4 +573,4 @@ for(en of [true,false]) {
   assert.equal(single.match(/q-bar-fill/g).length,1);
 }
 """
-        subprocess.run(["node", "-e", js], check=True)
+        subprocess.run(["node", "-e", js], check=True, encoding="utf-8")

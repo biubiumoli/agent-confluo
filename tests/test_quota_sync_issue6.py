@@ -110,6 +110,9 @@ class QuotaStatusTests(unittest.TestCase):
                 )
                 ctx.store.get_latest_codex_rate_limits.return_value = (None, 0.0)
                 with (
+                    tempfile.TemporaryDirectory() as tmp,
+                    patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(Path(tmp) / "cursor_auth.json"),
+                               CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                     patch("agent_confluo.server.sync_agy_quota", return_value=([], 100.0, agy_status)),
                     patch("agent_confluo.server.sync_codex_quota", return_value=([], 110.0, codex_status)),
                 ):

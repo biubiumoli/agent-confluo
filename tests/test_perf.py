@@ -798,6 +798,8 @@ class TestBackendPerformance(unittest.TestCase):
             qrev_before = ctx._quota_rev
 
             with (
+                mock.patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                                CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 mock.patch("agent_confluo.server.sync_agy_quota", return_value=([], now, "cooldown_15s")),
                 mock.patch("agent_confluo.server.sync_codex_quota", return_value=(None, now, "cooldown_15s")),
                 mock.patch.object(store, "sync", side_effect=AssertionError("should not sync on cooldown")),

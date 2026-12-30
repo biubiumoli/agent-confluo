@@ -475,6 +475,8 @@ console.log('FRONTEND_BG_LRU_OK');
                 return ({"plan_type": "pro"}, now, "synced")
 
             with (
+                mock.patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                                CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 mock.patch("agent_confluo.server.sync_agy_quota", side_effect=_slow_agy),
                 mock.patch("agent_confluo.server.sync_codex_quota", side_effect=_slow_cdx),
                 mock.patch.object(store, "sync", side_effect=AssertionError("sync_quotas must NOT run full store.sync()")),

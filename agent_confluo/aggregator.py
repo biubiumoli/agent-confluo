@@ -24,7 +24,7 @@ from typing import Any, Callable, Iterable, NamedTuple
 from zoneinfo import ZoneInfo
 
 from .cache import _META_DB_GEN, TelemetryStore
-from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn
+from .models import HARNESS_BY_ID, HARNESS_REGISTRY, QuotaColumn, QuotaWindow
 from .parsers import (
     annotate_skydive_quota_shares,
     build_codex_quota_column,
@@ -1135,8 +1135,6 @@ def _build_quotas(
             cols.extend(agy_cols)
             latest_sync_ts = max(latest_sync_ts, agy_ts)
         else:
-            from .models import QuotaWindow
-
             cols.append(
                 QuotaColumn(
                     id="agy-gemini",
@@ -1214,16 +1212,29 @@ def _build_quotas(
                         cycle_start_ts=q_start,
                     )
 
-    from .cursor_account import select_freshest_cursor_quota
+    from .cursor_account import configured, select_freshest_cursor_quota
+    from .cursor_hooks import desktop_detected
+    needs_login = upgrade_auth = False
     if hasattr(store, "cursor_quota_path"):
         cursor = select_freshest_cursor_quota(store.cursor_quota_path, getattr(store, "t3_cursor_cache_paths", []), now_ts)
+        if not cursor and (installed.get("Grok Build") or desktop_detected(getattr(store, "cursor_desktop_roots", []))):
+            needs_login = not configured()
+            cursor = QuotaColumn("cursor-main", "Grok Build", "Grok Build", "Cursor", "Cursor Dashboard",
+                                 w7d=QuotaWindow(None, None, "待登录" if needs_login else "待同步"),
+                                 can_sync=True, synced_ts=0.0)
         if cursor:
+            upgrade_auth = cursor.live_local and not configured()
             cols.append(cursor)
             latest_sync_ts = max(latest_sync_ts, cursor.synced_ts)
     cols.sort(key=lambda c: (c.platform.lower(), c.label.lower()))
     out = []
     for c in cols:
         d = c.to_dict()
+        if c.id == "cursor-main":
+            if needs_login:
+                d["needsLogin"] = True
+            if upgrade_auth:
+                d["canUpgradeAuth"] = True
         hmeta = HARNESS_BY_ID[c.platform]
         d["colKey"] = hmeta["colKey"]
         d["txKey"] = hmeta["txKey"]
@@ -3947,9 +3958,11 @@ def _build_live_snapshot_attempt(
         from . import cursor_account, cursor_hooks
         for source in sources:
             if source["id"] == "Grok Build":
+                auth = cursor_account.auth_status()
                 source.update(hooksState=cursor_hooks.hooks_state(store.cursor_hooks_file),
                               desktopDetected=cursor_hooks.desktop_detected(store.cursor_desktop_roots),
-                              accountConfigured=cursor_account.configured())
+                              accountConfigured=auth["configured"], accountSource=auth["source"],
+                              accountEmail=auth["email"], accountCanLogout=auth["canLogout"])
 
         prev_factory = con.row_factory
         con.row_factory = None

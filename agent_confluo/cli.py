@@ -21,7 +21,7 @@ def build_parser():
             "Opt-in update checker & CLI upgrader (zero background checks by default):\n"
             "  confluo update [--check] [--force] [--no-restart]\n\n"
             "Optional Cursor telemetry:\n  confluo setup cursor-hooks [--status | --uninstall]\n"
-            "  confluo cursor sync [--days 30] | status"
+            "  confluo cursor login [--no-browser] | logout | status | sync [--days 30]"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

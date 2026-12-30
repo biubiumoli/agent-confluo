@@ -309,7 +309,9 @@ class ConfluoContext:
         self._interactive_inflight: int = 0
         self._interactive_idle = threading.Event()
         self._interactive_idle.set()
+        from .cursor_account import CursorBrowserLoginManager
         self._quota_lock = threading.Lock()
+        self.cursor_login = CursorBrowserLoginManager(on_authenticated=self._cursor_authenticated)
         self._update_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._fit_lock = threading.Lock()
@@ -1256,6 +1258,31 @@ class ConfluoContext:
         with self._update_lock:
             return check_for_updates(self._get_update_cache_path(), force=force)
 
+    def get_cursor_auth_status(self):
+        return self.cursor_login.get_status()
+
+    def _invalidate_cursor(self):
+        self._quota_rev += 1
+        with self._cache_lock:
+            self._snap_cache.clear()
+
+    def _cursor_authenticated(self):
+        from .cursor_account import clear_cursor_auth
+        with self._quota_lock:
+            if self.cursor_login.get_status()["phase"] != "syncing":
+                return
+            clear_cursor_auth(self.store.cursor_quota_path)
+            self._invalidate_cursor()
+        res = self.sync_quotas(force=True)
+        if not res.get("cursorOk"):
+            raise RuntimeError("cursor_sync_failed")
+
+    def logout_cursor(self):
+        with self._quota_lock:
+            result = self.cursor_login.logout(self.store.cache_dir)
+            self._invalidate_cursor()
+            return result
+
     def sync_quotas(
         self,
         force: bool = True,
@@ -1277,35 +1304,22 @@ class ConfluoContext:
         with self._quota_lock:
             cdx_ts = 0.0
             cdx_note = "not_installed"
-            if cdx_installed:
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="confluo-quota") as pool:
-                    fut_agy = pool.submit(
-                        sync_agy_quota,
-                        self.store.quota_cache_path,
-                        force=force,
-                        min_cooldown_sec=cooldown,
-                    )
-                    fut_cdx = pool.submit(
-                        sync_codex_quota,
-                        self.store.quota_cache_path,
-                        force=force,
-                        min_cooldown_sec=cooldown,
-                        local_jsonl_ts=jsonl_ts,
-                        local_jsonl_rl=jsonl_rl,
-                    )
-                    cols, agy_ts, agy_note = fut_agy.result()
+            from .cursor_account import auth_status, sync_cursor
+            auth = auth_status()
+            cursor_configured = auth["configured"]
+            with ThreadPoolExecutor(max_workers=3, thread_name_prefix="confluo-quota") as pool:
+                fut_agy = pool.submit(sync_agy_quota, self.store.quota_cache_path, force=force,
+                                      min_cooldown_sec=cooldown)
+                if cdx_installed:
+                    fut_cdx = pool.submit(sync_codex_quota, self.store.quota_cache_path, force=force,
+                                          min_cooldown_sec=cooldown, local_jsonl_ts=jsonl_ts,
+                                          local_jsonl_rl=jsonl_rl)
+                if cursor_configured:
+                    fut_cursor = pool.submit(sync_cursor, self.store.cache_dir, force=force, cooldown=cooldown)
+                cols, agy_ts, agy_note = fut_agy.result()
+                if cdx_installed:
                     _, cdx_ts, cdx_note = fut_cdx.result()
-            else:
-                cols, agy_ts, agy_note = sync_agy_quota(
-                    self.store.quota_cache_path,
-                    force=force,
-                    min_cooldown_sec=cooldown,
-                )
-            from .cursor_account import configured, sync_cursor
-            cursor_configured = configured()
-            cursor_note, cursor_ts = "not_configured", 0.0
-            if cursor_configured:
-                cursor_note, cursor_ts = sync_cursor(self.store.cache_dir, force=force, cooldown=cooldown)
+                cursor_note, cursor_ts = fut_cursor.result() if cursor_configured else ("not_configured", 0.0)
             did_refresh = "synced" in (agy_note, cdx_note, cursor_note)
             if did_refresh:
                 self._quota_rev += 1
@@ -1346,6 +1360,8 @@ class ConfluoContext:
             "codexSynced": cdx_note == "synced",
             "codexMissing": cdx_note == "codex_not_found",
             "cursorConfigured": cursor_configured,
+            "cursorSource": auth["source"],
+            "cursorAuthExpired": cursor_note == "error:auth",
             "cursorStatus": cursor_note,
             "cursorOk": cursor_ok,
             "syncedTs": max(agy_ts, cdx_ts, cursor_ts),
@@ -1611,6 +1627,13 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                             csp=csp,
                             vary="Accept-Encoding",
                         )
+                    return
+
+                if path == "/api/cursor/auth/status":
+                    if ctx.demo or ctx.store is None:
+                        self._send_json({"ok": True, "supported": False})
+                    else:
+                        self._send_json({"ok": True, "supported": True, **ctx.get_cursor_auth_status()})
                     return
 
                 if path == "/api/health":
@@ -2007,6 +2030,19 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         )
                         return
                     body_obj = decoded
+
+                if path in ("/api/cursor/login/start", "/api/cursor/login/cancel", "/api/cursor/logout"):
+                    if ctx.demo or ctx.store is None:
+                        self._send_json({"ok": False, "supported": False}, status=HTTPStatus.FORBIDDEN)
+                        return
+                    try:
+                        action = {"/api/cursor/login/start": ctx.cursor_login.start_login,
+                                  "/api/cursor/login/cancel": ctx.cursor_login.cancel,
+                                  "/api/cursor/logout": ctx.logout_cursor}[path]
+                        self._send_json({"ok": True, "supported": True, **action()})
+                    except (OSError, ValueError):
+                        self._send_json({"ok": False, "error": "cursor_auth_io"}, status=HTTPStatus.BAD_REQUEST)
+                    return
 
                 if path == "/api/refresh":
                     res = ctx.refresh_logs()

@@ -465,10 +465,26 @@
     }
 
     /* Plan B Subscription Quota Strip: top-aligned columns so partial 5h sub-rows stack neatly under their own 7d bar */
+    #app .quota-grid .q-login-btn {
+      display: inline-flex; align-items: center; box-sizing: border-box;
+      padding: 0 5px; font-size: 10px; height: 15px; line-height: 1;
+      background: var(--pill-bg); border: 1px solid var(--edge); color: var(--ink);
+    }
+    #app #cursor-account { padding-top: 6px; border-top: 1px solid var(--edge); }
+    #app #cursor-account .pill-b { background: var(--pill-bg); border: 1px solid var(--edge); color: var(--ink); }
+    #app #cursor-account .pill-b[data-auth-action="login/start"] {
+      font-weight: 600; border-color: color-mix(in srgb, var(--w) 45%, var(--edge));
+    }
+    #app #cursor-account .pill-b:hover { filter: brightness(0.95); }
+    #app .quota-grid button.q-stale-badge { cursor: pointer; font-family: inherit; }
+    #app .quota-grid button.q-stale-badge:hover { filter: brightness(0.94); }
+    #app .quota-grid-wrap { container-type: inline-size; min-width: 0; }
+    #app .quota-row-lbl { display: flex; align-items: center; gap: 3px; min-width: 0; }
+    #app .quota-own-tag { font-size: 10px; opacity: 0.78; }
     #app .quota-grid {
       display: grid;
       grid-template-columns: minmax(0, 1fr);
-      gap: 8px 16px;
+      gap: 8px 12px;
       align-items: start;
     }
     @media (min-width: 640px) {
@@ -482,11 +498,14 @@
       #app .quota-grid.q-cols-1 { grid-template-columns: minmax(0, 1fr); }
       #app .quota-grid.q-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       #app .quota-grid.q-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      #app .quota-grid.q-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
       #app .quota-grid.q-cols-5 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
       #app .quota-grid.q-cols-5 > * { grid-column: span 2; }
       #app .quota-grid.q-cols-5 > :nth-last-child(-n+2) { grid-column: span 3; }
     }
+    @container (min-width: 960px) {
+      #app .quota-grid.q-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    #app .quota-grid .gap-x-1\.5 { column-gap: 0.375rem; }
     #app .q-bar-track { height: 4.5px; border-radius: 99px; background: var(--track); overflow: hidden; }
     #app .q-bar-fill { height: 100%; border-radius: 99px; transition: width 220ms ease, background 180ms ease; }
     #app .t3-badge {
@@ -494,16 +513,27 @@
       font-size: 10.5px; font-weight: 600; background: var(--pill-bg); color: var(--ink2); border: 1px solid var(--edge);
     }
     #app .sky-badge {
-      display: inline-flex; align-items: center; padding: 0 5px; height: 15px; border-radius: 4px;
-      font-size: 10px; font-weight: 600; line-height: 1;
+      white-space: nowrap; flex-shrink: 0;
+      display: inline-flex; align-items: center; padding: 0 3.5px; height: 14px; border-radius: 4px;
+      font-size: 9.5px; font-weight: 600; line-height: 1;
       background: color-mix(in srgb, var(--r) 16%, transparent); color: var(--r-tx);
       border: 1px solid color-mix(in srgb, var(--r) 32%, transparent);
     }
     #app .q-stale-badge {
-      display: inline-flex; align-items: center; padding: 0 5px; height: 15px; border-radius: 4px;
-      font-size: 10px; font-weight: 600; line-height: 1;
+      white-space: nowrap; flex-shrink: 0;
+      display: inline-flex; align-items: center; padding: 0 3.5px; height: 14px; border-radius: 4px;
+      font-size: 9.5px; font-weight: 600; line-height: 1;
       background: color-mix(in srgb, var(--w) 16%, transparent); color: var(--w-tx);
       border: 1px solid color-mix(in srgb, var(--w) 34%, transparent);
+    }
+    @container (min-width: 960px) and (max-width: 1160px) {
+      #app .quota-grid.q-cols-4 .quota-row-head { gap: 2px 4px; }
+      #app .quota-grid.q-cols-4 .quota-row-lbl { gap: 2.5px; font-size: 11px; }
+      #app .quota-grid.q-cols-4 .quota-row-head > .p-val { font-size: 11px; letter-spacing: -0.015em; }
+      #app .quota-grid.q-cols-4 .quota-row-head > .p-val .p-lbl { font-size: 10px; }
+      #app .quota-grid.q-cols-4 .q-stale-badge,
+      #app .quota-grid.q-cols-4 .sky-badge { font-size: 9px; padding: 0 3px; height: 13.5px; }
+      #app .quota-grid.q-cols-4 .quota-own-tag { font-size: 9.5px; }
     }
     #app .sky-kpi-grid {
       display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
@@ -2879,6 +2909,7 @@ const _DEMO_TITLES_EN = {
 };
 const _EXACT_EN = {
   '待同步': 'Pending sync',
+  '待登录': 'Sign-in required',
   '未同步': 'Not synced',
   '演示快照': 'Demo snapshot',
   '刚刚': 'just now',
@@ -6544,7 +6575,7 @@ function _flushBootSnapPersist() {
               : []
           }))
         : [];
-      return JSON.stringify({ rng, pf: 'all', savedAt: Date.now(), data: { ...data, sessions: slimSessions } });
+      return JSON.stringify({ rng, pf: 'all', savedAt: Date.now(), data: { ...data, sources: data.sources?.map(({accountEmail, ...source}) => source), sessions: slimSessions } });
     };
     let encoded = makeSlimBoot(ST.isCloud ? 24 : 16);
     if (encoded.length > 262144) encoded = makeSlimBoot(8);
@@ -8844,6 +8875,10 @@ function openSourcesModal() {
               <span class="p-lbl">${noUsage ? L('暂无用量', 'No usage yet') : on ? L('已自动接入', 'Detected') : L('本机未检测到', 'Not detected')}</span>
             </div>
             <div class="p-lbl truncate mt-0.5">${escHtml(h.path)} · ${escHtml(trDyn(h.status))}</div>
+            ${grok && isLive && !ST.isCloud && (on || h.desktopDetected || installed || h.accountConfigured || ST.snap?.quotas?.some(q => q.canUpgradeAuth))
+              ? `<div id="cursor-account" class="mt-2 text-xs" style="overflow-wrap:anywhere">${cursorAccountHtml({
+                  configured:h.accountConfigured, email:h.accountEmail, canLogout:h.accountCanLogout
+                })}</div>` : ''}
             ${guide ? `<div class="mt-2 pt-2 text-xs" style="border-top:1px solid var(--edge);color:var(--ink2);overflow-wrap:anywhere">
               <div style="color:var(--w-tx)">${L('检测到 Cursor / Grok Build 桌面端', 'Cursor / Grok Build Desktop detected')}${partial
                 ? L('（Hooks 配置不完整）', ' (hooks incomplete)')
@@ -8852,7 +8887,6 @@ function openSourcesModal() {
                 <code>confluo setup cursor-hooks</code>
                 <button id="cursor-hooks-copy" type="button" class="pill-b" style="background:var(--pill-bg);border:1px solid var(--edge)">${L('复制命令','Copy')}</button>
               </div>
-              ${!h.accountConfigured ? `<div class="p-lbl mt-1">${L('可选：同步历史账单和账期额度', 'Optional: sync billing history and cycle quota')} <code>CURSOR_API_KEY=... confluo cursor sync</code></div>` : ''}
             </div>` : ''}
           </div>
           ${isLive
@@ -8876,6 +8910,14 @@ function openSourcesModal() {
     </div>`;
   _activateModalFocus(isNewModal);
   document.getElementById('close-modal').onclick = closeActiveModal;
+  const accountPanel = document.getElementById('cursor-account');
+  if (accountPanel && isLive && !ST.isCloud) {
+    accountPanel.onclick = e => {
+      const btn = e.target.closest('[data-auth-action]');
+      if (btn) cursorAuthRequest(btn.dataset.authAction);
+    };
+    if (accountPanel.isConnected) cursorAuthRequest();
+  }
   const copyBtn = document.getElementById('cursor-hooks-copy');
   if (copyBtn) copyBtn.onclick = async () => {
     const command = 'confluo setup cursor-hooks';
@@ -8915,6 +8957,64 @@ function openSourcesModal() {
     render();
     openSourcesModal();
   });
+}
+
+let cursorAuthSeq = 0;
+function cursorAccountHtml(auth) {
+  const button = (action, text) => `<button type="button" class="pill-b" data-auth-action="${action}">${text}</button>`;
+  const pending = auth.phase === 'waiting';
+  const syncing = auth.phase === 'syncing';
+  const login = button('login/start', L('登录 Grok Build（实时额度）','Sign in to Grok Build for live quota'));
+  const body = pending
+    ? `${L('等待浏览器确认…','Waiting for browser confirmation…')}
+       <a href="${escHtml(auth.authorizationUrl)}" target="_blank" rel="noopener noreferrer" class="underline">${L('重新打开授权页','Reopen authorization page')}</a>
+       ${button('login/cancel', L('取消','Cancel'))}`
+    : syncing ? L('正在同步额度…','Syncing quota…')
+    : auth.configured && ST.cursorAuthExpired && auth.canLogout
+    ? `${login} ${button('logout', L('退出登录','Sign out'))}`
+    : auth.configured
+    ? `<span style="color:var(--g-tx)">${L('已登录实时同步','Signed in for live sync')} ${escHtml(auth.email || '')}</span>
+       ${auth.canLogout ? button('logout', L('退出登录','Sign out')) : L('环境变量配置','Configured via environment')}`
+    : `${login}
+       <div class="p-lbl">${L('用现有订阅在浏览器授权，无需 T3。将尝试创建 API 密钥，凭证仅存本机 0600 文件。','Authorize your subscription without T3. We request an API key and store credentials only in a local 0600 file.')}</div>
+       <details class="p-lbl"><summary>${L('备选：环境变量','Alternative: environment variable')}</summary><code>CURSOR_API_KEY=... confluo cursor sync</code></details>`;
+  return `<div class="p-lbl">${L('额度同步账号','Quota account')}</div>
+    ${auth.phase === 'succeeded' && auth.errorCode === 'sync_failed'
+      ? `<div role="status" style="color:var(--w-tx)">${L('已登录，但首次拉取额度失败，可点击「同步额度」重试。', 'Signed in, but initial quota sync failed. Click Sync Quota to retry.')}</div>` : ''}
+    ${auth.phase === 'failed' ? L('授权未完成，请重试。','Authorization failed. Try again.') : ''}
+    <div class="flex flex-wrap items-center gap-1.5 mt-1">${body}</div>`;
+}
+
+async function cursorAuthRequest(action = 'auth/status') {
+  if (ST.isCloud || ST.serverMode !== 'live') return;
+  const seq = ++cursorAuthSeq;
+  const popup = action === 'login/start' ? window.open('about:blank', '_blank') : null;
+  if (popup) popup.opener = null;
+  const panel = () => document.getElementById('cursor-account');
+  try {
+    const resp = await fetch('/api/cursor/' + action, action === 'auth/status' ? {cache:'no-cache', redirect:'error'} : {
+      method:'POST', redirect:'error', headers:{'Content-Type':'application/json','X-Confluo-Request':'1'}, body:'{}'
+    });
+    const auth = await resp.json();
+    if (seq !== cursorAuthSeq) { popup?.close(); return; }
+    if (!resp.ok || !auth.ok || !auth.supported) throw new Error();
+    if (auth.phase === 'waiting' && !auth.authorizationUrl.startsWith('https://cursor.com/loginDeepControl?')) throw new Error();
+    if (popup && auth.phase === 'waiting') popup.location.replace(auth.authorizationUrl);
+    else popup?.close();
+    if (panel()) panel().innerHTML = cursorAccountHtml(auth);
+    if (auth.phase === 'waiting' || auth.phase === 'syncing') {
+      setTimeout(() => { if (seq === cursorAuthSeq) cursorAuthRequest(); }, 1200);
+    } else if (action === 'logout' || (auth.phase === 'succeeded' && ST.cursorLastFlow !== auth.flowId)) {
+      ST.cursorLastFlow = auth.flowId;
+      ST.cursorAuthExpired = false;
+      ST.quotaStatusNote = '';
+      invalidateSnapshotMemCache();
+      await fetchSnapshot({bypassCache:true, noEtag:true, patchQuotas:true, skipLocalPrefetch:true});
+    }
+  } catch (_) {
+    popup?.close();
+    if (seq === cursorAuthSeq && panel()) panel().innerHTML = `<button class="pill-b" data-auth-action="auth/status">${L('账号状态读取失败，点击重试','Account unavailable. Retry')}</button>`;
+  }
 }
 
 const _archCache = { months: null, byMonth: {} };
@@ -10470,6 +10570,8 @@ async function syncQuotas(force = true) {
           if (!(res.cursorOk ?? _isQuotaStatusOk(res.cursorStatus))) failures.push('Cursor ' + _formatQuotaFailZh(res.cursorStatus));
           ST.quotaStatusNote = failures.join(' · ');
         }
+        ST.cursorAuthExpired = !!res.cursorAuthExpired;
+        if (res.cursorAuthExpired) ST.quotaStatusNote = L('Grok Build 登录已过期，可在「数据源」重新登录', 'Grok Build login expired. Sign in again under Sources.');
         await fetchSnapshot({ bypassCache: true, noEtag: true, patchQuotas: Boolean(res.synced), keepDemoInstalled: ST.serverMode === 'demo' });
       } else {
         ST.quotaStatusNote = `同步失败 (HTTP ${resp.status})`;
@@ -10761,12 +10863,13 @@ function render(opts = {}) {
     const isEst = ST.serverConnected ? (!!q.isEst && !q.liveLocal) : (!!q.isEst && !ST.quotaSynced && !q.liveLocal);
     const rem7 = q.w7d ? (isEst ? q.w7d.est : q.w7d.rem) : null;
     const rem5 = q.w5h ? (isEst ? q.w5h.est : q.w5h.rem) : null;
-    return { ...q, isEst, rem7, rem5 };
+    const local = !ST.isCloud && ST.serverMode === 'live';
+    return { ...q, isEst, rem7, rem5, needsLogin:local && q.needsLogin, canUpgradeAuth:local && q.canUpgradeAuth };
   });
   const lowQuotas = quotaCols.filter(q => (q.rem7 !== null && q.rem7 <= 20) || (q.rem5 !== null && q.rem5 <= 20));
 
   const qStrip = document.getElementById('quota-strip');
-  const quotaColsSig = quotaCols.map(q => `${q.platform}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.expired?1:0}:${q.stale?1:0}:${q.syncedAge ?? ''}:${q.sourceKind ?? ''}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}:${q.skydive?.usedPct ?? ''}:${q.skydive?.calibrated?1:0}:${q.skydive?.ratePctPerH ?? ''}`).join('|');
+  const quotaColsSig = quotaCols.map(q => `${q.platform}:${!!q.needsLogin}:${!!q.canUpgradeAuth}:${q.rem7 ?? ''}:${q.rem5 ?? ''}:${q.isEst?1:0}:${q.liveLocal?1:0}:${q.expired?1:0}:${q.stale?1:0}:${q.syncedAge ?? ''}:${q.sourceKind ?? ''}:${q.w7d?.reset ?? ''}:${q.w5h?.reset ?? ''}:${q.syncedTs ?? ''}:${q.label ?? ''}:${q.plan ?? ''}:${q.skydive?.activeSec ?? ''}:${q.skydive?.skydiveEstPct ?? ''}:${q.skydive?.usedPct ?? ''}:${q.skydive?.calibrated?1:0}:${q.skydive?.ratePctPerH ?? ''}`).join('|');
   const quotaKey = `${quotaColsSig}#${ST.isCloud?1:0}#${ST.quotaSyncing?1:0}#${ST.quotaStatusNote}#${ST.cloudQuotaRefreshedAt}#${ST.quotaSyncTime}#${ST.quotaPolicy}#${ST.lang}#${ST.serverConnected?1:0}`;
   const quotaUpdated = quotaKey !== _lastQuotaRenderKey;
   if (quotaUpdated) {
@@ -10810,7 +10913,8 @@ function render(opts = {}) {
             <button id="sync-quota-btn" type="button" data-tip="${encodeURIComponent(syncBtnTip)}" class="q-tip-host pill-b" style="background:var(--pill-bg);color:var(--ink);${ST.quotaSyncing?'opacity:0.72;':''}" ${ST.quotaSyncing?'disabled':''}>${syncBtnLabel}</button>
           </div>
         </div>
-        <div class="quota-grid ${qColsCls}">
+        <div class="quota-grid-wrap">
+          <div class="quota-grid ${qColsCls}">
           ${quotaCols.map(q => {
             const col = `var(--${q.colKey})`, tx = `var(--${q.txKey})`;
             const has7 = q.rem7 !== null && q.rem7 !== undefined && Number.isFinite(Number(q.rem7));
@@ -10823,24 +10927,32 @@ function render(opts = {}) {
               ? (() => { const d = new Date(Number(q.syncedTs) * 1000); return `${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; })()
               : '';
             const cursorCycle = q.id === 'cursor-main';
-            const modeTag = cursorCycle && !q.liveLocal && !q.isEst ? L('官方 API','Official API') : q.sourceKind === 'app_server'
+            const modeTag = !has7 ? L('未同步','Not synced')
+              : cursorCycle && !q.liveLocal && !q.isEst ? L('官方 API','Official API') : q.sourceKind === 'app_server'
               ? L('官方 CLI','Official CLI')
               : q.liveLocal
               ? (isExpired ? L('旧周期快照','Expired local') : isStale ? L('本地旧快照','Stale local') : L('本地实测','Local disk'))
-              : !has7 ? L('未同步','Not synced')
               : (q.isEst || isStale) ? L('缓存快照','Cached')
               : L('官方实测','Official CLI');
-            const staleBadgeHtml = isExpired
-              ? `<span class="q-stale-badge shrink-0">${L('周期已过','Expired')}</span>`
-              : (isStale && syncedAgeStr ? `<span class="q-stale-badge shrink-0">${L(`快照 ${escHtml(syncedAgeStr)}`, `Snap ${escHtml(syncedAgeStr)}`)}</span>` : '');
+            const staleBadgeHtml = cursorCycle && isStale && q.canUpgradeAuth && (isExpired || syncedAgeStr)
+              ? `<button type="button" class="q-stale-badge shrink-0 whitespace-nowrap" data-cursor-login="1" aria-label="${L('登录 Grok Build 实时同步额度','Sign in for live Grok Build quota')}">${isExpired ? L('已过期','Expired') : escHtml(syncedAgeStr)}</button>`
+              : isExpired
+              ? `<span class="q-stale-badge shrink-0 whitespace-nowrap">${L('已过期','Expired')}</span>`
+              : (isStale && syncedAgeStr ? `<span class="q-stale-badge shrink-0 whitespace-nowrap">${escHtml(syncedAgeStr)}</span>` : '');
+            const snapHint = cursorCycle && q.canUpgradeAuth
+              ? (isStale && staleBadgeHtml
+                ? L(' · 本地 T3 缓存。点击时效徽章或在「数据源」登录 Grok Build 后，即可用「↻ 同步额度」实时刷新。', ' · Local T3 cache. Click the age badge or sign in under Sources to enable live updates with ↻ Sync Quota.')
+                : L(' · 本地 T3 缓存。在「数据源」登录 Grok Build 后，即可用「↻ 同步额度」实时刷新。', ' · Local T3 cache. Sign in under Sources to enable live updates with ↻ Sync Quota.'))
+              : isExpired ? L(' · 已跨重置周期，建议点击右上「↻ 同步额度」刷新', ' · Reset cycle passed; click "↻ Sync Quota" to refresh')
+              : isStale ? L(' · 快照已滞后，可点击右上「↻ 同步额度」拉齐', ' · Snapshot may be stale; click "↻ Sync Quota" to sync') : '';
             const snapTimeLine = syncedClock
-              ? `<div style="margin-top:2px;color:${(isExpired||isStale)?'var(--w-tx)':'var(--ink2)'}">${L('快照时间','Snapshot')}: <strong>${escHtml(syncedClock)}</strong>${syncedAgeStr ? ` (${escHtml(syncedAgeStr)})` : ''}${isExpired ? L(' · 已跨重置周期，建议点击右上「↻ 同步额度」刷新', ' · Reset cycle passed; click "↻ Sync Quota" to refresh') : isStale ? L(' · 快照已滞后，可点击右上「↻ 同步额度」拉齐', ' · Snapshot may be stale; click "↻ Sync Quota" to sync') : ''}</div>`
+              ? `<div style="margin-top:2px;color:${(isExpired||isStale)?'var(--w-tx)':'var(--ink2)'}">${L('快照时间','Snapshot')}: <strong>${escHtml(syncedClock)}</strong>${syncedAgeStr ? ` (${escHtml(syncedAgeStr)})` : ''}${snapHint}</div>`
               : '';
             const raw7Reset = String(q.w7d?.reset ?? (has5 ? '无 7d 窗口' : '待同步'));
             const raw5Reset = q.w5h ? String(q.w5h?.reset ?? '') : '';
             const w7Reset = trDyn(raw7Reset);
             const w5Reset = trDyn(raw5Reset);
-            const isStatic7 = raw7Reset.includes('满额') || raw7Reset.includes('待同步') || raw7Reset.includes('即将') || raw7Reset.includes('已过') || raw7Reset.includes('无') || raw7Reset.includes('未知');
+            const isStatic7 = raw7Reset.includes('满额') || raw7Reset.includes('待同步') || raw7Reset.includes('待登录') || raw7Reset.includes('即将') || raw7Reset.includes('已过') || raw7Reset.includes('无') || raw7Reset.includes('未知');
             const isStatic5 = raw5Reset.includes('满额') || raw5Reset.includes('待同步') || raw5Reset.includes('即将') || raw5Reset.includes('已过') || raw5Reset.includes('未知');
             const r7Txt = isStatic7 ? w7Reset : L(`${w7Reset}后重置`, `Resets in ${w7Reset}`);
             const r5Txt = q.w5h ? (isStatic5 ? w5Reset : L(`${w5Reset}后重置`, `Resets in ${w5Reset}`)) : '';
@@ -10870,14 +10982,16 @@ function render(opts = {}) {
             const tip5 = q.w5h ? `<strong>${escHtml(qLbl)} · ${cursorCycle ? L('30d 其他模型池','30d Other Models') : L('5h 短窗口','5h Short Window')} (${escHtml(qPlan)})</strong><div>${has5 ? L(`剩余 ${q.rem5}%（${modeTag}）· ${escHtml(r5Txt)}`, `${q.rem5}% remaining (${modeTag}) · ${escHtml(r5Txt)}`) : `${escHtml(r5Txt)}`}</div>${snapTimeLine}<div style="color:var(--ink3);margin-top:2px">${escHtml(qSrc)}</div>` : '';
             const approx7 = (q.isEst || isExpired) ? ep : '';
             const approx5 = (q.isEst || isExpired) ? ep : '';
-            const val7Html = has7
+            const val7Html = cursorCycle && q.needsLogin
+              ? `<button type="button" class="q-login-btn pill-b" data-cursor-login="1">${L('登录同步','Sign in')}</button>`
+              : has7
               ? `${cursorCycle ? '30d' : '7d'} ${approx7}${q.rem7}% <span class="p-lbl font-normal">· ${escHtml(w7Reset)}</span>`
               : `<span class="p-lbl font-normal">${escHtml(w7Reset)}</span>`;
             const skySubRow = skyQ ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip7)}">
-                  <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate">${skyUsedDisp !== null ? L(`已用 ${skyUsedDisp}% 拆分`, `Used ${skyUsedDisp}% split`) : L('Skydive 共享池', 'Skydive share')}</span>
-                    <span class="p-val shrink-0" style="color:var(--r-tx)">Skydive ${ep}${skyQ.skydiveEstPct}% <span class="p-lbl font-normal">(${skyQ.activeHours}h)${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? ` · Codex ${ep}${skyQ.codexEstPct}%` : ''}</span></span>
+                  <div class="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
+                    <span class="p-lbl min-w-0">${skyUsedDisp !== null ? L(`已用 ${skyUsedDisp}% 拆分`, `Used ${skyUsedDisp}% split`) : L('Skydive 共享池', 'Skydive share')}</span>
+                    <span class="p-val min-w-0" style="color:var(--r-tx)">Skydive ${ep}${skyQ.skydiveEstPct}% <span class="p-lbl font-normal">(${skyQ.activeHours}h)${skyQ.codexEstPct !== null && skyQ.codexEstPct !== undefined ? ` · Codex ${ep}${skyQ.codexEstPct}%` : ''}</span></span>
                   </div>
                   <div class="q-bar-track mt-0.5 flex">
                     <div style="width:${Math.min(100, skyQ.skydiveEstPct || 0)}%;background:var(--r);height:100%;"></div>
@@ -10887,23 +11001,24 @@ function render(opts = {}) {
             return `
               <div class="min-w-0 space-y-1.5">
                 <div class="q-tip-host min-w-0" data-tip="${encodeURIComponent(tip7)}">
-                  <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl truncate flex items-center gap-1.5"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong style="color:var(--ink)">${escHtml(qLbl)}</strong>${cursorCycle && has5 ? `<span class="p-lbl font-normal">${L('自家','Own')}</span>` : ''}${skyQ?`<span class="sky-badge shrink-0">${L('含 Skydive','+Skydive')}</span>`:''}${staleBadgeHtml}</span>
-                    <span class="p-val shrink-0" style="color:${(low7||isExpired)?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
+                  <div class="quota-row-head flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
+                    <span class="p-lbl quota-row-lbl"><i class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${col}"></i><strong class="truncate" style="color:var(--ink)">${escHtml(qLbl)}</strong>${cursorCycle && has5 ? `<span class="quota-own-tag font-normal shrink-0 whitespace-nowrap">${L('自家','Own')}</span>` : ''}${skyQ?`<span class="sky-badge shrink-0 whitespace-nowrap">${L('含 Skydive','+Skydive')}</span>`:''}${staleBadgeHtml}</span>
+                    <span class="p-val min-w-0" style="color:${(low7||isExpired)?'var(--w-tx)':has7?tx:'var(--ink3)'}">${val7Html}</span>
                   </div>
                   <div class="q-bar-track mt-1"><div class="q-bar-fill" style="width:${has7?q.rem7:0}%;background:${(low7||isExpired)?'var(--w)':col};${isExpired?'opacity:0.48;':''}"></div></div>
                 </div>
                 ${skySubRow}
                 ${q.w5h ? `
                 <div class="q-tip-host min-w-0 pl-3" data-tip="${encodeURIComponent(tip5)}">
-                  <div class="flex items-baseline justify-between gap-1.5">
-                    <span class="p-lbl">${cursorCycle ? L('其他模型', 'Other models') : L('5h 短窗口', '5h window')}</span>
-                    <span class="p-val shrink-0" style="color:${(low5||isExpired)?'var(--w-tx)':'var(--ink2)'}">${has5?`${approx5}${q.rem5}%`:'—'} <span class="p-lbl font-normal">· ${escHtml(w5Reset)}</span></span>
+                  <div class="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5">
+                    <span class="p-lbl min-w-0">${cursorCycle ? L('其他模型', 'Other models') : L('5h 短窗口', '5h window')}</span>
+                    <span class="p-val min-w-0" style="color:${(low5||isExpired)?'var(--w-tx)':'var(--ink2)'}">${has5?`${approx5}${q.rem5}%`:'—'} <span class="p-lbl font-normal">· ${escHtml(w5Reset)}</span></span>
                   </div>
                   <div class="q-bar-track mt-0.5"><div class="q-bar-fill" style="width:${has5?q.rem5:0}%;background:${(low5||isExpired)?'var(--w)':col};opacity:${isExpired?'0.45':'0.72'}"></div></div>
                 </div>` : ''}
               </div>`;
           }).join('')}
+          </div>
         </div>`;
       wireQuotaStrip();
     }
@@ -12459,7 +12574,7 @@ function renderSessionsSection(sctx, opts = {}) {
                 <span class="sky-badge shrink-0">Skydive</span>
                 <span class="l4 font-semibold truncate" title="${escHtml(s.title)}">${escHtml(s.title)}</span>
               </div>
-              <div class="pl-5 mt-0.5 flex items-center gap-1.5 p-lbl truncate">
+              <div class="pl-5 mt-0.5 flex items-center gap-1.5 p-lbl min-w-0">
                 <span class="truncate">${escHtml(sk.timeRange || s.startedAt || '')}</span>
                 <span class="shrink-0 opacity-75">(${escHtml(trDyn(s.when))})</span>
               </div>
@@ -12985,7 +13100,7 @@ function renderSessionsSection(sctx, opts = {}) {
               ${s.client==='t3' && ST.installed.T3 ? `<span class="t3-badge shrink-0">T3</span>` : ''}
               <span class="hidden xl:inline l5 px-1.5 py-0.5 rounded shrink-0" style="background:var(--pill-bg)">${escHtml(trDyn(s.tag))}</span>
             </div>
-            <div class="pl-5 mt-0.5 flex items-center gap-1.5 p-lbl truncate ${timeTipHtml?'q-tip-host':''}" ${timeTipHtml?`data-tip="${encodeURIComponent(timeTipHtml)}"`:''}>
+            <div class="pl-5 mt-0.5 flex items-center gap-1.5 p-lbl min-w-0 ${timeTipHtml?'q-tip-host':''}" ${timeTipHtml?`data-tip="${encodeURIComponent(timeTipHtml)}"`:''}>
               <span class="truncate">${escHtml(spanTxt)}</span>
               ${(s.startedAt && s.lastActiveAt) ? `<span class="shrink-0 opacity-75">(${escHtml(trDyn(s.when))})</span>` : ''}
             </div>
@@ -13351,6 +13466,11 @@ function snapScopeState() {
 }
 
 function wireQuotaStrip() {
+  document.querySelectorAll('[data-cursor-login]').forEach(btn => btn.onclick = () => {
+    openSourcesModal();
+    document.querySelector('#cursor-account button')?.focus();
+    hideAllFixedTips();
+  });
   const syncBtn = document.getElementById('sync-quota-btn');
   if (syncBtn) syncBtn.onclick = () => syncQuotas(true);
   document.querySelectorAll('.qpol-b').forEach(el => el.onclick = () => {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 import hashlib
 import http.client
@@ -9,15 +10,223 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import sys
+import threading
 import time
+from typing import Any
+from urllib.parse import urlencode
+import uuid
+import webbrowser
 
 from .cursor_hooks import atomic_write, safe_id
 from .models import QuotaColumn, QuotaWindow
 from .parsers.common import format_reset_countdown, is_safe_regular_file, parse_ts
 
 
-def configured():
-    return bool(os.getenv("CURSOR_AUTH_TOKEN", "").strip() or os.getenv("CURSOR_API_KEY", "").strip())
+def default_cursor_auth_path() -> Path:
+    override = os.getenv("AGENT_CONFLUO_CURSOR_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.getenv("APPDATA") or Path.home() / "AppData/Roaming")
+    else:
+        base = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
+    return base / "agent-confluo/cursor.json"
+
+
+def _secret(value):
+    return value.strip() if isinstance(value, str) and re.fullmatch(r"[!-~]+", value.strip()) else ""
+
+
+def _normalize(data):
+    kind = data.get("authKind")
+    key = _secret(data.get("apiKey")) if kind == "browser_api_key" else ""
+    token = _secret(data.get("accessToken")) if kind == "browser_token" else ""
+    if not (key or token):
+        raise ValueError("invalid Cursor credential")
+    email = data.get("email")
+    if not isinstance(email, str) or len(email) > 254 or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", email):
+        email = ""
+    if any(v and v in email for v in (key, token)):
+        email = ""
+    return dict(version=1, authKind=kind, apiKey=key, accessToken=token, email=email,
+                createdAt=_number(data.get("createdAt", time.time())))
+
+
+def load_cursor_auth(path=None) -> dict[str, Any]:
+    p = Path(path or default_cursor_auth_path())
+    try:
+        if p.parent.is_symlink() or not is_safe_regular_file(p) or p.stat().st_size > 16384:
+            return {}
+        with os.fdopen(os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "rb") as f:
+            raw = f.read(16385)
+        if len(raw) <= 16384:
+            data = json.loads(raw)
+            if isinstance(data, dict) and type(data.get("version")) is int and data["version"] == 1:
+                return _normalize(data)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def save_cursor_auth(data, path=None):
+    raw = json.dumps(_normalize(data), allow_nan=False).encode()
+    if len(raw) > 16384:
+        raise ValueError("oversized Cursor credential")
+    atomic_write(Path(path or default_cursor_auth_path()), raw, mode=0o600)
+
+
+def clear_cursor_auth(path=None):
+    p = Path(path or default_cursor_auth_path())
+    if p.parent.is_symlink() or p.is_symlink():
+        raise ValueError("unsafe credential path")
+    p.unlink(missing_ok=True)
+
+
+def _credentials(path):
+    token = os.getenv("CURSOR_AUTH_TOKEN", "").strip()
+    key = os.getenv("CURSOR_API_KEY", "").strip()
+    if token or key:
+        return "env", key, token, ""
+    data = load_cursor_auth(path)
+    return ("browser", data["apiKey"], data["accessToken"], data["email"]) if data else ("none", "", "", "")
+
+
+def configured(auth_path=None) -> bool:
+    return _credentials(auth_path)[0] != "none"
+
+
+def auth_status(auth_path=None) -> dict[str, Any]:
+    source, _, _, email = _credentials(auth_path)
+    return dict(configured=source != "none", source=source, email=email, canLogout=source == "browser")
+
+
+def _poll(flow, verifier, use_get, timeout):
+    params = dict(uuid=flow, verifier=verifier)
+    conn = http.client.HTTPSConnection("api2.cursor.sh", timeout=timeout)
+    try:
+        headers = {"Accept": "application/json"}
+        if use_get:
+            conn.request("GET", "/auth/poll?" + urlencode(params), headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            conn.request("POST", "/auth/poll", json.dumps(params).encode(), headers)
+        response = conn.getresponse()
+        raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        return response.status, raw
+    finally:
+        conn.close()
+
+
+class CursorBrowserLoginManager:
+    """One cancellable PKCE flow. The verifier lives only in the worker."""
+    def __init__(self, auth_path=None, on_authenticated=None):
+        self.auth_path = auth_path
+        self.on_authenticated = on_authenticated
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._state = dict(phase="idle", flowId="", authorizationUrl="", expiresAt=0, message="", errorCode="")
+
+    def get_status(self):
+        with self._lock:
+            return {**self._state, **auth_status(self.auth_path)}
+
+    def start_login(self):
+        with self._lock:
+            if self._state["phase"] in ("waiting", "syncing") or auth_status(self.auth_path)["source"] == "env":
+                return self.get_status()
+            verifier = secrets.token_urlsafe(32)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+            flow = str(uuid.uuid4())
+            url = f"https://cursor.com/loginDeepControl?challenge={challenge}&uuid={flow}&mode=login&redirectTarget=sdk"
+            self._state = dict(phase="waiting", flowId=flow, authorizationUrl=url,
+                               expiresAt=time.time() + 300, message="", errorCode="")
+            self._stop = threading.Event()
+            threading.Thread(target=self._run, args=(flow, verifier, self._stop), daemon=True,
+                             name="cursor-login").start()
+            return self.get_status()
+
+    def cancel(self):
+        with self._lock:
+            self._stop.set()
+            self._state.update(phase="cancelled", authorizationUrl="", expiresAt=0, errorCode="")
+            return self.get_status()
+
+    def logout(self, cache_dir):
+        with self._lock:
+            self.cancel()
+            clear_cursor_auth(self.auth_path)
+            clear_cursor_auth(Path(cache_dir) / "cursor_quota_cache.json")
+            self._state.update(phase="idle", flowId="")
+            return self.get_status()
+
+    def _run(self, flow, verifier, stop):
+        deadline = time.monotonic() + 300
+        delay = 1.0
+        first, use_get = True, False
+        try:
+            while not stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                try:
+                    status, raw = _poll(flow, verifier, use_get, min(20, remaining))
+                except (OSError, http.client.HTTPException):
+                    status, raw = 503, b""
+                if status == 404 and first:
+                    first = False
+                    if raw.strip() != b"Not found":
+                        use_get = True
+                        continue
+                if status == 200:
+                    result = json.loads(raw)
+                    token = _secret(result.get("accessToken"))
+                    if not token:
+                        raise ValueError
+                    break
+                if status not in (404, 429) and status < 500:
+                    raise ValueError
+                stop.wait(max(0, min(delay, deadline - time.monotonic())))
+                delay = min(3, delay * 1.2)
+            if stop.is_set():
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            try:
+                key = _secret(_post("CreateUserApiKey", token, {"name": "Agent Confluo"}).get("apiKey"))
+            except (_Failure, ValueError):
+                # Team policies can reject key creation via HTTP or a Connect error envelope.
+                key = ""
+            if stop.is_set():
+                return
+            try:
+                email = _post("GetMe", token, {}).get("email", "")
+            except Exception:
+                email = ""
+            sensitive = (token, verifier, key, _secret(result.get("refreshToken")))
+            if not isinstance(email, str) or any(v and v in email for v in sensitive):
+                email = ""
+            with self._lock:
+                if stop.is_set():
+                    return
+                save_cursor_auth(dict(authKind="browser_api_key" if key else "browser_token",
+                                      apiKey=key, accessToken="" if key else token, email=email), self.auth_path)
+                self._state.update(phase="syncing", authorizationUrl="", expiresAt=0)
+            phase, code = "succeeded", ""
+            if self.on_authenticated and not stop.is_set():
+                try:
+                    self.on_authenticated()
+                except Exception:
+                    # Authentication has already succeeded. Report no exception text from providers.
+                    code = "sync_failed"
+        except Exception as exc:
+            phase, code = "failed", "timeout" if isinstance(exc, TimeoutError) else "login_failed"
+        with self._lock:
+            if not stop.is_set():
+                self._state.update(phase=phase, errorCode=code, authorizationUrl="", expiresAt=0)
 
 
 class _Failure(Exception):
@@ -269,9 +478,11 @@ def select_freshest_cursor_quota(api_path: Path, t3_cache_paths: list[Path], now
     return local if local and (not api or local.synced_ts > api.synced_ts) else api
 
 
-def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900):
+def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900, auth_path=None):
     """Quota only unless a history window is explicitly requested."""
-    if not configured():
+    source, key, token, _ = _credentials(auth_path)
+    original_token = token
+    if source == "none":
         return "cursor_not_configured", 0.0
     path = cache_dir / "cursor_quota_cache.json"
     now = time.time()
@@ -279,8 +490,6 @@ def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900):
     if days is None and old and 0 <= now - old.synced_ts < (15 if force else cooldown):
         return "cached", old.synced_ts
     try:
-        key = os.getenv("CURSOR_API_KEY", "").strip()
-        token = os.getenv("CURSOR_AUTH_TOKEN", "").strip()
         if not token:
             token = _post("exchange_user_api_key", key, {}).get("accessToken")
             if not isinstance(token, str) or not token.strip():
@@ -298,6 +507,8 @@ def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900):
             ):
                 raise ValueError
             payloads.append((target, raw))
+        if source == "browser" and _credentials(auth_path)[:3] != (source, key, original_token):
+            return "cursor_auth_changed", 0.0
         for target, raw in payloads:
             atomic_write(target, raw)
         return "synced", snapshot["synced_ts"]
@@ -315,11 +526,50 @@ def sync_cursor(cache_dir, days=None, *, force=True, cooldown=900):
 def run_cursor_cli(argv):
     from .cache import default_cache_dir
     parser = argparse.ArgumentParser(prog="confluo cursor")
-    parser.add_argument("action", choices=["sync", "status"])
+    parser.add_argument("action", choices=["sync", "status", "login", "logout"])
+    parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--days", type=int, default=30)
     parser.add_argument("--cache-dir", type=Path)
     args = parser.parse_args(argv)
     cache = args.cache_dir.expanduser() if args.cache_dir else default_cache_dir()
+    if args.action == "logout":
+        try:
+            state = CursorBrowserLoginManager().logout(cache)
+        except (OSError, ValueError):
+            print("Cannot clear Cursor credentials safely.")
+            return 1
+        print("Cursor local credentials removed." + (" Environment still active." if state["configured"] else ""))
+        return 0
+    if args.action == "login":
+        manager = CursorBrowserLoginManager()
+        state = manager.start_login()
+        if state["source"] == "env":
+            print("Cursor is configured via environment.")
+            return 0
+        print(state["authorizationUrl"], flush=True)
+        try:
+            if not args.no_browser:
+                try:
+                    webbrowser.open(state["authorizationUrl"])
+                except (OSError, webbrowser.Error):
+                    pass
+            while state["phase"] in ("waiting", "syncing"):
+                time.sleep(0.25)
+                state = manager.get_status()
+        except KeyboardInterrupt:
+            manager.cancel()
+            return 130
+        if state["phase"] != "succeeded":
+            print("Cursor login failed.")
+            return 1
+        try:
+            clear_cursor_auth(cache / "cursor_quota_cache.json")
+        except (OSError, ValueError):
+            print("Cursor login succeeded but the quota cache is unsafe or inaccessible.")
+            return 1
+        note, _ = sync_cursor(cache)
+        print("Cursor login succeeded. Quota:", note)
+        return int(note not in ("synced", "cached"))
     status = "configured" if configured() else "cursor_not_configured"
     if args.action == "sync":
         status, _ = sync_cursor(cache, args.days)
@@ -328,5 +578,5 @@ def run_cursor_cli(argv):
     print(f"Cursor {status} · {len(usage) if isinstance(usage, list) else 0} events · "
           f"{str(quota.w7d.rem) + '%' if quota else 'N/A'} remaining")
     if not configured():
-        print("Set CURSOR_API_KEY or CURSOR_AUTH_TOKEN to enable Cursor account sync.")
+        print("Run confluo cursor login or set CURSOR_API_KEY or CURSOR_AUTH_TOKEN to enable Cursor account sync.")
     return int(args.action == "sync" and status != "synced")

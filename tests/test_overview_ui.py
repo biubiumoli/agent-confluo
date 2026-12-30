@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import unittest
@@ -13,6 +14,54 @@ def section(start, end):
 
 
 class OverviewTests(unittest.TestCase):
+    def test_no_truncation_on_flex_containers(self):
+        for match in re.finditer(r"""\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')""", HTML):
+            classes = set((match[1] or match[2] or "").split())
+            if "truncate" in classes:
+                self.assertFalse(classes & {"flex", "inline-flex"},
+                                 f"Move truncate to the text child at line {HTML.count(chr(10), 0, match.start()) + 1}")
+
+    def test_quota_breakpoints_and_wrapping(self):
+        wrapper = section("#app .quota-grid-wrap {", "}")
+        self.assertIn("container-type: inline-size", wrapper)
+        self.assertIn("min-width: 0", wrapper)
+        self.assertRegex(HTML, r'<div class="quota-grid-wrap">\s*<div class="quota-grid \$\{qColsCls\}">')
+        grid = section("#app .quota-grid {", "#app .q-bar-track")
+        self.assertIn("gap: 8px 12px", grid)
+        rule = "#app .quota-grid.q-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }"
+        self.assertEqual(grid.count(rule), 1)
+        wide = re.search(r"@container\s*\(min-width:\s*960px\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", grid)
+        self.assertIsNotNone(wide)
+        self.assertIn(rule, wide[1])
+        compact = section("@container (min-width: 960px) and (max-width: 1160px) {", "\n    }")
+        for selector, props in (
+            (".quota-row-head", "gap: 2px 4px"),
+            (".quota-row-lbl", "gap: 2.5px; font-size: 11px"),
+            (".quota-row-head > .p-val", "font-size: 11px; letter-spacing: -0.015em"),
+            (".quota-row-head > .p-val .p-lbl", "font-size: 10px"),
+            (".quota-own-tag", "font-size: 9.5px"),
+        ):
+            self.assertIn("#app .quota-grid.q-cols-4 " + selector + " { " + props, compact)
+        self.assertIn("#app .quota-grid.q-cols-4 .q-stale-badge,", compact)
+        self.assertIn("#app .quota-grid.q-cols-4 .sky-badge { font-size: 9px; padding: 0 3px; height: 13.5px;", compact)
+        for badge in ("q-stale-badge", "sky-badge"):
+            css = section(f"#app .{badge} {{", "}")
+            self.assertIn("white-space: nowrap", css)
+            self.assertIn("flex-shrink: 0", css)
+            self.assertIn("padding: 0 3.5px", css)
+            self.assertIn("height: 14px", css)
+            self.assertIn("font-size: 9.5px", css)
+        stale = section("const staleBadgeHtml =", "const snapTimeLine =")
+        self.assertIn("L('已过期','Expired')", stale)
+        self.assertIn('>${escHtml(syncedAgeStr)}</span>', stale)
+        rows = section("const skySubRow =", "wireQuotaStrip();")
+        self.assertIn('class="p-lbl quota-row-lbl"', rows)
+        self.assertIn("gap: 3px", section("#app .quota-row-lbl {", "}"))
+        self.assertEqual(rows.count("flex flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5"), 3)
+        self.assertIn('class="quota-row-head flex flex-wrap', rows)
+        self.assertIn('class="quota-own-tag font-normal shrink-0 whitespace-nowrap">', rows)
+        self.assertIn('<strong class="truncate"', rows)
+
     def test_layout_and_wiring(self):
         header = section('<section id="overview-card"', '<div id="main-chart"')
         self.assertIn('flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 mb-1.5 px-1', header)

@@ -1992,6 +1992,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
             # 4. sync_quotas only increments _quota_rev when note == 'synced'
             ctx = ConfluoContext(store=store, demo=False, bound_port=7890)
             with (
+                patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                           CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 patch("agent_confluo.server.sync_agy_quota", return_value=([], 100.0, "cached")),
                 patch("agent_confluo.server.sync_codex_quota", return_value=(None, 100.0, "cached")),
             ):
@@ -1999,6 +2001,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
                 self.assertFalse(r1["refreshed"])
                 self.assertEqual(ctx._quota_rev, 0)
             with (
+                patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                           CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 patch("agent_confluo.server.sync_agy_quota", return_value=([], 200.0, "synced")),
                 patch("agent_confluo.server.sync_codex_quota", return_value=(None, 100.0, "cached")),
             ):
@@ -3937,6 +3941,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
             # 4. Missing codex CLI degrades cleanly without breaking local fallback
             codex_mod._LAST_CODEX_FAIL_TS = 0.0
             with (
+                patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                           CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 patch("agent_confluo.server.sync_agy_quota", return_value=([], 0.0, "agy_not_found")),
                 patch.object(codex_mod, "_find_codex_binary", return_value=None),
             ):
@@ -3947,6 +3953,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
             # 5. Clicking sync invokes official codex app-server, writes cache without clobbering AGY, updates UI snapshot
             codex_mod._LAST_CODEX_FAIL_TS = 0.0
             with (
+                patch.dict("os.environ", AGENT_CONFLUO_CURSOR_CONFIG=str(store.cache_dir / "cursor_auth.json"),
+                           CURSOR_AUTH_TOKEN="", CURSOR_API_KEY=""),
                 patch("agent_confluo.server.sync_agy_quota", return_value=([], 0.0, "agy_not_found")),
                 patch.object(codex_mod, "_find_codex_binary", return_value="/usr/local/bin/codex"),
                 patch.object(codex_mod, "_query_codex_app_server_rate_limits", return_value=(norm, "synced")),

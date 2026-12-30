@@ -22,6 +22,9 @@ class GrokBuildTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        auth_env = patch.dict(os.environ, AGENT_CONFLUO_CURSOR_CONFIG=str(root / "cursor_auth.json"))
+        auth_env.start()
+        self.addCleanup(auth_env.stop)
         self.t3 = root / "statev2.sqlite"
         self.cursor = root / "state.vscdb"
         self.store = TelemetryStore(
@@ -90,9 +93,9 @@ class GrokBuildTests(unittest.TestCase):
     def test_t3_precedes_desktop_hook_and_account(self):
         sid = "agent-cursor"
         self.store.cursor_hook_events_path.write_text(json.dumps(dict(
-            conversation_id=sid, generation_id="gen", event="stop", ts=self.now, output_tokens=10)))
+            conversation_id=sid, generation_id="gen", event="stop", ts=self.now, output_tokens=10)), encoding="utf-8")
         self.store.cursor_account_usage_path.write_text(json.dumps([dict(
-            conversation_id=sid, id="bill", ts=self.now + 115, output_tokens=10)]))
+            conversation_id=sid, id="bill", ts=self.now + 115, output_tokens=10)]), encoding="utf-8")
         self.assertEqual(self.store.sync()["totalCalls"], 1)
         self.assertEqual(self.store.sync()["parsedFiles"], 0)
         with contextlib.closing(self.store._connect(readonly=True)) as db:
@@ -227,7 +230,7 @@ class GrokBuildTests(unittest.TestCase):
         setup = ["setup", "cursor-hooks", "--status", "--hooks-file", str(self.t3.parent / "hooks.json")]
         for args, payload in ((hook, ""), (hook, '{"conversation_id":"sid","output_tokens":42}'), (setup, "")):
             proc = subprocess.run([sys.executable, "-m", "agent_confluo", *args], input=payload,
-                                  env=env, capture_output=True, text=True, check=True)
+                                  env=env, capture_output=True, text=True, check=True, encoding="utf-8")
             if args == hook:
                 self.assertEqual(proc.stdout.strip(), "{}")
             self.assertIn("agent_confluo.cursor_hooks", proc.stderr)
@@ -339,7 +342,7 @@ class GrokBuildTests(unittest.TestCase):
         logs = self.t3.parent / "logs/provider"
         logs.mkdir(parents=True)
         path = logs / "events.cursor.log"
-        path.write_text("".join(self.protocol_lines()).replace('"inputTokens": 120000', '"inputTokens": 220000'))
+        path.write_text("".join(self.protocol_lines()).replace('"inputTokens": 120000', '"inputTokens": 220000'), encoding="utf-8")
         check(parse_t3_grok_build_db(self.t3, [logs], [index.parent]).calls)
         self.store.sync()
         with contextlib.closing(self.store._connect(readonly=True)) as db:
@@ -351,7 +354,7 @@ class GrokBuildTests(unittest.TestCase):
         for value in (True, "true", False, "false"):
             hook = self.store.cursor_hook_events_path
             hook.write_text(json.dumps(dict(event="stop", ts=self.now, conversation_id="session",
-                                            model="grok-4.7", model_params={"fast": value}, output_tokens=50)))
+                                            model="grok-4.7", model_params={"fast": value}, output_tokens=50)), encoding="utf-8")
             call, = parse_cursor_hooks(hook).calls
             if value in (True, "true"):
                 check([call])

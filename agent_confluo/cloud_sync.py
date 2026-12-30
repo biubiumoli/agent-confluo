@@ -332,6 +332,17 @@ def _redact_snapshot_titles(snap: dict[str, Any]) -> None:
             ct["sess"] = [f"Session #{i + 1}" for i in range(len(ct["sess"]))]
 
 
+def _strip_cursor_auth_for_cloud(raw: dict[str, Any]) -> None:
+    # Account identity and local login controls never belong in a cloud pack.
+    for src in raw.get("sources") or []:
+        if src.get("id") == "Grok Build":
+            for field in ("accountEmail", "accountSource", "accountCanLogout", "accountConfigured"):
+                src.pop(field, None)
+    for quota in raw.get("quotas") or []:
+        quota.pop("needsLogin", None)
+        quota.pop("canUpgradeAuth", None)
+
+
 def _strip_embedded_turns_for_cloud(snap: dict[str, Any]) -> None:
     """Strip bulky embedded turn arrays from cloud list snapshots (full turns live in `pack:turns`).
 
@@ -1241,6 +1252,7 @@ def _build_cloud_snapshot_bundle(
                     continue
                 raise
         assert raw is not None
+        _strip_cursor_auth_for_cloud(raw)
         if not include_titles:
             _redact_snapshot_titles(raw)
         if not ctx.demo:

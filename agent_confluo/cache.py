@@ -223,6 +223,7 @@ class TelemetryStore:
         self._inproc_write_done.set()
         self._skydive_sig: tuple[tuple[str, int, int, bytes], ...] | None = None
         self._cursor_quota_sig = None
+        self._cursor_files_sig = None
         self.last_scan_ms: float = 0.0
         self.last_scan_ts: float = 0.0
         self.revision: int = 0
@@ -1267,7 +1268,18 @@ class TelemetryStore:
             if self.t3_cursor_cache_paths and new_aux_sig != self._aux_sig:
                 from .cursor_account import t3_cursor_quota_column
                 cursor_quota_sig = t3_cursor_quota_column(self.t3_cursor_cache_paths, 0.0)
-            cursor_quota_changed = was_synced and cursor_quota_sig != self._cursor_quota_sig
+            # The separate cursor CLI can sign in/out or refresh without a SQLite write.
+            from .cursor_account import default_cursor_auth_path
+            cursor_files_sig = []
+            for file in (default_cursor_auth_path(), self.cursor_quota_path):
+                try:
+                    st = file.lstat()
+                    cursor_files_sig.append((st.st_ino, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    cursor_files_sig.append(None)
+            cursor_quota_changed = was_synced and (
+                cursor_quota_sig != self._cursor_quota_sig or cursor_files_sig != self._cursor_files_sig
+            )
             new_aux_sig_json = self._serialize_aux_sig(new_aux_sig)
             aux_changed = self._aux_sig is not None and new_aux_sig != self._aux_sig
 
@@ -2997,6 +3009,7 @@ class TelemetryStore:
                         self._source_summary_cache = None
                     self._skydive_sig = skydive_sig
                     self._cursor_quota_sig = cursor_quota_sig
+                    self._cursor_files_sig = cursor_files_sig
                     # Directly displayed quota metadata has no SQLite row to update.
                     if cursor_quota_changed:
                         meta_updated += 1
