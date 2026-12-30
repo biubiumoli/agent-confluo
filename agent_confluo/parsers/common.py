@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import lru_cache
 import hashlib
+import io
 import json
 import math
 import os
@@ -286,13 +287,70 @@ def has_zstd_decoder() -> bool:
     return zstd_decoder_name() is not None
 
 
+def _complete_zstd_prefix(path: Path) -> int:
+    """Find committed frames by skipping Zstd block payloads, including optional checksums."""
+    with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        end = 0
+        while end + 5 <= size:
+            magic = int.from_bytes(f.read(4), "little")
+            if 0x184D2A50 <= magic <= 0x184D2A5F:
+                if end + 8 > size:
+                    break
+                f.seek(int.from_bytes(f.read(4), "little"), 1)
+            elif magic == 0xFD2FB528:
+                desc = f.read(1)[0]
+                single = bool(desc & 32)
+                f.seek((not single) + (0, 1, 2, 4)[desc & 3] + (int(single), 2, 4, 8)[desc >> 6], 1)
+                while True:
+                    header = f.read(3)
+                    if len(header) != 3:
+                        return end
+                    block = int.from_bytes(header, "little")
+                    kind = (block >> 1) & 3
+                    if kind == 3:
+                        raise OSError("Invalid Zstd block")
+                    f.seek(1 if kind == 1 else block >> 3, 1)
+                    if block & 1:
+                        break
+                if desc & 4:
+                    f.seek(4, 1)
+            else:
+                raise OSError("Invalid Zstd magic")
+            if f.tell() > size:
+                break
+            end = f.tell()
+        return end
+
+
 @contextmanager
 def open_jsonl_stream(path: Path) -> Iterator[BinaryIO]:
     """Open a plain `.jsonl` or Zstandard-compressed `.jsonl.zst` file as a streaming binary reader."""
-    if not path.name.endswith(".zst"):
+    if not path.name.endswith((".zst", ".zstd")):
         with path.open("rb") as f:
             yield f
         return
+
+    if path.suffix == ".zstd":
+        end = _complete_zstd_prefix(path)
+        if end == 0:
+            with io.BytesIO() as empty:
+                yield empty
+            return
+        if end < path.stat().st_size:
+            # Only the crash-recovery path needs a private, bounded-memory copy.
+            with tempfile.TemporaryDirectory() as tmp:
+                prefix = Path(tmp) / "committed.zst"
+                with path.open("rb") as src, prefix.open("wb") as dst:
+                    while end:
+                        block = src.read(min(end, 65536))
+                        if not block:
+                            raise OSError("Zstd log truncated while reading")
+                        dst.write(block)
+                        end -= len(block)
+                with open_jsonl_stream(prefix) as stream:
+                    yield stream
+            return
 
     # Tier 1: Python 3.14+ stdlib compression.zstd
     try:
@@ -318,7 +376,7 @@ def open_jsonl_stream(path: Path) -> Iterator[BinaryIO]:
         dctx = _zstandard.ZstdDecompressor()
         try:
             with path.open("rb") as raw_f:
-                with dctx.stream_reader(raw_f, closefd=False) as reader:
+                with dctx.stream_reader(raw_f, closefd=False, read_across_frames=True) as reader:
                     yield reader
         except OSError:
             raise
@@ -413,6 +471,7 @@ def iter_jsonl_bounded(
     chunk_size: int = 65_536,
     start_offset: int = 0,
     offset_out: list[int] | None = None,
+    complete_only: bool = False,
 ) -> Iterator[tuple[bytes, bytes, bool]]:
     """Stream JSONL (or `.jsonl.zst`) lines in O(1) memory even if a single line is 100+ MB.
 
@@ -427,7 +486,7 @@ def iter_jsonl_bounded(
     oversized = False
     head_buf = b""
     tail_buf = bytearray()
-    is_zst = path.name.endswith(".zst")
+    is_zst = path.name.endswith((".zst", ".zstd"))
     eff_start = start_offset if (start_offset > 0 and not is_zst) else 0
     file_pos = eff_start
     last_complete_pos = eff_start
@@ -514,6 +573,8 @@ def iter_jsonl_bounded(
         offset_out.clear()
         offset_out.append(last_complete_pos)
         offset_out.append(has_trailing)
+    if complete_only:
+        return
     if oversized:
         yield head_buf, bytes(tail_buf[-tail_keep:]), True
     elif buf:

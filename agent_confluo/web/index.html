@@ -411,11 +411,13 @@
       min-width: 0;
     }
     @media (min-width: 640px) {
+      #app .plat-cards-grid.plat-cols-6,
       #app .plat-cards-grid.plat-cols-2,
       #app .plat-cards-grid.plat-cols-3,
       #app .plat-cards-grid.plat-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (min-width: 1024px) {
+      #app .plat-cards-grid.plat-cols-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       #app .plat-cards-grid.plat-cols-1 { grid-template-columns: minmax(0, 1fr); }
       #app .plat-cards-grid.plat-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       #app .plat-cards-grid.plat-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -430,6 +432,36 @@
       #app .plat-cards-grid.plat-cols-5 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
       #app .plat-cols-5 > * { grid-column: span 2; }
       #app .plat-cols-5 > :nth-last-child(-n+2) { grid-column: span 3; }
+    }
+
+    #app .plat-cards-grid.plat-cols-5,
+    #app .plat-cards-grid.plat-cols-6 { gap: 6px; }
+    #app .plat-card-dense {
+      display: flex; flex-direction: column; min-width: 0;
+      padding: 7px 9px; gap: 4px; container-type: inline-size;
+    }
+    #app .plat-dense-head, #app .plat-dense-name, #app .plat-dense-metrics > div {
+      display: flex; align-items: center; min-width: 0; white-space: nowrap; gap: 4px;
+    }
+    #app .plat-dense-head { padding-bottom: 3px; border-bottom: 1px solid var(--edge); }
+    #app .plat-dense-name { flex: 1; }
+    #app .plat-dense-name > i { flex: 0 0 6px; height: 6px; border-radius: 50%; }
+    #app .plat-dense-name > span { overflow: hidden; text-overflow: ellipsis; }
+    #app .plat-dense-name .l4 { flex-shrink: 0; max-width: calc(100% - 10px); }
+    #app .plat-dense-metrics {
+      display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 2px 10px;
+    }
+    #app .plat-dense-metrics > div { justify-content: space-between; gap: 2px; }
+    #app .plat-dense-metrics .q-tip-host .p-lbl { text-decoration: underline dotted; }
+    #app .plat-card-dense > .q-tip-host { padding-top: 2px; }
+    #app .plat-card-dense > .q-tip-host .flex-1 { height: 3px; }
+    #app .plat-card-dense > .q-tip-host:last-child { margin-top: auto; }
+    @media (max-width: 1120px) and (min-width: 1024px) {
+      #app .plat-dense-metrics { gap: 2px 6px; }
+    }
+    @container (max-width: 245px) {
+      #app .plat-dense-metrics { column-gap: 6px; }
+      #app .plat-dense-metrics .p-lbl, #app .plat-dense-metrics .p-val { font-size: 10px; }
     }
 
     /* Plan B Subscription Quota Strip: top-aligned columns so partial 5h sub-rows stack neatly under their own 7d bar */
@@ -2263,6 +2295,13 @@ const HARNESSES = [
         w7d:{ rem:82, est:82, reset:'12d 04h', syncedReset:'12d 04h' },
         w5h:{ rem:94, est:94, reset:'12d 04h', syncedReset:'12d 04h' }, canSync:true, liveLocal:false }
     ]
+  },
+  {
+    id:'DSH', short:'DSH', path:'~/.dsh/sessions/', colKey:'t', txKey:'tTx', status:'原生全链路 · DeepSeek Harness',
+    native:{ out:0.4, cost:3.1, calls:160, sess:12 }, t3:{ out:0, cost:0, calls:0, sess:0 },
+    saved:18, inTot:20, uncached:1.2, thinkPct:'35%', cache:'94%',
+    cacheBreak:{ read:94, write:0, warm:97, note:'DeepSeek Harness' },
+    ttft:'0.72s', speed:'54 / 94', stepOut:'2,500 tok', waste:'1.2%', quotaCols:[]
   }
 ];
 const H_MAP = Object.fromEntries(HARNESSES.map(h => [h.id, h]));
@@ -2305,7 +2344,7 @@ function buildActivityYear() {
     const cdx = +(base * totScale * (0.56 + rnd() * 0.08)).toFixed(1);
     const cld = +(base * totScale * (0.16 + rnd() * 0.04)).toFixed(1);
     const pi  = +(Math.max(0, base * totScale - agy - cdx - cld)).toFixed(1);
-    days.push({ w, d, idx, m, day, lbl, byPf:{ 'Antigravity':agy, 'Claude Code':cld, 'Codex':cdx, 'Pi':pi, 'Grok Build':+(base*3.5).toFixed(1) } });
+    days.push({ w, d, idx, m, day, lbl, byPf:{ 'Antigravity':agy, 'Claude Code':cld, 'Codex':cdx, 'Pi':pi, 'Grok Build':+(base*3.5).toFixed(1), DSH:+(base*3).toFixed(1) } });
   }
   return { days, monthCols: monthCols.slice(-12) };
 }
@@ -2473,6 +2512,8 @@ function buildSeries() {
   for (const series of [s1h, sToday, s1d, s7d, s14d, s30d]) {
     const total = Math.round(66 * series.scale);
     const length = series.labels.length;
+    const dshTotal = Math.round(160 * series.scale);
+    series.dshCalls = series.labels.map((_,i)=>Math.round((i+1)*dshTotal/length)-Math.round(i*dshTotal/length));
     series.grokCalls = series.labels.map((_, i) =>
       Math.round((i + 1) * total / length) - Math.round(i * total / length));
   }
@@ -2541,6 +2582,8 @@ const MODELS = [
   { id:'GPT-5.4', sub:'high', pf:'Codex', calls:12750, cache:98.7, ttft:3.65, vis:20.9, raw:46.5, waste:6.9, cost:130.6, saved:409.5, out:4.18, totTok:1742.0, sp:[21.9,18.4,24.8,19.2,22.9,17.8,20.9] },
   { id:'GPT-5.3-Codex', sub:'review', pf:'Codex', calls:1400, cache:97.6, ttft:1.50, vis:29.7, raw:47.0, waste:1.8, cost:5.6, saved:19.0, out:0.36, totTok:192.5, sp:[26.8,31.4,28.2,32.5,27.9,30.6,29.7] },
   { id:'Grok 4.7', sub:'std', pf:'Grok Build', calls:66, cache:90, ttft:1.05, vis:36, raw:165, waste:2.4, cost:32, saved:44, out:0.28, totTok:24.28, sp:[34,37,35,32,39,38,36] },
+  {"id": "DeepSeek V4 Pro", "sub": "byok", "pf": "DSH", "calls": 96, "cache": 94, "ttft": 0.88, "vis": 46, "raw": 78, "waste": 1.5, "cost": 2.7, "saved": 16, "out": 0.24, "totTok": 12.24, "sp": [75, 76, 79, 81, 77, 76, 78]},
+  {"id": "DeepSeek V4.1 Flash", "sub": "byok", "pf": "DSH", "calls": 64, "cache": 94, "ttft": 0.48, "vis": 66, "raw": 118, "waste": 0.8, "cost": 0.4, "saved": 2, "out": 0.16, "totTok": 8.16, "sp": [112, 116, 118, 120, 119, 117, 118]},
   { id:'Pi · Sonnet 4.6', sub:'byok', pf:'Pi', calls:785, cache:91.4, ttft:null, vis:28.4, raw:null, waste:3.9, cost:24.5, saved:38.6, out:1.16, totTok:189.2, sp:[25.2,29.6,26.8,31.1,26.4,29.8,28.4] }
 ];
 const HOURS_BY_RNG = {
@@ -2575,6 +2618,7 @@ const BAR_SUMMARY_BY_RNG = {
 };
 LEN_BY_RNG['14d'] = LEN_BY_RNG['7d'];
 for (const bins of Object.values(GAP_BY_RNG)) {
+  for (const bin of bins) bin.byPf.DSH = Math.min(99, +(bin.byPf.Pi * 1.03).toFixed(1));
   for (const bin of bins) bin.byPf['Grok Build'] = +(bin.byPf.Pi * 0.96).toFixed(1);
 }
 GAP_BY_RNG['14d'] = GAP_BY_RNG['7d'].map(bin => ({ ...bin, n:Math.round(bin.n * 1.95) }));
@@ -2622,6 +2666,12 @@ const SESSIONS = [
     calls:1, inTot:'100k', outTot:'3.6k', cache:90, cacheBreak:{ read:90, write:0, warm:90, note:'Grok 4.7 · Cursor 引擎' },
     avgTtft:1.05, visTps:94.5, rawTps:165, dur:'23s', wallDur:'35s', idleDur:'0s', cost:0.0866, tag:'零重试',
     turns:[{ n:1, cmd:'final', gap:0, inK:100, cache:90, out:3600, reas:1440, ttft:1.05, raw:165, vis:94.5, p:1.05, r:8, d:13.82, t:12, cpt:0.0866 }]
+  },
+  {
+    id:'dsh01', ageHours:3, when:'3h前', pf:'DSH', client:'native', model:'DeepSeek V4 Pro', title:'Streaming parser tests',
+    calls:1, inTot:'100k', outTot:'3.6k', cache:90, cacheBreak:{ read:90, write:0, warm:90, note:'DeepSeek Harness' },
+    avgTtft:0.88, visTps:46, rawTps:78, dur:'47s', wallDur:'59s', idleDur:'0s', cost:0.0866, tag:'零重试',
+    turns:[{ n:1, cmd:'final', gap:0, inK:100, cache:90, out:3600, reas:1440, ttft:0.88, raw:78, vis:46, p:0.88, r:8, d:38.15, t:12, cpt:0.0866 }]
   },
   {
     id:'pi4820b1', ageHours:9.2, when:'9h前', pf:'Pi', client:'native', model:'Pi · Sonnet 4.6', title:'本地 JSONL 增量扫描器压测脚本',
@@ -2789,7 +2839,7 @@ const ST = {
   lang: initLangRaw,
   tgrp: THEMES[initThemeRaw].grp, theme: initThemeRaw, cardTrans: savedTransRaw, bgFit: savedBgFitRaw, themeBarOpen: savedThemeBarOpenRaw,
   rng: initRngRaw, pf:'all', client:'all', mod:null, modPf:null, kpi:'tok', tpsMetric:'otps', mainGran:'bucket', hm: initHmRaw, actMode: initActModeRaw, dm:'tok', tm:'time', bm:'calls',
-  installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'T3':true },
+  installed:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'DSH':true, 'T3':true },
   quotaSynced:false, quotaSyncing:false, quotaSyncTime:'待同步', quotaStatusNote:'', cloudQuotaRefreshedAt:'', quotaPolicy:savedQuotaPolicyRaw, lastActiveQuotaMs:0, lastAgyCalls:null,
   updatePolicy:savedUpdatePolicyRaw, updateInfo:null, updateChecking:false,
   connectionError:false, authExpired:false, lastRev:null, lastQuotaRev:null, observedRev:null, observedQuotaRev:null, observedAuxRev:null, observedCloudSyncedAt:0, appliedRev:null, appliedQuotaRev:null, appliedAuxRev:null, appliedCloudSyncedAt:0, pendingRefresh:false, pendingQuotaChanged:false, unavailableScopes:new Map(), scopeNotice:null, lastCheckTs:0, lastCheckScanMs:null, serverVersion:null, serverHtmlEtag:null, uiUpgradeAvailable:false, uiUpgradeVer:'', extThemesDir:'', extThemeCount:0,
@@ -2798,10 +2848,10 @@ const ST = {
   foldBatchOneTurn:true, openBatchGroups:new Set(), batchGroupPage:{},
   sessPage:1, sessPageSize:8, childPage:{}, openChildIds:new Set(),
   fullTurnsCache:{}, fullTurnsOrder:[], loadingTurns:new Set(), turnsEpoch:0, turnPage:{}, childTurnPage:{},
-  visMain:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true },
+  visMain:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'DSH':true },
   visTps:{ raw:true, e2e:true, vis:true },
-  visGap:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true },
-  visBar:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, ok:true, waste:true },
+  visGap:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'DSH':true },
+  visBar:{ 'Antigravity':true, 'Claude Code':true, 'Codex':true, 'Pi':true, 'Grok Build':true, 'DSH':true, ok:true, waste:true },
   zoomOpt:{ showErr:true, showTtl:true, showGapLbl:true, sessCacheLine:true, sessGapBars:true, sessCtxLine:true, sessCptLine:true, sessCpLines:true, sessSlice:{} },
   activeModal: null,
   modalGen: 0,
@@ -2853,6 +2903,7 @@ const _EXACT_EN = {
   '每 5 分钟 · 12 点': 'Per 5m · 12 pts',
   '逐小时 · 24 点': 'Hourly · 24 pts',
   '逐日 · 14 点': 'Daily · 14 pts',
+  '原生全链路 · DeepSeek Harness': 'Native timing · DeepSeek Harness',
   'Grok 4.7 · Cursor 引擎': 'Grok 4.7 · Cursor Engine',
   '逐日 · 7 点': 'Daily · 7 pts',
   '逐日 · 30 点': 'Daily · 30 pts',
@@ -2902,6 +2953,8 @@ function trDyn(val) {
   if (_DEMO_TITLES_EN[s]) return _DEMO_TITLES_EN[s];
   let m;
   if (s.includes(' · ') && /^(Cursor|AGY|Codex) /.test(s) && (s.includes('仍显示旧缓存') || s.includes('未找到'))) return s.split(' · ').map(trDyn).join(' · ');
+  if (s.includes('.jsonl.zstd 文件待解码')) return s.split(' · ').map(part =>
+    part.includes('.jsonl.zstd') ? `${parseInt(part,10)} .jsonl.zstd files require zstd or Python 3.14+` : trDyn(part)).join(' · ');
   if (s.startsWith('本地 T3 缓存 (')) return s.replace('本地 T3 缓存', 'Local T3 cache').replace('总计', 'Overall').replace('（零网络请求）', ' (no network requests)');
   if (s === '认证失败，仍显示旧缓存') return 'Authentication failed, showing cached data';
   if ((m = s.match(/^(Cursor|AGY|Codex) (.+仍显示旧缓存|未找到 .+ CLI)$/)) && !s.includes('已同步；')) return `${m[1]}: ${trDyn(m[2])}`;
@@ -2934,7 +2987,7 @@ function trDyn(val) {
   if ((m = s.match(/^含(\d+)条\/btw$/))) return `${m[1]} /btw`;
   if ((m = s.match(/^含(\d+)子会话$/))) return `${m[1]} sub`;
   if ((m = s.match(/^(\d+)轮$/))) return `${m[1]} turns`;
-  if ((m = s.match(/^(AGY|Codex|Claude|Pi|Grok Build) 会话 ([0-9a-zA-Z_-]+)$/))) return `${m[1]} Session ${m[2]}`;
+  if ((m = s.match(/^(AGY|Codex|Claude|Pi|Grok Build|DSH) 会话 ([0-9a-zA-Z_-]+)$/))) return `${m[1]} Session ${m[2]}`;
   if ((m = s.match(/^自定义本地主题 · (.+)$/))) return `Custom local theme · ${m[1]}`;
   if ((m = s.match(/^同步未更新 \((.+)\)$/))) return `Sync skipped (${m[1]})`;
   if ((m = s.match(/^同步失败 \((.+)\)$/))) return `Sync failed (${m[1]})`;
@@ -3337,7 +3390,9 @@ function syncAlphaUI(t) {
 let _lastThemeTokenKey = null;
 function applyThemeTokens(t) {
   if (!t) return;
-  const tokKey = `${t.id}|${t.sf}|${t.bg}|${ST.cardTrans ?? 'd'}|${ST.bgFit}|${ST.lang}`;
+  t.t ??= t.mode === 'day' ? '#0d8a9c' : '#38d2e6';
+  t.tTx ??= t.mode === 'day' ? '#0a6473' : '#5ce1f0';
+  const tokKey = `${t.id}|${t.t}|${t.tTx}|${t.sf}|${t.bg}|${ST.cardTrans ?? 'd'}|${ST.bgFit}|${ST.lang}`;
   if (!arguments[1] && _lastThemeTokenKey === tokKey) return;
   _lastThemeTokenKey = tokKey;
   const app = document.getElementById('app');
@@ -3364,7 +3419,7 @@ function applyThemeTokens(t) {
     '--card-sh':t.cardSh, '--tip-sh':t.tipSh, '--tip-bg':t.tipBg,
     '--ink':t.ink, '--ink2':t.ink2, '--ink3': tr >= 55 ? t.ink2 : t.ink3,
     '--c':t.c, '--a':t.a, '--r':t.r, '--w':t.w, '--g':t.g,
-    '--c-tx':t.cTx, '--a-tx':t.aTx, '--r-tx':t.rTx, '--g-tx':t.gTx, '--w-tx':t.wTx
+    '--c-tx':t.cTx, '--a-tx':t.aTx, '--r-tx':t.rTx, '--g-tx':t.gTx, '--w-tx':t.wTx, '--t':t.t, '--t-tx':t.tTx
   };
   for (const [k,v] of Object.entries(map)) app.style.setProperty(k, v);
   const hdr = document.getElementById('top-hdr');
@@ -5947,10 +6002,10 @@ function getSeriesFor(ds, pfId, kpi) {
   if (pfId === 'Antigravity') return kpi==='tok'?ds.aOut.map(v=>+(v*140).toFixed(1)):kpi==='cost'?ds.aCost:kpi==='cache'?ds.aCache:kpi==='tps'?ds.aVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.aCalls[i]?null:+(v*0.76).toFixed(1)):ds.aCalls;
   if (pfId === 'Claude Code') return kpi==='tok'?ds.clOut.map(v=>+(v*232).toFixed(1)):kpi==='cost'?ds.clCost:kpi==='cache'?ds.clCache:kpi==='tps'?ds.clVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.clCalls[i]?null:+(v*0.68).toFixed(1)):ds.clCalls;
   if (pfId === 'Codex') return kpi==='tok'?ds.cOut.map(v=>+(v*425).toFixed(1)):kpi==='cost'?ds.cCost:kpi==='cache'?ds.cCache:kpi==='tps'?ds.visTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.cCalls[i]?null:v):ds.cCalls;
-  if (pfId === 'Grok Build') {
-    const calls = ds.grokCalls;
+  if (pfId === 'Grok Build' || pfId === 'DSH') {
+    const calls = pfId === 'DSH' ? ds.dshCalls : ds.grokCalls;
     if (kpi === 'calls') return calls;
-    const values = { tok:24.28 / 66, cost:32 / 66, cache:90, tps:36, waste:2.4 };
+    const values = pfId === 'DSH' ? {tok:20.4/160, cost:3.1/160, cache:94, tps:54, waste:1.2} : { tok:24.28 / 66, cost:32 / 66, cache:90, tps:36, waste:2.4 };
     return calls.map(n => n ? +(values[kpi] * (kpi === 'tok' || kpi === 'cost' ? n : 1)).toFixed(2) : null);
   }
   return kpi==='tok'?ds.piOut.map(v=>+(v*163).toFixed(1)):kpi==='cost'?ds.piCost:kpi==='cache'?ds.piCache:kpi==='tps'?ds.piVisTps:kpi==='waste'?ds.wastePct.map((v,i)=>v===null||!ds.piCalls[i]?null:+(v*0.60).toFixed(1)):ds.piCalls;
@@ -8873,7 +8928,7 @@ async function openArchiveModal() {
     if (!isStillActive()) return;
     const isCloud = !!ST.isCloud;
     const curM = aState.months.find(m => m.month === aState.month);
-    const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi', 'Grok Build'].filter(p => p === 'all' || ST.installed[p]);
+    const allPfs = ['all', 'Antigravity', 'Claude Code', 'Codex', 'Pi', 'Grok Build', 'DSH'].filter(p => p === 'all' || ST.installed[p]);
     const shellKey = `${isCloud ? 1 : 0}|${aState.months.map(m => `${m.month}:${m.sessions}`).join(',')}|${allPfs.join(',')}`;
 
     if (shellKey !== shellRenderedKey || !document.getElementById('arch-rows-host')) {
@@ -9217,6 +9272,7 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagEst],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>DSH</strong> reads DeepSeek Harness JSONL, Zstd and SQLite sessions locally. BYOK costs use model rates. No subscription quota is assumed.</div>
           <div>• <strong>Native Timing Sources (Unmarked · Measured)</strong>: Reads native millisecond <code>TTFT</code> and <code>stream_duration</code> (plus native thinking tokens) directly from Antigravity <code>conversations/*.db</code> (unencrypted SQLite snapshot), Codex <code>item_completed</code> first-output timestamps, Oh My Pi (<code>~/.omp/agent/sessions/</code>) <code>ttft</code> / <code>duration</code>, and optional Pi <code>pi-tps</code> / <code>confluo-timing.ts</code> sidecars; also uses official Pi <code>durationMs</code>, Claude Code <code>turn_duration</code>, and optional loopback OTLP <code>duration_ms</code> (<code>POST 127.0.0.1:7890/v1/logs</code>, zero proxy).</div>
           <div>• <strong>P50 / P95 Percentiles</strong>: Because LLM latency is right-skewed, the dashboard computes both median (<strong>P50</strong>) and tail (<strong>P95</strong>) turn duration and native TTFT (hover cards or model rows to inspect).</div>
           <div>• <strong>Dynamic Rolling Theil-Sen Regression (marked <code>~</code>)</strong>: When local logs lack native first-token timestamps (e.g. Claude Code or standard Pi without extension), output lengths are binned and dynamically refitted using sliding time windows and a recency cascade (<code>window → 24h → 7d → 30d</code>, <code>T ≈ TTFT + Output / OTPS</code>). Refitting runs immediately whenever new calls arrive, and rolls automatically every <strong>1m</strong> on <code>1h</code> or every <strong>10m</strong> (and at local midnight) on wider ranges. Estimates appear only when <code>n ≥ 20</code>, output span <code>≥ 150 tok</code>, and <code>r ≥ 0.80</code> (dashed lines); otherwise <code>N/A</code> is shown honestly.</div>
@@ -9281,6 +9337,7 @@ function openMetricsModal(focusSec = null) {
       tags: [tagRaw, tagEst],
       body: `
         <div class="space-y-1.5 l5b" style="color:var(--ink2);line-height:1.6;">
+          <div>• <strong>DSH</strong> 只读采集 DeepSeek Harness 的 JSONL、Zstd 与 SQLite 会话，按模型估算 BYOK 费用，无订阅额度条。</div>
           <div>• <strong>原生耗时与首字埋点（无「估」前缀 · 原盘实测）</strong>：直接从 Antigravity <code>conversations/*.db</code>（未加密本地 SQLite 只读快照）读取毫秒级原生 <code>TTFT</code>、<code>stream_duration</code> 与思维链 Token 数；支持 Codex 新版 <code>item_completed</code> 首包时间、Oh My Pi（<code>~/.omp/agent/sessions/</code>）原生 <code>ttft</code> / <code>duration</code>，以及 Pi 可选 <code>pi-tps</code> / <code>confluo-timing.ts</code> 旁路计时；同时支持官方 Pi <code>durationMs</code>、Claude Code <code>turn_duration</code> 与可选本地回环 OTLP（<code>127.0.0.1:7890/v1/logs</code>，零代理）精确 <code>duration_ms</code>。</div>
           <div>• <strong>P50 / P95 分位数（OTel / Vertex AI / 7 大可观测平台共识）</strong>：LLM 延迟天然右偏（偶尔长思考或排队会拉歪均值），看板对实测单轮耗时与原生 TTFT 同步计算 <strong>P50（中位数）</strong> 与 <strong>P95（长尾）</strong>，悬停卡片/模型行可见。</div>
           <div>• <strong>动态滚动 Theil-Sen 回归估算（标 <code>估</code>）</strong>：当本地日志未记录首包时间（如 Claude Code 或未装扩展的标准版 Pi）时，按滑动时间窗与近因级联（<code>当前窗 → 近 24h → 近 7d → 近 30d</code>，及 24h 热力图邻近时段滚动拟合）实时重算 <strong>Theil-Sen 稳健回归</strong>（<code>T ≈ TTFT + Output / OTPS</code>）。有新调用写入时随刷新即时重拟合，无新调用时按时间槽滚动刷新（<code>近 1 小时</code> 每 <strong>1 分钟</strong>、其余窗口每 <strong>10 分钟</strong> 及跨本地午夜）。仅当 <code>n ≥ 20</code>、输出跨度 <code>≥ 150 tok</code>、相关系数 <code>r ≥ 0.80</code> 时输出 <strong>估</strong> 值（虚线），否则如实标 <code>N/A</code>。</div>
@@ -10509,6 +10566,12 @@ function buildOfflineSnapshot() {
     });
   }
 
+  if (byPf.DSH || selMod?.pf === 'DSH') {
+    const series = byPf[selMod?.id || 'DSH'];
+    const speed = selMod ? selMod.raw + rngAdj.raw : harnesses.find(h => h.id === 'DSH').raw;
+    series.otps = series.calls.map((n,i) => n ? +(speed + spJtr(i,6)*4).toFixed(1) : null);
+    series.e2e = series.tps.map(v => v == null ? null : +(v*1.24).toFixed(1));
+  }
   const todayHoursNow = (() => { const d = new Date(); return Math.max(0.1, (d - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 3600000); })();
   const maxAgeH = ST.rng==='1h' ? 1 : ST.rng==='today' ? todayHoursNow : ST.rng==='1d' ? 24 : ST.rng==='7d' ? (todayHoursNow + 144) : ST.rng==='14d' ? (todayHoursNow + 312) : (todayHoursNow + 696);
   const sessions = SESSIONS.filter(s => s.ageHours <= maxAgeH && ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod||(s.model===selMod.id && s.pf===selMod.pf)));
@@ -11316,9 +11379,10 @@ function render(opts = {}) {
   if (platCardsChanged) {
     _lastPlatCardsKey = baseKey;
     const platCardsEl = document.getElementById('plat-cards');
-    const colCount = Math.min(5, Math.max(1, activeHarnesses.length));
+    const colCount = Math.min(6, Math.max(1, activeHarnesses.length));
     platCardsEl.className = `plat-cards-grid plat-cols-${colCount}`;
     const isCompact = colCount >= 3;
+    const isDense = colCount >= 5;
 
     platCardsEl.innerHTML = activeHarnesses.map(h => {
       const col = t[h.colKey], tx = t[h.txKey];
@@ -11380,8 +11444,28 @@ function render(opts = {}) {
         speedup: srcObj.cacheSpeedup
       }));
       if (isCompact) {
+        const statusText = isModOwner
+          ? `${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)}`
+          : escHtml(trDyn(h.status));
+        const layout = isDense ? 'plat-card-dense' : 'p-2.5 flex flex-col justify-between gap-1.5 min-w-0';
         return `
-          <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well p-2.5 cursor-pointer transition flex flex-col justify-between gap-1.5 min-w-0" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+          <div data-pcard="${escHtml(h.id)}" role="button" tabindex="0" aria-pressed="${ST.pf===h.id?'true':'false'}" class="well cursor-pointer transition ${layout}" style="${isHi?`box-shadow:0 0 0 1.5px ${col};`:''}${isDim?'opacity:0.42;':''}">
+            ${isDense ? `
+            <div class="plat-dense-head">
+              <div class="plat-dense-name" title="${ownerName} · ${statusText}">
+                <i style="background:${col}"></i>
+                <span class="l4">${ownerName}</span>
+                <span class="p-lbl">· ${statusText}</span>
+              </div>
+              <span class="p-val" style="color:${tx}">$${dCost.toFixed(1)}</span>
+              <span class="p-lbl">${L('省','Sv ')}$${dSaved.toFixed(0)}</span>
+            </div>
+            <div class="plat-dense-metrics">
+              <div ${hTokTip?`class="q-tip-host" data-tip="${hTokTip}"`:''}><span class="p-lbl">${L('总/出','Tok')}</span><span class="p-val">${fmtTokM(dTot)}/${dOut.toFixed(2)}M</span></div>
+              <div><span class="p-lbl">${L('调用','Calls')}</span><span class="p-val">${dCalls.toLocaleString()}/${dSess}</span></div>
+              <div ${hSpTip?`class="q-tip-host" data-tip="${hSpTip}"`:''}><span class="p-lbl">OTPS/E2E</span><span class="p-val">${escHtml(hSpeedStr.replace(/\s*\/\s*/g, '/'))}</span></div>
+              <div class="q-tip-host" data-tip="${hCacheTipStr}"><span class="p-lbl">${L('缓存','Cache')}</span><span class="p-val" style="color:${tx}">${hCacheStr}</span></div>
+            </div>` : `
             <div class="space-y-1">
               <div class="flex items-center justify-between gap-1.5 pb-1" style="border-bottom:1px solid var(--edge);">
                 <div class="flex items-center gap-1.5 min-w-0">
@@ -11390,14 +11474,14 @@ function render(opts = {}) {
                 </div>
                 <span class="p-val shrink-0" style="color:${tx}">$${dCost.toFixed(1)}</span>
               </div>
-              <div class="p-lbl truncate">${isModOwner?`${escHtml(h.id)} · ${L(`占本平台 ${modSharePct}%`,`${modSharePct}% of platform`)} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`:`${escHtml(trDyn(h.status))} · ${L('省','Saved ')}$${dSaved.toFixed(0)}`}</div>
+              <div class="p-lbl truncate">${statusText} · ${L('省','Saved ')}$${dSaved.toFixed(0)}</div>
               <div class="space-y-0.5 pt-0.5">
                 <div class="flex justify-between gap-1 ${hTokTip?'q-tip-host':''}" ${hTokTip?`data-tip="${hTokTip}"`:''}><span class="p-lbl ${hTokTip?'underline decoration-dotted':''}">${L('总消耗/输出','Total / Out')}</span><span class="p-val">${fmtTokM(dTot)} / ${dOut.toFixed(2)}M</span></div>
                 <div class="flex justify-between gap-1"><span class="p-lbl">${L('调用/会话','Calls / Sess')}</span><span class="p-val">${dCalls.toLocaleString()} / ${dSess}</span></div>
                 <div class="flex justify-between gap-1 q-tip-host" data-tip="${hCacheTipStr}"><span class="p-lbl underline decoration-dotted">${L('缓存命中','Cache Hit')}</span><span class="p-val" style="color:${tx}">${hCacheStr}</span></div>
                 <div class="flex justify-between gap-1 ${hSpTip?'q-tip-host':''}" ${hSpTip?`data-tip="${hSpTip}"`:''}><span class="p-lbl ${hSpTip?'underline decoration-dotted':''}">OTPS / E2E</span><span class="p-val">${escHtml(hSpeedStr)}</span></div>
               </div>
-            </div>
+            </div>`}
             ${t3Strip}
             ${skyStrip}
           </div>`;

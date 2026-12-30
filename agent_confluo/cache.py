@@ -65,6 +65,7 @@ from .parsers.common import (
     scandir_safe_regular_files,
 )
 from .parsers.cursor_store import StoreReader, safe_child, sdk_indexes, sdk_runs, store_agent_id
+from .parsers.dsh import default_dsh_sessions_dir, discover_dsh_files, parse_dsh_file, parse_dsh_sqlite
 from .parsers.grok_build import (
     cursor_ownership, desktop_files, load_grok_otel_timings, parse_cursor_account, parse_cursor_hooks,
     parse_grok_cli, parse_sdk_index, provider_files,
@@ -122,6 +123,7 @@ class TelemetryStore:
         codex_root: Path | None = None,
         claude_root: Path | None = None,
         pi_root: Path | None = None,
+        dsh_sessions_dir: Path | None = None,
         t3_db_paths: list[Path] | None = None,
         cursor_vscdb_paths: list[Path] | None = None,
         t3_provider_log_dirs: list[Path] | None = None,
@@ -154,6 +156,14 @@ class TelemetryStore:
         self.codex_root = codex_root
         self.claude_root = claude_root
         self.pi_root = pi_root
+        self.dsh_sessions_dir = dsh_sessions_dir or (
+            default_dsh_sessions_dir() if t3_db_paths is None and codex_root is None
+            else self.cache_dir / "dsh-sessions"
+        )
+        self._dsh_db_ids = set()
+        self._dsh_ids = {}
+        self._dsh_shadowed = {}
+        self._dsh_missing = 0
         self.t3_db_paths = t3_db_paths
         if t3_cursor_cache_paths is None:
             candidates = t3_db_paths if t3_db_paths is not None else candidate_t3_db_paths()
@@ -987,6 +997,76 @@ class TelemetryStore:
         except OSError:
             return True
 
+    def _scan_dsh_sources(self, existing, current_paths, decoder):
+        root = self.dsh_sessions_dir
+        db = root / ".segments/sessions.sqlite"
+        results = []
+        live = set()
+        owners = set()
+        try:
+            if root.parent.is_symlink() or self._root_unreadable(root):
+                raise OSError("unreadable DSH root")
+            if safe_child(db, root):
+                _, sigs = t3_db_paths_signature([db])
+                if not sigs:
+                    raise OSError("unavailable DSH database")
+                sig = sigs[0]
+                stamp = int.from_bytes(hashlib.blake2b(repr((sig, decoder)).encode(), digest_size=8).digest(),
+                                       "big", signed=True)
+                if existing.get(str(db)) != ("DSH", stamp, sig[2]):
+                    result = parse_dsh_sqlite(db)
+                    if result.io_error:
+                        raise OSError("incomplete DSH snapshot")
+                    result.mtime_ns, result.size_bytes = stamp, sig[2]
+                    results.append((db, result))
+                    owners = {s.session_id for s in [result.session, *result.extra_sessions] if s}
+                else:
+                    owners = self._dsh_db_ids
+                live.add(str(db))
+            missing = 0
+            ids, shadowed = {}, {}
+            previous = {Path(fp).parent: (fp, sid) for fp, sid in self._dsh_ids.items()} if not decoder else {}
+            for path in discover_dsh_files(root):
+                st = path.stat()
+                fp = str(path)
+                sig = ("DSH", st.st_mtime_ns, st.st_size)
+                if path.suffix == ".zstd" and not decoder:
+                    missing += 1
+                    old, sid = previous.get(path.parent, (None, None))
+                    if old and sid not in owners:
+                        live.add(old)
+                        ids[old] = sid
+                    continue
+                if existing.get(fp) == sig and fp in self._dsh_ids:
+                    sid = self._dsh_ids[fp]
+                elif self._dsh_shadowed.get(fp, (None,))[0] == sig and self._dsh_shadowed[fp][1] in owners:
+                    shadowed[fp] = self._dsh_shadowed[fp]
+                    continue
+                else:
+                    result = parse_dsh_file(path)
+                    if result.io_error:
+                        # A damaged or still-opening log cannot block other sessions.
+                        if fp in self._dsh_ids and self._dsh_ids[fp] not in owners:
+                            live.add(fp)
+                            ids[fp] = self._dsh_ids[fp]
+                        continue
+                    sid = result.session.session_id
+                    if sid in owners:
+                        shadowed[fp] = (sig, sid)
+                        continue
+                    results.append((path, result))
+                if sid not in owners:
+                    ids[fp] = sid
+                    live.add(fp)
+        except OSError:
+            current_paths.update(fp for fp, info in existing.items() if info[0] == "DSH")
+            return []
+        self._dsh_db_ids, self._dsh_ids = owners, ids
+        self._dsh_shadowed = shadowed
+        self._dsh_missing = missing
+        current_paths.update(live)
+        return results
+
     def _scan_grok_sources(
         self,
         existing: dict[str, tuple[str, int, int]],
@@ -1485,6 +1565,18 @@ class TelemetryStore:
                         self._bridge_clean_tail.pop(vpath, None)
                     bridge_to_parse.append((bkind, bpath, vpath, bst.st_mtime_ns, bst.st_size, bst.st_ino))
 
+                if db_reloaded_this_sync:
+                    self._dsh_db_ids.clear()
+                    self._dsh_ids.clear()
+                    for fp, sid in con.execute("SELECT file_path, session_id FROM sessions WHERE platform='DSH'"):
+                        if fp.endswith(".sqlite"):
+                            self._dsh_db_ids.add(sid)
+                        else:
+                            self._dsh_ids[fp] = sid
+                prev_missing = self._dsh_missing
+                dsh_results = self._scan_dsh_sources(existing, current_paths, zstd_avail)
+                if prev_missing != self._dsh_missing:
+                    aux_changed = True
                 with StoreReader() as reader:
                     grok_results = self._scan_grok_sources(existing, current_paths, con, reader)
 
@@ -1525,6 +1617,7 @@ class TelemetryStore:
                     and was_synced
                     and not db_externally_changed
                     and not to_parse
+                    and not dsh_results
                     and not grok_results
                     and not bridge_to_parse
                     and not removed
@@ -1935,7 +2028,7 @@ class TelemetryStore:
 
                 can_use_tail_cache = not db_reloaded_this_sync
                 parsed_files: list[tuple[str, Path, ParsedFileResult, dict[str, Any] | None, dict[str, Any] | None]] = []
-                for path, result in grok_results:
+                for path, result in grok_results + dsh_results:
                     parsed_files.append((result.platform, path, result, None, None))
                 newly_found_bridge_orig = False
                 for pf, path, _eff_mtime_ns, _eff_size in to_parse:
@@ -2173,7 +2266,7 @@ class TelemetryStore:
                         except Exception:
                             con.execute("ROLLBACK TO SAVEPOINT sp_file")
                             con.execute("RELEASE SAVEPOINT sp_file")
-                            if pf == "Grok Build":
+                            if pf in ("Grok Build", "DSH"):
                                 raise
                             failed_tail_paths.add(res.file_path)
                             continue
@@ -2367,7 +2460,7 @@ class TelemetryStore:
                             str(r[6] or ""),
                         )
                         for r in con.execute(
-                            "SELECT platform, session_id, parent_session_id, client, originator, file_path, title FROM sessions WHERE platform != 'Grok Build'"
+                            "SELECT platform, session_id, parent_session_id, client, originator, file_path, title FROM sessions WHERE platform NOT IN ('Grok Build', 'DSH')"
                         ).fetchall()
                     ]
                     t3_lower_map = {str(k).lower(): str(v) for k, v in t3_map.items()}
@@ -3588,6 +3681,7 @@ class TelemetryStore:
                 self._last_db_gen,
                 self.t3_detected,
                 self._unindexed_codex_zst_count,
+                self._dsh_missing,
                 zstd_avail,
             )
             cached = self._source_summary_cache
@@ -3632,6 +3726,7 @@ class TelemetryStore:
             "Antigravity": _format_display_path((self.agy_root or default_agy_root()) / "brain"),
             "Claude Code": _format_display_path((self.claude_root or default_claude_root()) / "projects"),
             "Codex": _format_display_path((self.codex_root or default_codex_home()) / "sessions"),
+            "DSH": _format_display_path(self.dsh_sessions_dir),
             "Pi": _format_display_path(default_pi_sessions_dir(self.pi_root)),
         }
         installed: dict[str, bool] = {}
@@ -3648,6 +3743,9 @@ class TelemetryStore:
                 status_txt = f"已发现 {fc} 文件 · 0 次有效调用"
             else:
                 status_txt = "本机未检测到日志"
+            if pid == "DSH" and self._dsh_missing:
+                det = True
+                status_txt = (status_txt + " · " if fc else "") + f"{self._dsh_missing} 个 .jsonl.zstd 文件待解码（需 zstd 或 Python 3.14+）"
             if pid == "Codex" and unindexed_zst > 0 and not zstd_avail:
                 det = True
                 if cc > 0 or fc > 0:
@@ -3677,6 +3775,7 @@ class TelemetryStore:
                 self._last_db_gen,
                 self.t3_detected,
                 self._unindexed_codex_zst_count,
+                self._dsh_missing,
                 zstd_avail,
             )
             if cur_key == cache_key:

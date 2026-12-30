@@ -6,7 +6,7 @@
 
 简体中文 | [English](README.en.md)
 
-*Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi** 与 **T3 Code** 等 Agent 平台的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
+*Confluo* 源自拉丁语「汇流」，将 **Antigravity**、**Claude Code**、**Codex**、**Pi**、**Grok Build**、**DSH** 与 **T3 Code** 等 Agent 平台的本地运行日志汇聚到同一个纯本地、只读隔离、零外网请求的可视化分析界面中。
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![轻量依赖](https://img.shields.io/badge/运行时依赖-Py3.14%2B纯标准库%20%7C%20%3C3.14仅zstandard-16a34a?style=flat-square)](#快速开始)
@@ -43,6 +43,7 @@
 - **Codex**：支持大体积会话滚动日志及 7 天以上 `.jsonl.zst` 压缩归档的流式扫描，兼容找回 `codex-bridge` 临时调用的 GPT 用量（以官方滚动日志优先去重），并直接从本地磁盘读取实时订阅额度（无需联网请求）。
 - **Claude Code**：按消息标识对流式分片精确去重，自动区分主会话与子 Agent 支线，并兼容被动状态栏额度记录。
 - **Pi**：解析本地会话日志，直接沿用原生的自带密钥费用字段。
+- **DSH（DeepSeek Harness）**：只读扫描 `$DSH_HOME/sessions/`（默认 `~/.dsh/sessions/`）中的 JSONL、Zstd 和可选的 `.segments/sessions.sqlite`，按会话去重并排除继承调用。按模型估算 BYOK 费用，无订阅额度条。
 - **T3 Code**：通过只读会话映射表精准识别通过 T3 入口发起的会话，按原生与 T3 分流标注，绝不重复计数。
 
 ### 严密指标口径与交互诊断

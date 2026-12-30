@@ -35,6 +35,7 @@ from .codex import (
     select_freshest_codex_rate_limits,
     sync_codex_quota,
 )
+from .dsh import default_dsh_sessions_dir, discover_dsh_files, parse_dsh_file, parse_dsh_sqlite
 from .grok_build import (
     default_cursor_vscdb_paths, load_cursor_desktop_ttft_map, load_grok_otel_timings,
     parse_cursor_vscdb, parse_grok_cli, parse_sdk_index, parse_t3_grok_build_db,
@@ -79,6 +80,10 @@ __all__ = [
     "default_claude_root",
     "default_codex_home",
     "default_omp_sessions_dir",
+    "default_dsh_sessions_dir",
+    "discover_dsh_files",
+    "parse_dsh_file",
+    "parse_dsh_sqlite",
     "default_pi_root",
     "default_pi_sessions_dir",
     "default_skydive_activity_db",

@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | English
 
-*Confluo* (Latin: "flowing together") unifies local execution logs from Agent platforms—**Antigravity**, **Claude Code**, **Codex**, **Pi**, and **T3 Code**—into a single strictly read-only, ultra-lightweight, zero-external-network analytics dashboard.
+*Confluo* (Latin: "flowing together") unifies local execution logs from Agent platforms—**Antigravity**, **Claude Code**, **Codex**, **Pi**, **Grok Build**, **DSH**, and **T3 Code**—into a single strictly read-only, ultra-lightweight, zero-external-network analytics dashboard.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)](https://www.python.org/)
 [![Minimal Dependencies](https://img.shields.io/badge/Dependencies-Py3.14%2B%20Stdlib%20%7C%20%3C3.14%20zstandard-16a34a?style=flat-square)](#quick-start)
@@ -43,6 +43,7 @@ Automatically detects installed Agent platforms on startup and cleanly hides uni
 - **Codex**: Streams large rollout logs and 7d+ `.jsonl.zst` compressed archives efficiently, recovers ephemeral `codex-bridge` GPT calls with strict real-rollout deduplication, and reads subscription quota snapshots directly from local disk logs without making network calls.
 - **Claude Code**: Deduplicates streaming chunks by message identifier, isolates sidechain subagents from main sessions, and supports passive status-line quota snapshots.
 - **Pi**: Parses local session logs and preserves native bring-your-own-key cost figures.
+- **DSH (DeepSeek Harness)**: Reads JSONL, Zstd and optional `.segments/sessions.sqlite` under `$DSH_HOME/sessions/` (default `~/.dsh/sessions/`). Excludes inherited calls and duplicate imports. BYOK costs use model rates, with no subscription quota bar.
 - **T3 Code**: Maps sessions initiated through T3 via a read-only attribution table, tagging Native versus T3 usage cleanly without ever double-counting.
 
 ### Reconciled Metrics and Interactive Diagnostics

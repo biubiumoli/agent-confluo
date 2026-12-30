@@ -47,6 +47,10 @@ HARNESS_REGISTRY: list[dict[str, str]] = [
         "txKey": "wTx",
         "defaultStatus": "Grok 4.7 · Cursor 引擎",
     },
+    {
+        "id": "DSH", "short": "DSH", "path": "~/.dsh/sessions/",
+        "colKey": "t", "txKey": "tTx", "defaultStatus": "原生全链路 · DeepSeek Harness",
+    },
 ]
 
 HARNESS_BY_ID: dict[str, dict[str, str]] = {h["id"]: h for h in HARNESS_REGISTRY}
@@ -124,6 +128,8 @@ class SessionMeta:
     extra_tag: str = ""
     parent_session_id: str = ""
     role_label: str = ""
+    format_version: int = 0
+    delegation_depth: int = 0
 
 
 @dataclass(slots=True)

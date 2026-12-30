@@ -302,7 +302,8 @@ class TestParsersAndReconciliation(unittest.TestCase):
         # Pure demo snapshot works with zero filesystem access
         demo = build_demo_snapshot(rng="7d")
         self.assertEqual(demo["meta"]["mode"], "demo")
-        self.assertEqual(len(demo["harnesses"]), 5)
+        self.assertCountEqual([h["id"] for h in demo["harnesses"]],
+                              ["Antigravity", "Claude Code", "Codex", "Pi", "Grok Build", "DSH"])
         self.assertGreater(demo["kpi"]["calls"], 1000)
 
         # Loopback security guard MUST block 0.0.0.0

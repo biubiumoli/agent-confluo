@@ -310,7 +310,7 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
     ttft = row["ttft_sec"]
     has_native = bool(row["has_native_timing"])
 
-    if out <= 0 or dur is None or (dur <= 0.35 and not (row.get("platform") == "Grok Build" and dur > 0)):
+    if out <= 0 or dur is None or (dur <= 0.35 and not (row.get("platform") in ("Grok Build", "DSH") and dur > 0)):
         res = (0, 0, 0.0, None, 0.0)
         row["_tps"] = res
         return res
@@ -330,7 +330,7 @@ def _call_tps_parts(row: dict[str, Any]) -> tuple[int, int, float, float | None,
             dec_f = float(dec_col)
             if dec_f > 0.0 and (out / dec_f) <= 800.0:
                 raw_dec = dec_f
-        elif row.get("platform") != "Grok Build" and ttft is not None and dur_f > float(ttft) + 0.15:
+        elif row.get("platform") not in ("Grok Build", "DSH") and ttft is not None and dur_f > float(ttft) + 0.15:
             cand_dec = dur_f - float(ttft)
             if (out / cand_dec) <= 1500.0:
                 raw_dec = cand_dec
@@ -1959,7 +1959,7 @@ def get_session_all_turns(
             md = str(r[_I_MODEL])
             rows_by_mod[md].append(r)
             # Only fit/query 30d fallback for models that actually have calls lacking native TTFT/decode timing
-            if r[_I_PF] != "Grok Build" and not r[_I_NATIVE] and r[_I_TTFT] is None and r[_I_DEC] is None:
+            if r[_I_PF] not in ("Grok Build", "DSH") and not r[_I_NATIVE] and r[_I_TTFT] is None and r[_I_DEC] is None:
                 needs_fit_mods.add(md)
         ref_end_ts = float(rows_t[-1][_I_TS]) + 60.0 if rows_t else now
         cut30 = ref_end_ts - 30 * 86400
@@ -2106,7 +2106,7 @@ def _enrich_call_tuples(
     for r in raw_rows:
         out = r[9]
         dur = r[15]
-        if out <= 0 or dur is None or (dur <= 0.35 and not (r[0] == "Grok Build" and dur > 0)):
+        if out <= 0 or dur is None or (dur <= 0.35 and not (r[0] in ("Grok Build", "DSH") and dur > 0)):
             vis_out = 0
             tot_out = 0
             dur_f = 0.0
@@ -2134,7 +2134,7 @@ def _enrich_call_tuples(
                             raw_dec = dec_f
                     else:
                         ttft = r[16]
-                        if r[_I_PF] != "Grok Build" and ttft is not None and dur_f > float(ttft) + 0.15:
+                        if r[_I_PF] not in ("Grok Build", "DSH") and ttft is not None and dur_f > float(ttft) + 0.15:
                             cand_dec = dur_f - float(ttft)
                             if (out / cand_dec) <= 1500.0:
                                 raw_dec = cand_dec
@@ -3743,8 +3743,8 @@ def _build_live_snapshot_attempt(
             fb_bucket = snapshot_cache_slot("1d", now)
             missing_fit_keys: list[tuple[str, str]] = []
             for key, mrows in all_mod_groups_for_fit.items():
-                if key[0] == "Grok Build" or not has_non_native_by_key.get(key, False):
-                    # All calls for this model have native TTFT/OTPS timing -> zero regression / zero 30d SQL!
+                if key[0] in ("Grok Build", "DSH") or not has_non_native_by_key.get(key, False):
+                    # Skip regression for native-only platforms and fully timed models.
                     local_fit_map[key] = None
                     continue
 

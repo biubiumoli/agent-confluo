@@ -447,6 +447,11 @@ def format_model_label(model_raw: str, platform: str = "", effort: str = "") -> 
         return label, effort or default_sub
 
     normalized = normalize_model_id(raw)
+    if platform == "DSH" and normalized.startswith("deepseek-"):
+        suffix = normalized.removeprefix("deepseek-")
+        if suffix == "flash":
+            suffix = "v4.1-flash"
+        return _finish("DeepSeek " + suffix.replace("-", " ").title(), "byok")
     if normalized.startswith(("grok", "composer")):
         fast_base = grok_fast_model(normalized)
         label = (fast_base or normalized).replace("grok-4-20", "grok-4.20").replace("grok-4-1-fast", "grok-4.1-fast")

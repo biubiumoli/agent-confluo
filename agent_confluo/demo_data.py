@@ -124,6 +124,15 @@ _DEMO_HARNESSES: list[dict[str, Any]] = [
         "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 94.0, "note": "Grok 4.7 · Cursor 引擎"},
         "ttft": 1.05, "vis": 36.0, "raw": 165.0, "stepOut": "4,242 tok", "waste": 2.4,
     },
+    {
+        "id": "DSH", "short": "DSH", "path": "~/.dsh/sessions/", "colKey": "t", "txKey": "tTx",
+        "status": "原生全链路 · DeepSeek Harness",
+        "native": {"out": 0.4, "cost": 3.1, "calls": 160, "sess": 12},
+        "t3": {"out": 0, "cost": 0, "calls": 0, "sess": 0},
+        "saved": 18, "inTot": 20, "uncached": 1.2, "thinkPct": "35%", "cache": 94,
+        "cacheBreak": {"read": 94, "write": 0, "warm": 97, "note": "DeepSeek Harness"},
+        "ttft": 0.72, "vis": 54, "raw": 94, "stepOut": "2,500 tok", "waste": 1.2,
+    },
 ]
 
 _DEMO_MODELS: list[dict[str, Any]] = [
@@ -134,6 +143,8 @@ _DEMO_MODELS: list[dict[str, Any]] = [
     {"id": "GPT-5.4", "sub": "high", "pf": "Codex", "calls": 12750, "cache": 98.7, "ttft": 3.65, "vis": 20.9, "raw": 46.5, "waste": 6.9, "cost": 130.6, "saved": 409.5, "out": 4.18, "totTok": 1742.0, "sp": [21.9, 18.4, 24.8, 19.2, 22.9, 17.8, 20.9]},
     {"id": "GPT-5.3-Codex", "sub": "review", "pf": "Codex", "calls": 1400, "cache": 97.6, "ttft": 1.50, "vis": 29.7, "raw": 47.0, "waste": 1.8, "cost": 5.6, "saved": 19.0, "out": 0.36, "totTok": 192.5, "sp": [26.8, 31.4, 28.2, 32.5, 27.9, 30.6, 29.7]},
     {"id": "Grok 4.7", "sub": "std", "pf": "Grok Build", "calls": 66, "cache": 90.0, "ttft": 1.05, "vis": 36.0, "raw": 165.0, "waste": 2.4, "cost": 32.0, "saved": 44.0, "out": 0.28, "totTok": 24.28, "sp": [34, 37, 35, 32, 39, 38, 36]},
+    {"id": "DeepSeek V4 Pro", "sub": "byok", "pf": "DSH", "calls": 96, "cache": 94, "ttft": 0.88, "vis": 46, "raw": 78, "waste": 1.5, "cost": 2.7, "saved": 16, "out": 0.24, "totTok": 12.24, "sp": [75, 76, 79, 81, 77, 76, 78]},
+    {"id": "DeepSeek V4.1 Flash", "sub": "byok", "pf": "DSH", "calls": 64, "cache": 94, "ttft": 0.48, "vis": 66, "raw": 118, "waste": 0.8, "cost": 0.4, "saved": 2, "out": 0.16, "totTok": 8.16, "sp": [112, 116, 118, 120, 119, 117, 118]},
     {"id": "Pi · Sonnet 4.6", "sub": "byok", "pf": "Pi", "calls": 785, "cache": 91.4, "ttft": None, "vis": 28.4, "raw": None, "waste": 3.9, "cost": 24.5, "saved": 38.6, "out": 1.16, "totTok": 189.2, "sp": [25.2, 29.6, 26.8, 31.1, 26.4, 29.8, 28.4]},
 ]
 
@@ -285,6 +296,17 @@ _DEMO_SESSIONS: list[dict[str, Any]] = [
         ],
     },
     {
+        "id": "demo-dsh01", "ageHours": 3.0, "when": "3h前", "pf": "DSH",
+        "client": "native", "model": "DeepSeek V4 Pro", "title": "Streaming parser tests",
+        "calls": 1, "cache": 90.0, "tag": "零重试",
+        "cacheBreak": {"read": 90.0, "write": 0.0, "warm": 90.0, "note": "DeepSeek Harness"},
+        "turns": [
+            {"n": 1, "ageH": 3.0, "cmd": "final", "gap": 0, "inK": 100, "cache": 90, "out": 3600,
+             "reas": 1440, "ttft": 0.88, "raw": 78, "vis": 46, "p": 0.88, "r": 8, "d": 38.15,
+             "t": 12, "cpt": 0.0866, "miss": False, "retry": False},
+        ],
+    },
+    {
         "id": "demo-pi4820b1",
         "ageHours": 9.2,
         "when": "9h前",
@@ -430,7 +452,7 @@ def _build_demo_activity(today: Any = None) -> tuple[list[dict[str, Any]], list[
                 "day": dt.day,
                 "iso": dt.isoformat(),
                 "lbl": f"{dt.year}/{dt.month}月{dt.day}日" if dt.year != today.year else f"{dt.month}月{dt.day}日",
-                "byPf": {"Antigravity": agy, "Claude Code": cld, "Codex": cdx, "Pi": pi, "Grok Build": round(base * 3.5, 1)},
+                "byPf": {"Antigravity": agy, "Claude Code": cld, "Codex": cdx, "Pi": pi, "Grok Build": round(base * 3.5, 1), "DSH": round(base * 3, 1)},
             }
         )
     if len(month_cols) > 12:
@@ -493,7 +515,7 @@ def build_demo_snapshot(
     }
     sc = scale_map[rng]
     adj = adj_map[rng]
-    installed = {"Antigravity": True, "Claude Code": True, "Codex": True, "Pi": True, "Grok Build": True, "T3": True}
+    installed = {"Antigravity": True, "Claude Code": True, "Codex": True, "Pi": True, "Grok Build": True, "DSH": True, "T3": True}
 
     def cli_factor(pid: str) -> float:
         if client == "all":
@@ -686,6 +708,7 @@ def build_demo_snapshot(
             "Antigravity": [742, 310, 553, 598, 214, 526, 152],
             "Claude Code": [520, 380, 610, 410, 250, 210, 150],
             "Codex": [4340, 3330, 5185, 1087, 196, 0, 12],
+            "DSH": [18, 25, 22, 27, 21, 23, 24],
             "Grok Build": [7, 11, 8, 13, 10, 5, 12],
             "Pi": [145, 102, 188, 116, 84, 96, 54],
         }
@@ -808,7 +831,9 @@ def build_demo_snapshot(
         bucket["byPf"]["Grok Build"] = round(bucket["byPf"]["Pi"] * 0.96, 1)
         count = max(1, round(bucket["nByPf"]["Pi"] * 0.08))
         bucket["nByPf"]["Grok Build"] = count
-        bucket["n"] += count
+        bucket["byPf"]["DSH"] = min(99, round(bucket["byPf"]["Pi"] * 1.03, 1))
+        bucket["nByPf"]["DSH"] = count * 2
+        bucket["n"] += count * 3
 
     hours_raw = [
         ("00h", "08:00 PT", 38.7, 45.7, 303),
