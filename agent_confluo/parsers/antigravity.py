@@ -12,6 +12,7 @@ Reads ONLY:
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import json
 import math
 import os
@@ -21,10 +22,12 @@ import sqlite3
 import stat
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Callable
 
 from ..models import CallEvent, ParsedFileResult, QuotaColumn, QuotaWindow, SessionMeta
 from ..pricing import format_model_label
@@ -36,6 +39,7 @@ from .common import (
     is_safe_regular_file,
     iter_jsonl_bounded,
     open_third_party_sqlite_ro,
+    open_third_party_sqlite_ro_with_state,
     parse_ts,
     safe_int,
     scandir_safe_regular_files,
@@ -351,7 +355,6 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
         "usage_sum_ok": True,
         "ttft_sec": None,
         "stream_sec": None,
-        "thinking_end_sec": None,
         "retry_count": 0,
         "error_msg": error_msg,
         "model": "",
@@ -432,6 +435,86 @@ def _decode_gen_metadata_blob(blob: bytes) -> dict[str, Any] | None:
     return None
 
 
+_ConvMetadata = tuple[dict[int, list[dict[str, Any]]], list[dict[str, Any]], dict[int, float], dict[int, dict[str, Any]]]
+_CONV_CACHE_LOCK = threading.Lock()
+_CONV_DB_CACHE: OrderedDict[str, tuple[tuple[Any, ...], _ConvMetadata]] = OrderedDict()
+_CONV_DB_CACHE_MAX = 16
+_CONV_DECODER_VER = 1
+_CONV_ROW_DECODE_CACHE: OrderedDict[tuple[int, str, int, bytes], tuple[Any, int]] = OrderedDict()
+_CONV_ROW_MAX_BYTES = 48 * 1024 * 1024
+_CONV_ROW_MAX_ENTRIES = 65_536
+_CONV_ROW_BYTES = 0
+
+
+def clear_conv_decode_cache() -> None:
+    """Drop both conversation cache levels."""
+    global _CONV_ROW_BYTES
+    with _CONV_CACHE_LOCK:
+        _CONV_DB_CACHE.clear()
+        _CONV_ROW_DECODE_CACHE.clear()
+        _CONV_ROW_BYTES = 0
+
+
+def _decode_conv_row(kind: str, blob: bytes, decode: Callable[[bytes], Any]) -> Any:
+    """Cache only flat, decoder-owned values. No blob or caller-owned dictionary is retained."""
+    global _CONV_ROW_BYTES
+    key = (_CONV_DECODER_VER, kind, len(blob), hashlib.blake2b(blob, digest_size=16).digest())
+    with _CONV_CACHE_LOCK:
+        hit = _CONV_ROW_DECODE_CACHE.get(key)
+        if hit is not None:
+            _CONV_ROW_DECODE_CACHE.move_to_end(key)
+            value = hit[0]
+            return dict(value) if isinstance(value, MappingProxyType) else value
+
+    value = decode(blob)
+    # Charge key, digest, OrderedDict node and entry tuple plus decoded scalars/strings.
+    cost = 384 + sys.getsizeof(value)
+    if isinstance(value, dict):
+        cost += sum(map(sys.getsizeof, value.values()))
+        value = MappingProxyType(value)
+        cost += sys.getsizeof(value)
+    elif isinstance(value, tuple):
+        cost += sum(map(sys.getsizeof, value))
+    if cost <= _CONV_ROW_MAX_BYTES:
+        with _CONV_CACHE_LOCK:
+            if key not in _CONV_ROW_DECODE_CACHE:
+                _CONV_ROW_DECODE_CACHE[key] = (value, cost)
+                _CONV_ROW_BYTES += cost
+                while len(_CONV_ROW_DECODE_CACHE) > _CONV_ROW_MAX_ENTRIES or _CONV_ROW_BYTES > _CONV_ROW_MAX_BYTES:
+                    _, (_, evicted) = _CONV_ROW_DECODE_CACHE.popitem(last=False)
+                    _CONV_ROW_BYTES -= evicted
+    return dict(value) if isinstance(value, MappingProxyType) else value
+
+
+def _agy_db_signature(db_path: Path) -> tuple[Any, ...]:
+    st = db_path.stat()
+    wal = db_path.with_name(db_path.name + "-wal")
+    wal_m = wal_s = 0
+    wal_hdr = b""
+    try:
+        wst = wal.lstat()
+        if stat.S_ISREG(wst.st_mode) and wst.st_size:
+            with wal.open("rb") as f:
+                wal_hdr = f.read(32)
+            wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+    except FileNotFoundError:
+        pass
+    return (str(db_path.resolve()), st.st_ino, st.st_mtime_ns, st.st_size,
+            sqlite_header_change_counter(db_path), wal_m, wal_s, wal_hdr)
+
+
+def _copy_conv_metadata(data: _ConvMetadata) -> _ConvMetadata:
+    # Preserve the shared records between ordered and by_step within each independent copy.
+    _, ordered, timestamps, steps = data
+    records = [dict(r) for r in ordered]
+    by_step: dict[int, list[dict[str, Any]]] = {}
+    for rec in records:
+        lsi = rec.get("last_step_index")
+        if isinstance(lsi, int) and lsi >= 0:
+            by_step.setdefault(lsi + 1, []).append(rec)
+    return by_step, records, timestamps.copy(), {idx: dict(sm) for idx, sm in steps.items()}
+
+
 def _load_conv_db_metadata(
     db_path: Path,
     *,
@@ -439,7 +522,7 @@ def _load_conv_db_metadata(
     include_step_ts: bool = False,
     extra_step_indices: set[int] | None = None,
     include_checkpoint_steps: bool = False,
-) -> tuple[dict[int, list[dict[str, Any]]], list[dict[str, Any]], dict[int, float], dict[int, dict[str, Any]]]:
+) -> _ConvMetadata:
     """Read native `gen_metadata` + filtered `steps` (`t1/t6/t7/t8`, `response_id`, `origin_cid`, `p20.11`) via read-only snapshot."""
     by_step: dict[int, list[dict[str, Any]]] = {}
     ordered: list[dict[str, Any]] = []
@@ -448,20 +531,40 @@ def _load_conv_db_metadata(
     if not is_safe_regular_file(db_path, root=root):
         return by_step, ordered, step_ts, step_meta_by_idx
     try:
-        with open_third_party_sqlite_ro(db_path, root=root, max_bytes=256 * 1024 * 1024) as con:
+        db_sig = _agy_db_signature(db_path)
+    except OSError:
+        db_sig = None
+    cache_key = (db_sig, include_step_ts, tuple(sorted(extra_step_indices or ())), include_checkpoint_steps)
+    if db_sig is not None:
+        with _CONV_CACHE_LOCK:
+            hit = _CONV_DB_CACHE.get(db_sig[0])
+            cached = hit[1] if hit is not None and hit[0] == cache_key else None
+            if cached is not None:
+                _CONV_DB_CACHE.move_to_end(db_sig[0])
+        if cached is not None:
+            return _copy_conv_metadata(cached)
+
+    try:
+        with open_third_party_sqlite_ro_with_state(
+            db_path, root=root, max_bytes=256 * 1024 * 1024,
+        ) as (con, degraded):
+            complete = not degraded
             if con is None:
                 return by_step, ordered, step_ts, step_meta_by_idx
+            # Pin all step lookups to the same SQLite snapshot as the streamed GM rows.
+            con.execute("BEGIN")
             try:
-                rows = con.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").fetchall()
+                rows = con.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")
             except sqlite3.OperationalError:
                 return by_step, ordered, step_ts, step_meta_by_idx
             for idx, blob in rows:
                 if not isinstance(blob, (bytes, bytearray)):
                     continue
-                rec = _decode_gen_metadata_blob(bytes(blob))
+                rec = _decode_conv_row("gm", bytes(blob), _decode_gen_metadata_blob)
                 if rec is None:
                     continue
                 rec["gm_idx"] = safe_int(idx)
+                rec["thinking_end_sec"] = None
                 ordered.append(rec)
                 lsi = rec.get("last_step_index")
                 if isinstance(lsi, int) and lsi >= 0:
@@ -474,6 +577,7 @@ def _load_conv_db_metadata(
             try:
                 step_cols = {str(r[1]) for r in con.execute("PRAGMA table_info(steps)").fetchall()}
             except sqlite3.OperationalError:
+                complete = False
                 step_cols = set()
 
             has_meta = "metadata" in step_cols
@@ -499,7 +603,7 @@ def _load_conv_db_metadata(
                             sidx_int = safe_int(sidx)
                             recs = by_step.get(sidx_int) or []
                             if isinstance(smeta, (bytes, bytearray)) and smeta:
-                                sm = _pb_decode_step_metadata(bytes(smeta))
+                                sm = _decode_conv_row("smeta", bytes(smeta), _pb_decode_step_metadata)
                                 step_meta_by_idx[sidx_int] = sm
                                 t1 = float(sm["t1"])
                                 t6 = float(sm["t6"])
@@ -524,7 +628,7 @@ def _load_conv_db_metadata(
                                         if t1 > 0.0 and t7 > 0.0:
                                             t7_drifts.append(abs((t7 - t1) - (float(ttft_v) + float(stm_v))))
                             if recs and isinstance(spl, (bytes, bytearray)) and spl:
-                                te_s = _pb_decode_thinking_end_sec(bytes(spl))
+                                te_s = _decode_conv_row("spayload", bytes(spl), _pb_decode_thinking_end_sec)
                                 if te_s is not None:
                                     if len(recs) == 1:
                                         recs[0]["thinking_end_sec"] = te_s
@@ -540,6 +644,7 @@ def _load_conv_db_metadata(
                                         if not matched_te:
                                             recs[-1]["thinking_end_sec"] = te_s
                     except sqlite3.OperationalError:
+                        complete = False
                         break
 
             # Capture ALL CHECKPOINT steps (step_type = 23) from `steps.metadata` (including 0-token compaction markers!)
@@ -550,7 +655,7 @@ def _load_conv_db_metadata(
                         if sidx_int in step_meta_by_idx:
                             step_meta_by_idx[sidx_int]["is_checkpoint_step"] = True
                             continue
-                        sm = _pb_decode_step_metadata(bytes(smeta)) if (isinstance(smeta, (bytes, bytearray)) and smeta) else {
+                        sm = _decode_conv_row("smeta", bytes(smeta), _pb_decode_step_metadata) if (isinstance(smeta, (bytes, bytearray)) and smeta) else {
                             "t1": 0.0, "t6": 0.0, "t7": 0.0, "t8": 0.0, "model_enum": 0, "model": "",
                             "uncached_in": 0, "output_tokens": 0, "cache_read": 0, "thinking_tokens": 0,
                             "visible_tokens": 0, "response_id": "", "origin_cid": "",
@@ -560,6 +665,7 @@ def _load_conv_db_metadata(
                         if include_step_ts and float(sm["t1"]) > 0.0:
                             step_ts[sidx_int] = float(sm["t1"])
                 except sqlite3.OperationalError:
+                    complete = False
                     pass
 
             # Standalone DB fallback timestamps for preceding step indices `lsi` (metadata ONLY, zero step_payload I/O)
@@ -578,10 +684,11 @@ def _load_conv_db_metadata(
                     try:
                         for sidx, smeta in con.execute(f"SELECT idx, metadata FROM steps WHERE idx IN ({ph})", chunk):
                             if isinstance(smeta, (bytes, bytearray)) and smeta:
-                                t1, _, _ = _pb_decode_step_timestamps(bytes(smeta))
+                                t1, _, _ = _decode_conv_row("sts", bytes(smeta), _pb_decode_step_timestamps)
                                 if t1 > 0.0:
                                     step_ts[safe_int(sidx)] = t1
                     except sqlite3.OperationalError:
+                        complete = False
                         break
 
             # DB-level schema-drift guard: suppress native timings ONLY when median drift across >=3 matched
@@ -600,7 +707,19 @@ def _load_conv_db_metadata(
                     rec["thinking_end_sec"] = None
     except Exception:
         return {}, [], {}, {}
-    return by_step, ordered, step_ts, step_meta_by_idx
+    result = by_step, ordered, step_ts, step_meta_by_idx
+    if complete and db_sig is not None:
+        try:
+            if _agy_db_signature(db_path) == db_sig:
+                with _CONV_CACHE_LOCK:
+                    _CONV_DB_CACHE[db_sig[0]] = (cache_key, result)
+                    _CONV_DB_CACHE.move_to_end(db_sig[0])
+                    while len(_CONV_DB_CACHE) > _CONV_DB_CACHE_MAX:
+                        _CONV_DB_CACHE.popitem(last=False)
+                return _copy_conv_metadata(result)
+        except OSError:
+            pass
+    return result
 
 
 def _conv_db_for_transcript(file_path: Path) -> tuple[Path | None, Path | None]:
@@ -654,6 +773,8 @@ def agy_file_stat_sig(file_path: Path) -> tuple[int, int] | None:
         try:
             xst = os.lstat(xp)
             if not stat.S_ISREG(xst.st_mode):
+                continue
+            if xp.name.endswith("-wal") and not xst.st_size:
                 continue
             if xst.st_mtime_ns > mtime_ns:
                 mtime_ns = xst.st_mtime_ns
@@ -728,39 +849,16 @@ def load_agy_titles(root: Path | None = None) -> dict[str, dict[str, str]]:
     if not is_safe_regular_file(db_path, root=agy_root):
         return {}
     try:
-        st_db = db_path.stat()
-        resolved_key = str(db_path.resolve())
+        db_sig = _agy_db_signature(db_path)
     except OSError:
         return {}
-    wal_p = db_path.with_name(f"{db_path.name}-wal")
-    shm_p = db_path.with_name(f"{db_path.name}-shm")
-    wal_m = wal_s = shm_m = shm_s = 0
-    wal_hdr = b""
-    try:
-        wst = wal_p.stat()
-        if wst.st_size > 0:
-            wal_m, wal_s = wst.st_mtime_ns, wst.st_size
-            with wal_p.open("rb") as wf:
-                wal_hdr = wf.read(32)
-    except OSError:
-        pass
-    try:
-        sst = shm_p.stat()
-        if sst.st_size > 0:
-            shm_m, shm_s = sst.st_mtime_ns, sst.st_size
-    except OSError:
-        pass
-    cache_sig = (
-        resolved_key,
-        st_db.st_mtime_ns,
-        st_db.st_size,
-        sqlite_header_change_counter(db_path),
-        wal_m,
-        wal_s,
-        wal_hdr,
-        shm_m,
-        shm_s,
-    )
+    shm_present = 0
+    if db_sig[6]:
+        try:
+            shm_present = int(db_path.with_name(db_path.name + "-shm").stat().st_size > 0)
+        except OSError:
+            pass
+    cache_sig = (*db_sig, shm_present)
     with _AGY_TITLES_CACHE_LOCK:
         hit = _AGY_TITLES_CACHE.get(cache_sig)
         if hit is not None:

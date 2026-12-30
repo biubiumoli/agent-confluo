@@ -821,6 +821,9 @@ def _build_cloud_snapshot_bundle(
     raw_limit = MAX_PACK_RAW_BYTES if max_pack_raw_bytes is None else max(1, int(max_pack_raw_bytes))
     gz_limit = MAX_PACK_GZ_BYTES if max_pack_gz_bytes is None else max(1, int(max_pack_gz_bytes))
 
+    yield_fn = getattr(ctx, "yield_for_interactive", None)
+    if callable(yield_fn):
+        yield_fn(max_wait_sec=2.0)
     ctx.ensure_fresh_logs(max_age_sec=2.0, blocking=True)
     ver = ctx.get_version_info()
     now_f = time.time()
@@ -871,7 +874,6 @@ def _build_cloud_snapshot_bundle(
         "quotaRev": quota_rev_int,
     }
 
-    yield_fn = getattr(ctx, "yield_for_interactive", None)
     get_dict_fn = getattr(ctx, "get_snapshot_dict", None)
 
     def _eff_client_rev(c: str) -> int:

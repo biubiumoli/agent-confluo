@@ -1428,12 +1428,11 @@ assert.equal((await r.json()).error, "scope_unavailable");
 
             with mock.patch.object(store, "get_source_summary", side_effect=_bump_once):
                 snap_pin = build_live_snapshot(store, rng="7d", now_ts=now)
-            self.assertEqual(bump_calls, 2)
-            self.assertEqual(snap_pin["meta"]["revision"], rev_init + 1)
-            self.assertFalse(any(k[0] == rev_init for k in store._annual_activity_cache))
-            self.assertTrue(any(k[0] == rev_init + 1 for k in store._annual_activity_cache))
+            self.assertEqual(bump_calls, 1)
+            self.assertEqual(snap_pin["meta"]["revision"], rev_init)
+            self.assertFalse(store._annual_activity_cache)
 
-            # If revision keeps advancing across all 3 attempts, abort with retryable conflict & zero cache writes
+            # Continuous publication still permits a coherent pinned read without cache writes.
             store._annual_activity_cache.clear()
             rev_before_double = store.revision
 
@@ -1444,9 +1443,9 @@ assert.equal((await r.json()).error, "scope_unavailable");
                 return res
 
             with mock.patch.object(store, "get_source_summary", side_effect=_bump_every):
-                with self.assertRaisesRegex(RuntimeError, "snapshot_generation_conflict"):
-                    build_live_snapshot(store, rng="7d", now_ts=now)
-            self.assertEqual(store.revision, rev_before_double + 3)
+                snap = build_live_snapshot(store, rng="7d", now_ts=now)
+            self.assertEqual(snap["meta"]["revision"], rev_before_double)
+            self.assertEqual(store.revision, rev_before_double + 1)
             self.assertEqual(len(store._annual_activity_cache), 0)
             self.assertFalse(
                 store.put_cached_annual_activity(("stale-k",), ([], [], False), expected_rev=rev_before_double)

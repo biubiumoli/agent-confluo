@@ -262,25 +262,23 @@ def t3_db_paths_signature(
         wal_size = 0
         try:
             wst = wal_path.stat()
-            wal_mtime = wst.st_mtime_ns
+            wal_mtime = wst.st_mtime_ns if wst.st_size else 0
             wal_size = wst.st_size
         except OSError:
             pass
         shm_path = db_path.with_name(f"{db_path.name}-shm")
-        shm_mtime = 0
-        shm_size = 0
-        try:
-            sst = shm_path.stat()
-            shm_mtime = sst.st_mtime_ns
-            shm_size = sst.st_size
-        except OSError:
-            pass
+        shm_present = 0
+        if wal_size:
+            try:
+                shm_present = int(shm_path.stat().st_size > 0)
+            except OSError:
+                pass
         journal_path = db_path.with_name(f"{db_path.name}-journal")
         journal_mtime = 0
         journal_size = 0
         try:
             jst = journal_path.stat()
-            journal_mtime = jst.st_mtime_ns
+            journal_mtime = jst.st_mtime_ns if jst.st_size else 0
             journal_size = jst.st_size
         except OSError:
             pass
@@ -292,8 +290,8 @@ def t3_db_paths_signature(
                 st.st_size,
                 wal_mtime,
                 wal_size,
-                shm_mtime,
-                shm_size,
+                0,
+                shm_present,
                 journal_mtime,
                 journal_size,
                 sqlite_header_change_counter(db_path),

@@ -9,15 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from operator import itemgetter
-from typing import Any
+from typing import Any, Callable, Iterable, NamedTuple
 from zoneinfo import ZoneInfo
 
 from .cache import _META_DB_GEN, TelemetryStore
@@ -139,6 +142,27 @@ LEN_BUCKETS: list[tuple[str, int, int]] = [
 def _local_dt(ts: float) -> datetime:
     """Convert epoch timestamp to DST-aware local datetime."""
     return datetime.fromtimestamp(ts).astimezone()
+
+
+def _hour_slot_lookup(start_ts: float, end_ts: float) -> Callable[[float], int]:
+    """Map timestamps to two-hour local slots, amortizing DST lookups."""
+    start = _local_dt(start_ts).utcoffset()
+    mid = _local_dt((start_ts + end_ts) * 0.5).utcoffset()
+    end = _local_dt(end_ts).utcoffset()
+    if start is not None and start == mid == end:
+        off_sec = int(start.total_seconds())
+        return lambda ts: (int(math.floor(ts + off_sec)) % 86400) // 7200
+
+    slots: dict[int, int] = {}
+    localtime = time.localtime
+
+    def lookup(ts: float) -> int:
+        q = int(math.floor(ts)) // 900
+        if q not in slots:
+            slots[q] = localtime(ts).tm_hour >> 1
+        return slots[q]
+
+    return lookup
 
 
 def _local_midnight(d: date) -> datetime:
@@ -789,6 +813,8 @@ def _build_annual_activity(
     con: sqlite3.Connection | None = None,
     pinned_rev: int | None = None,
     pinned_db_gen: int | None = None,
+    deferred: list[tuple[Callable, tuple]] | None = None,
+    deferred_dims: tuple[int, dict[str, int]] | None = None,
     defer_cache_put: list[tuple[tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Build real 52-week Sunday-aligned annual token heatmap ending strictly on today (zero future dates)."""
@@ -824,11 +850,13 @@ def _build_annual_activity(
 
     # Platform-scoped daily SQL cache: when 1 platform updates, re-query ONLY that platform instead of all 4!
     pf_revs_map = getattr(store, "platform_revisions", None)
+    db_epoch_cur = int(getattr(store, "db_epoch", 0))
+    if deferred_dims is not None:
+        db_epoch_cur, pf_revs_map = deferred_dims
     get_pf_sql = getattr(store, "get_cached_annual_pf_sql", None)
     put_pf_sql = getattr(store, "put_cached_annual_pf_sql", None)
     use_pf_sql_cache = (
-        pinned_rev is None
-        and isinstance(pf_revs_map, dict)
+        isinstance(pf_revs_map, dict)
         and callable(get_pf_sql)
         and callable(put_pf_sql)
     )
@@ -838,7 +866,7 @@ def _build_annual_activity(
     if use_pf_sql_cache:
         for pf_id in all_pf_ids:
             pf_rev_i = int(pf_revs_map.get(pf_id, 0))
-            hit_pf = get_pf_sql((pf_id, client_filter, today_iso, pf_rev_i))
+            hit_pf = get_pf_sql((pf_id, client_filter, today_iso, db_epoch_cur, pf_rev_i))
             if hit_pf is not None:
                 for dk, tok_v in hit_pf.items():
                     if tok_v:
@@ -849,11 +877,10 @@ def _build_annual_activity(
     get_cdx_sids = getattr(store, "get_cached_codex_sids", None)
     put_cdx_sids = getattr(store, "put_cached_codex_sids", None)
     cdx_rev_cur = int(pf_revs_map.get("Codex", rev_use)) if isinstance(pf_revs_map, dict) else rev_use
-    db_epoch_cur = int(getattr(store, "db_epoch", 0))
     codex_sids: set[str] | None = None
     if client_filter == "t3":
         codex_sids = set()
-    elif pinned_rev is None and callable(get_cdx_sids):
+    elif callable(get_cdx_sids):
         codex_sids = get_cdx_sids(cdx_rev_cur, db_epoch_cur)
 
     need_sql = (not use_pf_sql_cache) or bool(missing_pfs) or (codex_sids is None)
@@ -862,7 +889,7 @@ def _build_annual_activity(
         if con is None:
             con = store._connect(readonly=True)
         try:
-            if not use_pf_sql_cache:
+            if not use_pf_sql_cache or len(missing_pfs) == len(all_pf_ids):
                 sql = (
                     "SELECT date(ts, 'unixepoch', 'localtime') AS d_iso, platform, SUM(total_tokens) AS tot "
                     "FROM calls WHERE ts >= ? AND ts < ?"
@@ -882,6 +909,14 @@ def _build_annual_activity(
                         continue
                     if dt <= today:
                         by_day_pf[(dt.year, dt.month, dt.day)][str(r[1])] += int(r[2] or 0)
+                if use_pf_sql_cache:
+                    for pf_id in missing_pfs:
+                        pf_key = (pf_id, client_filter, today_iso, db_epoch_cur, pf_revs_map.get(pf_id, 0))
+                        days = {day: values[pf_id] for day, values in by_day_pf.items() if pf_id in values}
+                        if deferred is not None:
+                            deferred.append((put_pf_sql, (pf_key, days)))
+                        elif pinned_rev is None:
+                            put_pf_sql(pf_key, days)
             elif missing_pfs:
                 for pf_id in missing_pfs:
                     pf_rev_i = int(pf_revs_map.get(pf_id, 0))
@@ -913,13 +948,19 @@ def _build_annual_activity(
                             tv = int(r[1] or 0)
                             pf_days[dk] = pf_days.get(dk, 0) + tv
                             by_day_pf[dk][pf_id] += tv
-                    put_pf_sql((pf_id, client_filter, today_iso, pf_rev_i), pf_days)
+                    pf_key = (pf_id, client_filter, today_iso, db_epoch_cur, pf_rev_i)
+                    if deferred is not None:
+                        deferred.append((put_pf_sql, (pf_key, pf_days)))
+                    elif pinned_rev is None:
+                        put_pf_sql(pf_key, pf_days)
             if codex_sids is None:
                 codex_sids = {
                     str(r[0])
                     for r in con.execute("SELECT DISTINCT session_id FROM calls WHERE platform = 'Codex'")
                 }
-                if pinned_rev is None and callable(put_cdx_sids):
+                if deferred is not None and callable(put_cdx_sids):
+                    deferred.append((put_cdx_sids, (cdx_rev_cur, db_epoch_cur, codex_sids)))
+                elif pinned_rev is None and callable(put_cdx_sids):
                     put_cdx_sids(cdx_rev_cur, db_epoch_cur, codex_sids)
         finally:
             if own_con:
@@ -2097,7 +2138,7 @@ def _summarize_rows(
 
 
 def _enrich_call_tuples(
-    raw_rows: list[tuple[Any, ...]],
+    raw_rows: Iterable[tuple[Any, ...]],
     has_turn_cols: bool,
 ) -> list[tuple[Any, ...]]:
     """Attach pre-validated TPS fields and effective retry flag to raw SQLite call tuples in one pass."""
@@ -3536,6 +3577,198 @@ def _fetch_canonical_turns_ver(
 _compute_turns_ver = _compute_turns_ver_from_enriched
 
 
+class _Window(NamedTuple):
+    kpi: dict
+    harnesses: list
+    series: dict
+    models: list
+    lengths: dict
+    hours: list
+    gaps: list
+    gap_bins: list
+    fits: dict
+
+
+class _PlatformWindowPart(NamedTuple):
+    harness_card: dict
+    kpi_pf: dict
+    models_pf: list
+    series_pf: dict
+    agg_pf: dict
+    call_timeline_pf: dict
+    len_bins_pf: dict
+    hours_pf: list
+    gap_acc_pf: list
+    local_fit_map_pf: dict
+    series_meta: dict
+
+
+def _part_size(value: Any) -> int:
+    # Charge shared scalars conservatively. No calls, raw fit points or session rows retained.
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(sys.getsizeof(k) + _part_size(v) for k, v in value.items())
+    elif isinstance(value, (list, tuple)):
+        size += sum(map(_part_size, value))
+    return size
+
+
+class _PageArgs(NamedTuple):
+    page: int
+    size: int
+    fold: bool
+    batch_key: str | None
+    batch_page: int
+    batch_size: int
+
+
+def _window_calls(con, cols, start, end, client, platform=None, sids=None):
+    sql = f"SELECT {cols} FROM calls"
+    params = []
+    if platform:
+        sql += " INDEXED BY idx_calls_pf_ts_turn" if sids is None else " INDEXED BY idx_calls_pf_sess_ts_turn"
+    sql += " WHERE ts >= ? AND ts < ?"
+    params.extend((start, end))
+    if platform:
+        if isinstance(platform, list):
+            sql += " AND platform IN (" + ",".join("?" for _ in platform) + ")"
+            params.extend(platform)
+        else:
+            sql += " AND platform = ?"
+            params.append(platform)
+    if client != "all":
+        sql += " AND client = ?"
+        params.append(client)
+    if sids is not None:
+        sql += " AND session_id IN (" + ",".join("?" for _ in sids) + ")"
+        params.extend(sids)
+    if sids is None:
+        sql += " ORDER BY ts, turn_index, rowid"
+    return con.execute(sql, params)
+
+
+def _page_window_counts(con, platform, start, end, client):
+    sql = ("SELECT session_id, MIN(ts), MAX(ts), COUNT(*) FROM calls "
+           "INDEXED BY idx_calls_pf_sess_ts_turn WHERE platform = ? AND ts >= ? AND ts < ?")
+    args = [platform, start, end]
+    if client != "all":
+        sql += " AND client = ?"
+        args.append(client)
+    return {(platform, sid): (lo, hi, n) for sid, lo, hi, n in con.execute(sql + " GROUP BY session_id", args)}
+
+
+def _batch_rollups(con, keys, rows, start, end, client):
+    """Only one-turn, childless members qualify. Match the rounding of individual rollups."""
+    by_pf = defaultdict(list)
+    for platform, sid in keys:
+        by_pf[platform].append(sid)
+    values = {}
+    if rows is not None:
+        for r in rows:
+            key = (r[_I_PF], r[_I_SID])
+            if key in keys:
+                values[key] = (r[_I_TTOK], r[_I_OUT], r[_I_COST], r[_I_DUR], r[_I_TOOL], r[_I_CR], r[_I_TIN], r[_I_MODEL])
+    else:
+        cols = "session_id,total_tokens,output_tokens,cost_usd,duration_sec,tool_sec,cache_read,total_input,model_display"
+        for platform, sids in by_pf.items():
+            for i in range(0, len(sids), 400):
+                for sid, *v in _window_calls(con, cols, start, end, client, platform, sids[i:i+400]):
+                    values[platform, sid] = v
+    return values
+
+
+def _plan_page(con, args, counts, meta, roots, bounds, filtered, sky_runs, rows, start, end, client, now, year):
+    """Rank lightweight roots and fold the entire scope before requesting any turn digests."""
+    members = defaultdict(list)
+    for key in counts:
+        members[key[0], roots.get(key, key[1])].append(key)
+    latest, earliest, batch_for = {}, {}, {}
+    children = 0
+    for key, keys in members.items():
+        children += len(keys) - int(key in keys)
+        first = min(counts[k][0] for k in keys)
+        last = max(counts[k][1] for k in keys)
+        rb = bounds.get(key)
+        main = counts[key][2] if key in counts else sum(counts[k][2] for k in keys)
+        if rb and (rb[0] < start or rb[1] >= end) and key in filtered:
+            lo, hi, main = filtered[key]
+            first, last = min(first, lo), max(last, hi)
+        for child in keys:
+            if child != key and child in bounds:
+                first = min(first, bounds[child][0])
+                last = max(last, bounds[child][1])
+        latest[key], earliest[key] = last, first
+        if keys == [key] and main == counts[key][2] == 1:
+            info = meta.get(key, {})
+            title = info.get("title") or f"{key[0]} 会话 {key[1][:8]}"
+            norm = re.sub(r"\s+", " ", title.strip())[:28].lower()
+            if norm:
+                batch_for[key] = f"{key[0]}|{info.get('client') or 'native'}|{norm}"
+    for run in sky_runs:
+        latest["Codex", run["id"]] = run["endTs"]
+    ordered = sorted(latest, key=lambda k: (-latest[k], *k))
+    buckets = defaultdict(list)
+    for key in ordered:
+        if key in batch_for:
+            buckets[batch_for[key]].append(key)
+    groups = {k: v for k, v in buckets.items() if len(v) >= 5}
+    if args.batch_key:
+        group = groups.get(args.batch_key, [])
+        size = max(1, min(50, args.batch_size))
+        page = min(max(1, args.batch_page), max(1, math.ceil(len(group) / size)))
+        items = group[(page-1)*size:page*size]
+        return items, set(items), {"membersTotal": len(group), "membersPage": page, "membersPageSize": size}
+
+    display = []
+    for key in ordered:
+        bk = batch_for.get(key)
+        if args.fold and bk in groups:
+            if groups[bk][0] == key:
+                display.append(bk)
+        else:
+            display.append(key)
+    size = max(1, min(50, args.size))
+    pages = max(1, math.ceil(len(display) / size))
+    page = min(max(1, args.page), pages)
+    info = dict(paged=True, page=page, pageSize=size, foldBatch=args.fold, totalMain=len(ordered),
+                totalDisplay=len(display), totalPages=pages, totalChild=children, totalSkydive=len(sky_runs),
+                totalBatchCollapsed=sum(map(len, groups.values())))
+    items = display[(page-1)*size:page*size]
+    selected = set()
+    batch_keys = {k for item in items if isinstance(item, str) for k in groups[item]}
+    values = _batch_rollups(con, batch_keys, rows, start, end, client) if batch_keys else {}
+    for i, item in enumerate(items):
+        if not isinstance(item, str):
+            selected.add(item)
+            continue
+        group = groups[item]
+        first = group[0]
+        total = out = cost = duration = weighted = 0.0
+        for key in group:
+            tokens, output, usd, dur, tool, cr, inp, _ = values[key]
+            tk = round(tokens / 1000, 1)
+            total += tk
+            out += round(output / 1000, 1)
+            cost += round(usd, 2)
+            duration += round((dur or 0) + (tool or 0), 1)
+            weighted += (round(cr / inp * 100, 1) if inp else 0) * tk
+        selected.update(group[:10])
+        items[i] = dict(
+            isBatchGroup=True, batchKey=item, id="batch_" + re.sub("[^a-zA-Z0-9_-]", "_", item)[:48],
+            pf=first[0], client=meta.get(first, {}).get("client") or "native", model=values[first][-1],
+            title=meta.get(first, {}).get("title") or f"{first[0]} 会话 {first[1][:8]}",
+            count=len(group), totK=round(total, 1), outK=round(out, 1), cost=round(cost, 2),
+            durSec=round(duration, 1),
+            # JS toFixed rounds an exact tie away from zero.
+            cache=float(Decimal(weighted / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)) if total else 0,
+            startedAt=_fmt_short_and_full_dt(earliest[group[-1]], year)[0],
+            lastActiveAt=_fmt_short_and_full_dt(latest[first], year)[0],
+            when=format_relative_age(latest[first], now), startedTs=min(earliest[k] for k in group),
+            lastTs=latest[first], members=group[:10], membersTotal=len(group), membersPage=1, membersPageSize=10,
+        )
+    return items, selected, info
+
+
 def build_live_snapshot(
     store: TelemetryStore,
     *,
@@ -3546,6 +3779,13 @@ def build_live_snapshot(
     mod_pf: str | None = None,
     now_ts: float | None = None,
     include_turns: bool = True,
+    sessions_page: int | None = None,
+    sessions_page_size: int = 8,
+    fold_batch: bool = True,
+    batch_key: str | None = None,
+    batch_page: int = 1,
+    batch_page_size: int = 10,
+    sessions_only: bool = False,
     quota_rev: int = 0,
     mod_fit_cache: dict[tuple[Any, ...], Any] | None = None,
 ) -> dict[str, Any]:
@@ -3571,11 +3811,14 @@ def build_live_snapshot(
 
     # Pin store state `(revision, meta_revision, committed_db_gen)` across the single SQLite read
     # transaction AND verify against persisted `__meta__:db_generation` inside the same read snapshot.
-    # If a concurrent sync committed to SQLite before publishing memory revision or published mid-read,
-    # never write to caches and retry up to 3 attempts; raise a retryable conflict if still inconsistent.
+    # Retry only if the transaction itself missed the pinned generation.
     max_attempts = 3
     for attempt in range(max_attempts):
-        pinned_rev, pinned_meta_rev, pinned_db_gen = _read_store_state(store)
+        deferred: list[tuple[Callable, tuple]] = []
+        with store._mem_cache_lock:
+            pinned_rev, pinned_meta_rev, pinned_db_gen = _read_store_state(store)
+            dims = (store.db_epoch, store.platform_revisions.copy())
+            aux_rev = store.aux_revision
         snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig = _build_live_snapshot_attempt(
             store,
             rng=rng,
@@ -3593,6 +3836,10 @@ def build_live_snapshot(
             include_turns=include_turns,
             quota_rev=quota_rev,
             pinned_rev=pinned_rev,
+            deferred=deferred, dims=dims, aux_rev=aux_rev,
+            page_args=_PageArgs(sessions_page, sessions_page_size, fold_batch, batch_key,
+                                batch_page, batch_page_size) if sessions_page and sessions_page >= 1 else None,
+            sessions_only=sessions_only,
             pinned_meta_rev=pinned_meta_rev,
             pinned_db_gen=pinned_db_gen,
             mod_fit_cache=mod_fit_cache,
@@ -3602,6 +3849,10 @@ def build_live_snapshot(
             (pinned_rev, pinned_meta_rev, pinned_db_gen) == (rev_after, meta_rev_after, db_gen_after)
             and db_gen_in_tx == pinned_db_gen
         ):
+            with store._mem_cache_lock:
+                if (store.revision, store.meta_revision, store._last_db_gen) == (pinned_rev, pinned_meta_rev, pinned_db_gen):
+                    for put, args in deferred:
+                        put(*args)
             for ann_key, ann_val in pending_ann_put:
                 _put_cached_annual_activity_safe(
                     store,
@@ -3620,10 +3871,13 @@ def build_live_snapshot(
                 if callable(put_tv):
                     put_tv(pending_tv_writes, expected_db_gen=pinned_db_gen, db_sig=tv_db_sig)
             return snapshot
-        if (
-            (pinned_rev, pinned_meta_rev, pinned_db_gen) == (rev_after, meta_rev_after, db_gen_after)
-            and db_gen_in_tx > pinned_db_gen
-        ):
+        if db_gen_in_tx == pinned_db_gen:
+            # A newer revision was published mid-read. Serve the coherent MVCC view uncached.
+            return snapshot
+        if db_gen_in_tx > pinned_db_gen:
+            wait_for_inproc_write = getattr(store, "wait_for_inproc_write", None)
+            if callable(wait_for_inproc_write) and wait_for_inproc_write():
+                continue
             reconcile_fn = getattr(store, "reconcile_external_db_gen", None)
             if callable(reconcile_fn) and reconcile_fn(db_gen_in_tx):
                 continue
@@ -3652,6 +3906,11 @@ def _build_live_snapshot_attempt(
     pinned_rev: int,
     pinned_meta_rev: int,
     pinned_db_gen: int,
+    deferred: list[tuple[Callable, tuple]],
+    dims: tuple[int, dict[str, int]],
+    aux_rev: int,
+    page_args: _PageArgs | None,
+    sessions_only: bool,
     mod_fit_cache: dict[tuple[Any, ...], Any] | None,
 ) -> tuple[
     dict[str, Any],
@@ -3694,42 +3953,20 @@ def _build_live_snapshot_attempt(
 
         prev_factory = con.row_factory
         con.row_factory = None
-        try:
-            sel_cols = _CALL_COLS_FULL if include_turns else _CALL_COLS_SLIM
-            if client in ("native", "t3"):
-                raw_tuples = con.execute(
-                    f"SELECT {sel_cols} FROM calls WHERE ts >= ? AND ts < ? AND client = ? ORDER BY ts ASC, turn_index ASC",
-                    (start_ts, end_ts, client),
-                ).fetchall()
-            else:
-                raw_tuples = con.execute(
-                    f"SELECT {sel_cols} FROM calls WHERE ts >= ? AND ts < ? ORDER BY ts ASC, turn_index ASC",
-                    (start_ts, end_ts),
-                ).fetchall()
 
-            all_rows = _enrich_call_tuples(raw_tuples, include_turns)
-            cm_by_id = _build_cm_map_for_rows(all_rows)
-            win_sess_keys = list({(r[_I_PF], r[_I_SID]) for r in all_rows}) if all_rows else []
-            all_sess_meta, root_sid_map = _fetch_scoped_sessions(con, win_sess_keys)
-            has_parents = any(k[1] != v for k, v in root_sid_map.items())
-            rsm_get = root_sid_map.get
+        # A cold all-platform request computes both the full window and its partitions.
+        # Share only transaction-local model work, never merge finalized charts into the global KPI.
+        computed_fits = {}
+        rolling_fit_pool = {}
+        model_accums = {}
 
-            cli_rows = all_rows
-            pf_cli_rows = cli_rows if pf == "all" else [r for r in cli_rows if r[_I_PF] == pf]
-            if not mod and not mod_pf:
-                scoped_rows = pf_cli_rows
-            else:
-                scoped_rows = [
-                    r
-                    for r in pf_cli_rows
-                    if (not mod or r[_I_MODEL] == mod) and (not mod_pf or r[_I_PF] == mod_pf)
-                ]
+        def aggregate(cli_rows, active_harnesses, pf, mod=None, mod_pf=None):
+            scoped_rows = cli_rows
 
             # Pre-compute per-model Theil-Sen regression estimates ONLY for models with non-native timing.
             # ALWAYS attempt the current window's own in-window fit first (never contaminate across ranges!);
             # share `mod_fit_cache` strictly for exact-scope hits and the expensive 30-day SQL fallback.
             local_fit_map: dict[tuple[str, str], dict[str, Any] | None] = {}
-            rolling_fit_pool: dict[tuple[str, str], tuple[list[float], list[tuple[int, float]]]] = {}
             fallback_fit_keys: set[tuple[str, str]] = set()
             all_mod_groups_for_fit: dict[tuple[str, str], list[tuple[Any, ...]]] = defaultdict(list)
             has_non_native_by_key: dict[tuple[str, str], bool] = defaultdict(bool)
@@ -3743,6 +3980,9 @@ def _build_live_snapshot_attempt(
             fb_bucket = snapshot_cache_slot("1d", now)
             missing_fit_keys: list[tuple[str, str]] = []
             for key, mrows in all_mod_groups_for_fit.items():
+                if key in computed_fits:
+                    local_fit_map[key] = computed_fits[key]
+                    continue
                 if key[0] in ("Grok Build", "DSH") or not has_non_native_by_key.get(key, False):
                     # Skip regression for native-only platforms and fully timed models.
                     local_fit_map[key] = None
@@ -3761,13 +4001,13 @@ def _build_live_snapshot_attempt(
                 if ts_arr:
                     rolling_fit_pool[key] = (ts_arr, pts_arr)
 
-                pf_revs_map_fit = getattr(store, "platform_revisions", None)
+                pf_revs_map_fit = dims[1]
                 pf_rev_fit = (
                     int(pf_revs_map_fit.get(key[0], pinned_rev))
                     if isinstance(pf_revs_map_fit, dict)
                     else pinned_rev
                 )
-                db_epoch_fit = int(getattr(store, "db_epoch", pinned_db_gen))
+                db_epoch_fit = dims[0]
                 scope_key: tuple[Any, ...] = (
                     "scope",
                     pf_rev_fit,
@@ -3803,8 +4043,8 @@ def _build_live_snapshot_attempt(
                 fb_start_ts = fb_bucket * 600.0
                 fb_end_ts = fb_start_ts + 600.0
                 fb_cut30 = fb_start_ts - 30 * 86400.0
-                pf_revs_map_fb = getattr(store, "platform_revisions", None)
-                db_epoch_fb = int(getattr(store, "db_epoch", pinned_db_gen))
+                pf_revs_map_fb = dims[1]
+                db_epoch_fb = dims[0]
                 for mpf, mdisp in missing_fit_keys:
                     pf_rev_fb = (
                         int(pf_revs_map_fb.get(mpf, pinned_rev))
@@ -3862,22 +4102,28 @@ def _build_live_snapshot_attempt(
                     if mod_fit_cache is not None:
                         pending_fit_writes[fb_key] = (ref_ts, ref_pts, casc_fit)
 
+            computed_fits.update(local_fit_map)
+            if sessions_only:
+                return local_fit_map
+
             # 1 & 2. Single-pass per-model accumulation merged upward into Harnesses & KPI (1 scan instead of 3!)
-            active_harnesses = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
             want_t3_share = bool(installed.get("T3")) and client == "all"
             mod_accums: dict[tuple[str, str], dict[str, Any]] = {}
             mod_accums_by_pf: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for mk_a, mrows_a in all_mod_groups_for_fit.items():
                 in_model_table = pf == "all" or mk_a[0] == pf
-                acc_m = _accumulate_model_group_t(
-                    mrows_a,
-                    model_key=mk_a,
-                    root_sid_map=root_sid_map,
-                    has_parents=has_parents,
-                    collect_sub=in_model_table,
-                    collect_t3=want_t3_share,
-                    collect_err_break=in_model_table,
-                )
+                acc_m = model_accums.get(mk_a)
+                if acc_m is None:
+                    acc_m = _accumulate_model_group_t(
+                        mrows_a,
+                        model_key=mk_a,
+                        root_sid_map=root_sid_map,
+                        has_parents=has_parents,
+                        collect_sub=in_model_table,
+                        collect_t3=want_t3_share,
+                        collect_err_break=in_model_table,
+                    )
+                    model_accums[mk_a] = acc_m
                 mod_accums[mk_a] = acc_m
                 mod_accums_by_pf[mk_a[0]].append(acc_m)
 
@@ -4007,7 +4253,7 @@ def _build_live_snapshot_attempt(
 
             # 2. Platform Panorama Cards (reusing merged per-model accumulators with 0 extra row scans!)
             harnesses_out: list[dict[str, Any]] = []
-            for h in active_harnesses:
+            for h in ([] if mod else active_harnesses):
                 pid = h["id"]
                 hm = hm_by_pf[pid]
                 h_calls = sum(hm["mod_call_cnts"].values()) if hm["mod_call_cnts"] else 0
@@ -4450,7 +4696,7 @@ def _build_live_snapshot_attempt(
                 else [_quantize_center(start_ts + (si + 0.5) * sp_sec) for si in range(sp_nb)]
             )
             models_out: list[dict[str, Any]] = []
-            for (mpf, mdisp), mrows in mod_groups.items():
+            for (mpf, mdisp), mrows in (() if mod else mod_groups.items()):
                 mm = _finalize_group_accum(mod_accums[(mpf, mdisp)])
                 m_tot = mm["tot_tok"]
                 m_in = mm["in_tot"]
@@ -4649,7 +4895,7 @@ def _build_live_snapshot_attempt(
             hr_vis_tok: list[int] = [0] * 12
             hr_e2e_tok: list[int] = [0] * 12
             hr_dur: list[float] = [0.0] * 12
-            _localtime = time.localtime
+            hour_slot = _hour_slot_lookup(start_ts, end_ts)
 
             for r in scoped_rows:
                 d = r[_I_MEAS_DUR]
@@ -4711,7 +4957,7 @@ def _build_live_snapshot_attempt(
                                     cell[2] += r[_I_CR]
 
                 if d > 0.0:
-                    slot = _localtime(r[_I_TS]).tm_hour >> 1
+                    slot = hour_slot(r[_I_TS])
                     to = r[_I_TOT_OUT]
                     hr_e2e_vals[slot].append(r[_I_E2E_TPS])
                     hr_vis_tok[slot] += r[_I_VIS_OUT]
@@ -4835,38 +5081,200 @@ def _build_live_snapshot_attempt(
                 else:
                     hours_out.append([f"{h_loc:02d}h", f"{h_pt:02d}:00 {pt_abbr}", None, None, 0, None, None, None, False])
 
-            # 6. Hierarchical Main Sessions + Nested Child Sessions (sorted by most recent activity!)
-            root_groups: dict[tuple[str, str], dict[str, list[tuple[Any, ...]]]] = defaultdict(
-                lambda: defaultdict(list)
-            )
-            if has_parents:
-                for r in scoped_rows:
-                    spf = r[_I_PF]
-                    sid = r[_I_SID]
-                    root_sid = rsm_get((spf, sid), sid)
-                    root_groups[(spf, root_sid)][sid].append(r)
+            return _Window(kpi, harnesses_out, series_out, models_out, len_bins_out, hours_out,
+                           gap_acc, gap_bins_out, local_fit_map)
+
+        try:
+            active = [h for h in HARNESS_REGISTRY if installed.get(h["id"])]
+            scope_slot = snapshot_cache_slot(rng, now)
+            epoch, revisions = dims
+            keys = {h["id"]: (epoch, revisions.get(h["id"], 0), pinned_meta_rev, rng, scope_slot, client, h["id"])
+                    for h in active}
+            parts = {pid: store.get_window_part(key) for pid, key in keys.items()}
+            missing = {pid for pid, part in parts.items() if part is None}
+            target = mod_pf or (pf if pf != "all" else None)
+            whole = pf == "all" and not mod
+            # Never reconstruct the all-platform aggregate from finalized platform summaries.
+            full_scan = whole and not sessions_only
+            if sessions_only and target:
+                missing.intersection_update({target})
+            wanted = set(missing)
+            if mod:
+                if target:
+                    wanted.add(target)
+                else:
+                    wanted.update(pid for pid, part in parts.items() if part and
+                                  any(m["id"] == mod for m in part.models_pf))
+            elif not page_args and not whole:
+                wanted.add(pf)
+            if pf != "all" and pf not in keys:
+                wanted.add(pf)
+            sel_cols = _CALL_COLS_FULL if include_turns else _CALL_COLS_SLIM
+            by_platform = defaultdict(list)
+            if full_scan:
+                all_rows = _enrich_call_tuples(_window_calls(con, sel_cols, start_ts, end_ts, client), include_turns)
+                for row in all_rows:
+                    if row[_I_PF] in missing:
+                        by_platform[row[_I_PF]].append(row)
+            elif len(wanted) > 1 and mod and not target:
+                # Match the full window's rowid tie-breaker for models shared by multiple platforms.
+                all_rows = _enrich_call_tuples(
+                    _window_calls(con, sel_cols, start_ts, end_ts, client, sorted(wanted)), include_turns)
+                for row in all_rows:
+                    by_platform[row[_I_PF]].append(row)
             else:
+                for pid in sorted(wanted):
+                    by_platform[pid] = _enrich_call_tuples(
+                        _window_calls(con, sel_cols, start_ts, end_ts, client, pid), include_turns
+                    )
+                all_rows = next(iter(by_platform.values()), []) if len(by_platform) <= 1 else [
+                    row for group in by_platform.values() for row in group
+                ]
+            cm_by_id = _build_cm_map_for_rows(all_rows)
+            win_keys = {(r[_I_PF], r[_I_SID]) for r in all_rows}
+            all_sess_meta, root_sid_map = _fetch_scoped_sessions(con, list(win_keys))
+            has_parents = any(k[1] != v for k, v in root_sid_map.items())
+            local_fit_map = {k: v for part in parts.values() if part for k, v in part.local_fit_map_pf.items()}
+            for h in active:
+                pid = h["id"]
+                if pid not in missing:
+                    continue
+                w = aggregate(by_platform[pid], [h], pid)
+                if sessions_only:
+                    local_fit_map.update(w)
+                    continue
+                local_fit_map.update(w.fits)
+                part = _PlatformWindowPart(
+                    w.harnesses[0], w.kpi, w.models, w.series["byPf"][pid], w.series["agg"],
+                    w.series["callTimeline"], w.lengths, w.hours, [tuple(g[pid]) for g in w.gaps], w.fits,
+                    {k: w.series[k] for k in ("labels", "step", "unitNote", "barGroup")},
+                )
+                parts[pid] = part
+                deferred.append((store.put_window_part, (keys[pid], part, _part_size(part))))
+
+            harnesses_out = []
+            if not sessions_only:
+                harnesses_out = [dict(part.harness_card) for part in parts.values()]
+                models_out = [dict(m) for pid in sorted(parts, key=str.lower) if pf in ("all", pid)
+                              for m in parts[pid].models_pf]
+            if mod:
+                model_rows = all_rows if not target else by_platform[target]
+                scoped_rows = [r for r in model_rows if r[_I_MODEL] == mod]
+            elif whole:
+                scoped_rows = all_rows
+            else:
+                scoped_rows = by_platform.get(pf, [])
+            if not sessions_only:
+                if whole or mod or not parts:
+                    w = aggregate(scoped_rows, active, pf, mod, mod_pf)
+                    kpi, series_out, len_bins_out, hours_out, gap_bins_out = w.kpi, w.series, w.lengths, w.hours, w.gap_bins
+                    if whole:
+                        harnesses_out, models_out = w.harnesses, w.models
+                    local_fit_map.update(w.fits)
+                else:
+                    if pf in parts:
+                        part = parts[pf]
+                        kpi, len_bins_out, hours_out = part.kpi_pf, part.len_bins_pf, part.hours_pf
+                        series_out = dict(part.series_meta, agg=part.agg_pf, callTimeline=part.call_timeline_pf)
+                    else:
+                        empty = aggregate([], [], pf)
+                        kpi, len_bins_out, hours_out = empty.kpi, empty.lengths, empty.hours
+                        series_out = empty.series
+                    series_out["byPf"] = {pid: p.series_pf for pid, p in parts.items()}
+                    gap_bins_out = []
+                    for gi, (name, _, _) in enumerate(GAP_BUCKETS):
+                        counts, rates = {}, {}
+                        for pid, p in parts.items():
+                            cnt, inp, cr = p.gap_acc_pf[gi]
+                            counts[pid] = cnt
+                            rates[pid] = round(cr / inp * 100, 1) if cnt and inp else None
+                        gap_bins_out.append(dict(b=name, byPf=rates, nByPf=counts, n=sum(counts.values())))
+            con.row_factory = prev_factory
+            quotas, latest_q_ts = _build_quotas(store, installed, now, con=con) if not sessions_only else ([], 0)
+            sky_win = None
+            if installed.get("Codex") and (not sessions_only or (not mod and pf in ("all", "Codex") and client != "t3")):
+                sky_win = summarize_skydive_for_window(start_ts, end_ts, root=getattr(store, "skydive_root", None), now_ts=now)
+                if sky_win and sessions_only:
+                    quotas, latest_q_ts = _build_quotas(store, installed, now, con=con)
+            if sky_win:
+                cdx_q_entry = next((q for q in quotas if q.get("platform") == "Codex"), None)
+                cdx_sky_q = cdx_q_entry.get("skydive") if isinstance(cdx_q_entry, dict) else None
+                if isinstance(cdx_sky_q, dict) and cdx_sky_q.get("weeklyRefH"):
+                    sky_rate_ctx = {
+                        "weeklyRefH": cdx_sky_q["weeklyRefH"],
+                        "ratePctPerH": cdx_sky_q.get("ratePctPerH"),
+                        "calibrated": bool(cdx_sky_q.get("calibrated")),
+                        "planRef": cdx_sky_q.get("planRef") or "Pro 100 (~5h/周)",
+                    }
+                    sky_cycle_start = cdx_sky_q.get("cycleStartTs")
+                    sky_cap_scale = float(cdx_sky_q.get("capScale") or 1.0)
+                else:
+                    plan_hint = str(cdx_q_entry.get("plan") or "") if isinstance(cdx_q_entry, dict) else ""
+                    sky_rate_ctx = resolve_skydive_rate_context(plan_type=plan_hint)
+                    sky_cycle_start = None
+                    sky_cap_scale = 1.0
+                annotate_skydive_quota_shares(
+                    sky_win,
+                    rate_ctx=sky_rate_ctx,
+                    cycle_start_ts=sky_cycle_start,
+                    cap_scale=sky_cap_scale,
+                )
+            con.row_factory = None
+            # Rank all roots using counts and cross-window bounds, then materialize only the page.
+            use_counts = page_args and not mod and not full_scan and (whole or pf not in by_platform)
+            if use_counts:
+                counts = {}
+                for pid in (keys if whole else [pf]):
+                    counts.update(_page_window_counts(con, pid, start_ts, end_ts, client))
+                all_sess_meta, root_sid_map = _fetch_scoped_sessions(con, list(counts))
+            else:
+                counts = {}
                 for r in scoped_rows:
-                    spf = r[_I_PF]
-                    sid = r[_I_SID]
-                    root_groups[(spf, sid)][sid].append(r)
-
-            ranked_roots = sorted(
-                root_groups.keys(),
-                key=lambda rk: max(rows[-1][_I_TS] for rows in root_groups[rk].values()),
-                reverse=True,
-            )
-
-            sessions_out: list[dict[str, Any]] = []
+                    k = (r[_I_PF], r[_I_SID])
+                    if k in counts:
+                        counts[k][1] = r[_I_TS]
+                        counts[k][2] += 1
+                    else:
+                        counts[k] = [r[_I_TS], r[_I_TS], 1]
+            root_keys = {(p, root_sid_map.get((p, sid), sid)) for p, sid in counts}
+            sess_bounds = _fetch_scoped_bounds(con, list(root_keys.union(counts)))
+            if page_args:
+                filtered = sess_bounds
+                if client != "all" or mod:
+                    cross = [k for k in root_keys if k in sess_bounds and
+                             (sess_bounds[k][0] < start_ts or sess_bounds[k][1] >= end_ts)]
+                    filtered = _fetch_scoped_bounds(con, cross, client=client, mod=mod)
+                sky_runs = sky_win["runs"] if sky_win and pf in ("all", "Codex") and not mod and client != "t3" else []
+                display_page, page_keys, page_meta = _plan_page(
+                    con, page_args, counts, all_sess_meta, root_sid_map, sess_bounds, filtered, sky_runs,
+                    None if use_counts else scoped_rows, start_ts, end_ts, client, now, now_year,
+                )
+                page_meta.update(rev=pinned_rev, auxRev=aux_rev, dbGen=db_gen_in_tx, slot=scope_slot)
+                if use_counts:
+                    selected = defaultdict(list)
+                    for p, sid in counts:
+                        if (p, root_sid_map.get((p, sid), sid)) in page_keys:
+                            selected[p].append(sid)
+                    scoped_rows = []
+                    for p, sids in selected.items():
+                        for i in range(0, len(sids), 400):
+                            scoped_rows.extend(_enrich_call_tuples(
+                                _window_calls(con, sel_cols, start_ts, end_ts, client, p, sids[i:i+400]), include_turns))
+                    scoped_rows.sort(key=itemgetter(_I_TS, _I_TIDX))
+                    all_rows = scoped_rows
+                    cm_by_id = _build_cm_map_for_rows(all_rows) if include_turns else {}
+            root_groups = defaultdict(lambda: defaultdict(list))
+            for r in scoped_rows:
+                spf, sid = r[_I_PF], r[_I_SID]
+                key = (spf, root_sid_map.get((spf, sid), sid))
+                if not page_args or key in page_keys:
+                    root_groups[key][sid].append(r)
+            ranked_roots = list(root_groups)
+            sessions_out = []
             if ranked_roots:
-                # Scope sess_bounds strictly to active window roots + children (covering index lookup!)
-                active_bound_keys_set: set[tuple[str, str]] = set()
-                for spf, root_sid in ranked_roots:
-                    active_bound_keys_set.add((spf, root_sid))
-                    for csid in root_groups[(spf, root_sid)]:
-                        active_bound_keys_set.add((spf, csid))
-                sess_bounds = _fetch_scoped_bounds(con, list(active_bound_keys_set))
-
+                active_bound_keys_set = set(ranked_roots)
+                for key, group in root_groups.items():
+                    active_bound_keys_set.update((key[0], sid) for sid in group)
                 need_full_by_pf: dict[str, list[str]] = defaultdict(list)
                 cross_root_keys: list[tuple[str, str]] = []
                 for spf, root_sid in ranked_roots:
@@ -4896,7 +5304,7 @@ def _build_live_snapshot_attempt(
                                 fetched_main_full[(spf, er[_I_SID])].append(er)
                 elif cross_root_keys and (client in ("native", "t3") or mod):
                     # Lightweight aggregate only for cross-boundary roots when filtered; zero turn materialization!
-                    filtered_root_bounds = _fetch_scoped_bounds(
+                    filtered_root_bounds = filtered if page_args else _fetch_scoped_bounds(
                         con, cross_root_keys, client=client, mod=mod
                     )
 
@@ -5281,152 +5689,132 @@ def _build_live_snapshot_attempt(
         finally:
             con.row_factory = prev_factory
 
-        # 7. Annual 52-week Heatmap + Quotas (reusing the same read-only snapshot transaction!)
-        act_days, month_cols, has_pruned_history = _build_annual_activity(
-            store,
-            client,
-            now,
-            con=con,
-            pinned_rev=pinned_rev,
-            pinned_db_gen=pinned_db_gen,
-            defer_cache_put=pending_ann_put,
-        )
-        quotas, latest_q_ts = _build_quotas(store, installed, now, con=con)
+        if not sessions_only:
+            act_days, month_cols, has_pruned_history = _build_annual_activity(
+                store, client, now, con=con, pinned_rev=pinned_rev, pinned_db_gen=pinned_db_gen,
+                defer_cache_put=pending_ann_put, deferred=deferred, deferred_dims=dims,
+            )
     finally:
         con.close()
 
-    # Optional Skydive attribution inside Codex (read-only, zero fake tokens, zero impact when absent)
-    if installed.get("Codex"):
-        sky_win = summarize_skydive_for_window(
-            start_ts,
-            end_ts,
-            root=getattr(store, "skydive_root", None),
-            now_ts=now,
-        )
-        if sky_win:
-            cdx_q_entry = next((q for q in quotas if q.get("platform") == "Codex"), None)
-            cdx_sky_q = cdx_q_entry.get("skydive") if isinstance(cdx_q_entry, dict) else None
-            if isinstance(cdx_sky_q, dict) and cdx_sky_q.get("weeklyRefH"):
-                sky_rate_ctx = {
-                    "weeklyRefH": cdx_sky_q["weeklyRefH"],
-                    "ratePctPerH": cdx_sky_q.get("ratePctPerH"),
-                    "calibrated": bool(cdx_sky_q.get("calibrated")),
-                    "planRef": cdx_sky_q.get("planRef") or "Pro 100 (~5h/周)",
+    if sky_win:
+        sky_card_summary = {
+            "activeSec": sky_win["activeSec"],
+            "activeHours": sky_win["activeHours"],
+            "sessions": sky_win["sessions"],
+            "taskCount": sky_win["taskCount"],
+            "commands": sky_win["commands"],
+            "reasoning": sky_win["reasoning"],
+            "inputStats": sky_win.get("inputStats"),
+            "runs": [
+                {
+                    "title": r["title"],
+                    "timeRange": r["timeRange"],
+                    "activeSec": r["activeSec"],
+                    "taskCount": r["taskCount"],
+                    "commands": r["commands"],
+                    "quotaEstPct": r.get("quotaEstPct"),
                 }
-                sky_cycle_start = cdx_sky_q.get("cycleStartTs")
-                sky_cap_scale = float(cdx_sky_q.get("capScale") or 1.0)
-            else:
-                plan_hint = str(cdx_q_entry.get("plan") or "") if isinstance(cdx_q_entry, dict) else ""
-                sky_rate_ctx = resolve_skydive_rate_context(plan_type=plan_hint)
-                sky_cycle_start = None
-                sky_cap_scale = 1.0
-            annotate_skydive_quota_shares(
-                sky_win,
-                rate_ctx=sky_rate_ctx,
-                cycle_start_ts=sky_cycle_start,
-                cap_scale=sky_cap_scale,
-            )
-            sky_card_summary = {
-                "activeSec": sky_win["activeSec"],
-                "activeHours": sky_win["activeHours"],
-                "sessions": sky_win["sessions"],
-                "taskCount": sky_win["taskCount"],
-                "commands": sky_win["commands"],
-                "reasoning": sky_win["reasoning"],
-                "inputStats": sky_win.get("inputStats"),
-                "runs": [
+                for r in sky_win["runs"][:8]
+            ],
+        }
+        for h_obj in harnesses_out:
+            if h_obj.get("id") == "Codex":
+                h_obj["skydive"] = sky_card_summary
+                break
+        if pf in ("all", "Codex") and not mod and client in ("all", "native"):
+            for r in sky_win["runs"]:
+                if page_args and ("Codex", r["id"]) not in page_keys:
+                    continue
+                st_at, st_full = _fmt_short_and_full_dt(r["startTs"], now_year)
+                la_at, la_full = _fmt_short_and_full_dt(r["endTs"], now_year)
+                sessions_out.append(
                     {
+                        "id": r["id"],
+                        "rawId": "",
+                        "turnsVer": "",
                         "title": r["title"],
-                        "timeRange": r["timeRange"],
-                        "activeSec": r["activeSec"],
-                        "taskCount": r["taskCount"],
-                        "commands": r["commands"],
-                        "quotaEstPct": r.get("quotaEstPct"),
-                    }
-                    for r in sky_win["runs"][:8]
-                ],
-            }
-            for h_obj in harnesses_out:
-                if h_obj.get("id") == "Codex":
-                    h_obj["skydive"] = sky_card_summary
-                    break
-            if pf in ("all", "Codex") and not mod and client in ("all", "native"):
-                for r in sky_win["runs"]:
-                    st_at, st_full = _fmt_short_and_full_dt(r["startTs"], now_year)
-                    la_at, la_full = _fmt_short_and_full_dt(r["endTs"], now_year)
-                    sessions_out.append(
-                        {
-                            "id": r["id"],
-                            "rawId": "",
-                            "turnsVer": "",
-                            "title": r["title"],
-                            "pf": "Codex",
-                            "client": "native",
-                            "cwd": "",
-                            "model": "Skydive (实时流式)",
-                            "models": ["Skydive (实时流式)"],
-                            "isSkydive": True,
-                            "extraTag": "Skydive",
-                            "when": format_relative_age(r["endTs"], now),
-                            "ageHours": round(max(0.0, (now - r["endTs"]) / 3600.0), 2),
-                            "startedTs": r["startTs"],
-                            "lastTs": r["endTs"],
-                            "startedAt": st_at,
-                            "lastActiveAt": la_at,
-                            "startedFull": st_full,
-                            "lastActiveFull": la_full,
-                            "calls": r["commands"],
-                            "mainCalls": r["commands"],
-                            "winCalls": r["commands"],
-                            "totalCalls": r["commands"],
-                            "truncated": False,
+                        "pf": "Codex",
+                        "client": "native",
+                        "cwd": "",
+                        "model": "Skydive (实时流式)",
+                        "models": ["Skydive (实时流式)"],
+                        "isSkydive": True,
+                        "extraTag": "Skydive",
+                        "when": format_relative_age(r["endTs"], now),
+                        "ageHours": round(max(0.0, (now - r["endTs"]) / 3600.0), 2),
+                        "startedTs": r["startTs"],
+                        "lastTs": r["endTs"],
+                        "startedAt": st_at,
+                        "lastActiveAt": la_at,
+                        "startedFull": st_full,
+                        "lastActiveFull": la_full,
+                        "calls": r["commands"],
+                        "mainCalls": r["commands"],
+                        "winCalls": r["commands"],
+                        "totalCalls": r["commands"],
+                        "truncated": False,
+                        "cache": 0.0,
+                        "tag": "Skydive · 共享 Codex 额度池",
+                        "rollup": {
+                            "totK": 0.0,
+                            "outK": 0.0,
                             "cache": 0.0,
-                            "tag": "Skydive · 共享 Codex 额度池",
-                            "rollup": {
-                                "totK": 0.0,
-                                "outK": 0.0,
-                                "cache": 0.0,
-                                "ttft": None,
-                                "ttftEst": False,
-                                "e2eTps": 0.0,
-                                "visTps": 0.0,
-                                "rawTps": None,
-                                "rawEst": False,
-                                "durSec": r["activeSec"],
-                                "idleSec": 0.0,
-                                "cost": 0.0,
-                            },
-                            "skydive": {
-                                "activeSec": r["activeSec"],
-                                "timeRange": r["timeRange"],
-                                "taskCount": r["taskCount"],
-                                "commands": r["commands"],
-                                "reasoning": r["reasoning"],
-                                "steps": r["steps"],
-                                "cmdP50": r.get("cmdP50"),
-                                "cmdP95": r.get("cmdP95"),
-                                "cmdsPerMin": r.get("cmdsPerMin", 0.0),
-                                "inputStats": r.get("inputStats"),
-                                "bins": r.get("bins") or [],
-                                "quotaEstPct": r.get("quotaEstPct"),
-                                "inCurrentCycle": bool(r.get("inCurrentCycle", False)),
-                                "quotaRatePctPerH": r.get("quotaRatePctPerH"),
-                                "quotaWeeklyRefH": r.get("quotaWeeklyRefH"),
-                                "quotaCalibrated": bool(r.get("quotaCalibrated", False)),
-                                "quotaPlanRef": r.get("quotaPlanRef") or "",
-                                "unlinkedSec": r.get("unlinkedSec", 0.0),
-                                "unlinkedCommands": r.get("unlinkedCommands", 0),
-                                "unlinkedReasoning": r.get("unlinkedReasoning", 0),
-                                "unlinkedQuotaEstPct": r.get("unlinkedQuotaEstPct", 0.0),
-                                "tasks": r["tasks"],
-                            },
-                            "gapBins": [],
-                            "children": [],
-                            "childSummary": None,
-                            "turns": [],
-                        }
-                    )
-                sessions_out.sort(key=lambda s: float(s.get("lastTs") or 0.0), reverse=True)
+                            "ttft": None,
+                            "ttftEst": False,
+                            "e2eTps": 0.0,
+                            "visTps": 0.0,
+                            "rawTps": None,
+                            "rawEst": False,
+                            "durSec": r["activeSec"],
+                            "idleSec": 0.0,
+                            "cost": 0.0,
+                        },
+                        "skydive": {
+                            "activeSec": r["activeSec"],
+                            "timeRange": r["timeRange"],
+                            "taskCount": r["taskCount"],
+                            "commands": r["commands"],
+                            "reasoning": r["reasoning"],
+                            "steps": r["steps"],
+                            "cmdP50": r.get("cmdP50"),
+                            "cmdP95": r.get("cmdP95"),
+                            "cmdsPerMin": r.get("cmdsPerMin", 0.0),
+                            "inputStats": r.get("inputStats"),
+                            "bins": r.get("bins") or [],
+                            "quotaEstPct": r.get("quotaEstPct"),
+                            "inCurrentCycle": bool(r.get("inCurrentCycle", False)),
+                            "quotaRatePctPerH": r.get("quotaRatePctPerH"),
+                            "quotaWeeklyRefH": r.get("quotaWeeklyRefH"),
+                            "quotaCalibrated": bool(r.get("quotaCalibrated", False)),
+                            "quotaPlanRef": r.get("quotaPlanRef") or "",
+                            "unlinkedSec": r.get("unlinkedSec", 0.0),
+                            "unlinkedCommands": r.get("unlinkedCommands", 0),
+                            "unlinkedReasoning": r.get("unlinkedReasoning", 0),
+                            "unlinkedQuotaEstPct": r.get("unlinkedQuotaEstPct", 0.0),
+                            "tasks": r["tasks"],
+                        },
+                        "gapBins": [],
+                        "children": [],
+                        "childSummary": None,
+                        "turns": [],
+                    }
+                )
+    sessions_out.sort(key=lambda row: (-row["lastTs"], row["pf"], row["rawId"] or row["id"]))
+    if page_args:
+        by_key = {(row["pf"], row["rawId"] or row["id"]): row for row in sessions_out}
+        sessions_out = []
+        for item in display_page:
+            if isinstance(item, dict):
+                item["members"] = [by_key[k] for k in item["members"]]
+                sessions_out.append(item)
+            else:
+                sessions_out.append(by_key[item])
+        if sessions_only:
+            payload = {"ok": True, "sessions": sessions_out, "sessionPage": page_meta}
+            if page_args.batch_key:
+                payload = {"ok": True, "batchKey": page_args.batch_key, "members": sessions_out, **page_meta}
+            return payload, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig
 
     q_sync_label = format_relative_age(latest_q_ts, now) if latest_q_ts > 0 else "未同步"
 
@@ -5465,6 +5853,8 @@ def _build_live_snapshot_attempt(
         },
         "sessions": sessions_out,
     }
+    if page_args:
+        snapshot["sessionPage"] = page_meta
     return snapshot, pending_ann_put, pending_fit_writes, db_gen_in_tx, pending_tv_writes, tv_db_sig
 
 

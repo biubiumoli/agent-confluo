@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -74,6 +75,11 @@ from .parsers.pi_agent import default_pi_sessions_dir
 from .parsers.skydive import default_skydive_activity_db, discover_skydive_dbs
 from .parsers.t3_code import candidate_t3_db_paths, t3_db_paths_signature
 from .pricing import compute_cost_and_savings
+
+
+@lru_cache(maxsize=4096)
+def _clean_cached_title(raw: str) -> str:
+    return clean_title(raw, fallback="")
 
 
 SCHEMA_VERSION = 20
@@ -211,6 +217,12 @@ class TelemetryStore:
 
         self._sync_lock = threading.RLock()
         self._mem_cache_lock = threading.RLock()
+        self._reset_title_maps()
+        self._inproc_write_inflight = False
+        self._inproc_write_done = threading.Event()
+        self._inproc_write_done.set()
+        self._skydive_sig: tuple[tuple[str, int, int, bytes], ...] | None = None
+        self._cursor_quota_sig = None
         self.last_scan_ms: float = 0.0
         self.last_scan_ts: float = 0.0
         self.revision: int = 0
@@ -240,7 +252,9 @@ class TelemetryStore:
         self._annual_activity_cache: OrderedDict[
             tuple[Any, ...], tuple[list[dict[str, Any]], list[dict[str, Any]], bool]
         ] = OrderedDict()
-        self._annual_pf_sql_cache: OrderedDict[tuple[str, str, str, int], dict[tuple[int, int, int], int]] = OrderedDict()
+        self._window_parts: OrderedDict[tuple[Any, ...], tuple[Any, int]] = OrderedDict()
+        self._window_part_bytes = 0
+        self._annual_pf_sql_cache: OrderedDict[tuple[str, str, str, int, int], dict[tuple[int, int, int], int]] = OrderedDict()
         self._codex_sids_cache: tuple[tuple[int, int], set[str]] | None = None
         self._archive_hist_epoch: int = 0
         self._archive_hist_cache: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
@@ -263,9 +277,18 @@ class TelemetryStore:
         self._last_db_sig: tuple[bytes, int, int, int, int, bytes, int] | None = None
         self._init_db()
 
+    def _reset_title_maps(self) -> None:
+        # Replace, never mutate, baselines a sync may already be comparing.
+        with self._mem_cache_lock:
+            self._last_synced_agy_titles: dict[str, str] = {}
+            self._last_synced_codex_titles: dict[str, str] = {}
+            self._last_synced_codex_parents: dict[str, str] = {}
+
     def close(self) -> None:
         """Release in-memory caches cleanly and run a best-effort passive WAL checkpoint."""
         with self._sync_lock:
+            self.clear_window_parts()
+            self._reset_title_maps()
             self._tail_parse_cache.clear()
             try:
                 wal_path = self.db_path.with_name(f"{self.db_path.name}-wal")
@@ -419,6 +442,7 @@ class TelemetryStore:
                         "CREATE INDEX IF NOT EXISTS idx_sessions_file ON sessions(file_path)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_ts_turn ON calls(ts, turn_index)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_pf_ts ON calls(platform, ts)",
+                        "CREATE INDEX IF NOT EXISTS idx_calls_pf_ts_turn ON calls(platform, ts, turn_index)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_client_ts_turn ON calls(client, ts, turn_index)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_pf_client_ts ON calls(platform, client, ts)",
                         "CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(file_path)",
@@ -463,6 +487,7 @@ class TelemetryStore:
                     self._db_file_id = cur_fid
                     if needs_ddl or self.db_epoch == 0:
                         self.db_epoch += 1
+                        self.clear_window_parts()
                 try:
                     os.chmod(self.db_path, 0o600)
                 except OSError:
@@ -470,35 +495,44 @@ class TelemetryStore:
             finally:
                 con.close()
 
-    def _aux_metadata_signature(self) -> tuple[tuple[str, int, int, bytes], ...]:
+    def _aux_metadata_signature(
+        self, skydive_sig: tuple[tuple[str, int, int, bytes], ...] | None = None,
+    ) -> tuple[tuple[str, int, int, bytes], ...]:
         """Lightweight (mtime_ns, size, sqlite_change_counter) signature of external title/parent/T3/Skydive metadata files."""
         agy_root = self.agy_root or default_agy_root()
         cdx_root = self.codex_root or default_codex_home()
-        candidates: list[Path] = [
-            agy_root / "conversation_summaries.db",
-            agy_root / "conversation_summaries.db-wal",
-            cdx_root / "session_index.jsonl",
-            cdx_root / "state_5.sqlite",
-            cdx_root / "state_5.sqlite-wal",
-        ]
-        t3_list = list(self.t3_db_paths) if self.t3_db_paths is not None else candidate_t3_db_paths()
-        candidates.extend(p for p in self.t3_cursor_cache_paths if is_safe_regular_file(p) and not p.parent.is_symlink())
-        for tp in t3_list:
-            candidates.append(tp)
-            candidates.append(tp.with_name(f"{tp.name}-wal"))
-            candidates.append(tp.with_name(f"{tp.name}-shm"))
-            candidates.append(tp.with_name(f"{tp.name}-journal"))
-        for sdb in discover_skydive_dbs(self.skydive_root):
-            candidates.append(sdb)
-            candidates.append(sdb.with_name(f"{sdb.name}-wal"))
+        dbs = [agy_root / "conversation_summaries.db", cdx_root / "state_5.sqlite"]
+        dbs.extend(self.t3_db_paths if self.t3_db_paths is not None else candidate_t3_db_paths())
+        files = [cdx_root / "session_index.jsonl"]
+        files.extend(p for p in self.t3_cursor_cache_paths if is_safe_regular_file(p) and not p.parent.is_symlink())
+        if skydive_sig is None:
+            skydive_sig = self._skydive_metadata_signature()
+        return self._metadata_signature(dbs, files) + skydive_sig
+
+    def _skydive_metadata_signature(self) -> tuple[tuple[str, int, int, bytes], ...]:
+        dbs = list(discover_skydive_dbs(self.skydive_root))
         sky_act = default_skydive_activity_db(self.skydive_root)
         if sky_act is not None:
-            candidates.append(sky_act)
-            candidates.append(sky_act.with_name(f"{sky_act.name}-wal"))
+            dbs.append(sky_act)
+        return self._metadata_signature(dbs, [])
+
+    @staticmethod
+    def _metadata_signature(dbs: list[Path], files: list[Path]) -> tuple[tuple[str, int, int, bytes], ...]:
         sig: list[tuple[str, int, int, bytes]] = []
-        for p in candidates:
+        for db in dbs:
+            files.extend((db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-journal")))
+        for p in files:
             try:
                 st = p.stat()
+                if p.name.endswith(("-wal", "-journal")) and not st.st_size:
+                    continue
+                if p.name.endswith("-wal"):
+                    shm = p.with_name(p.name[:-4] + "-shm")
+                    try:
+                        present = int(shm.stat().st_size > 0)
+                    except OSError:
+                        present = 0
+                    sig.append((str(shm), 0, present, b""))
                 chg = sqlite_header_change_counter(p) if p.suffix in (".sqlite", ".sqlite3", ".db") else b""
                 sig.append((str(p), st.st_mtime_ns, st.st_size, chg))
             except OSError:
@@ -1224,7 +1258,16 @@ class TelemetryStore:
         t0 = time.perf_counter()
         with self._sync_lock:
             was_synced = self._has_synced_once
-            new_aux_sig = self._aux_metadata_signature()
+            title_epoch = self.get_db_epoch()
+            skydive_sig = self._skydive_metadata_signature()
+            skydive_aux_changed = was_synced and skydive_sig != self._skydive_sig
+            new_aux_sig = self._aux_metadata_signature(skydive_sig)
+            # Cursor quota is read directly by snapshots. Ignore file touches and countdown drift.
+            cursor_quota_sig = self._cursor_quota_sig
+            if self.t3_cursor_cache_paths and new_aux_sig != self._aux_sig:
+                from .cursor_account import t3_cursor_quota_column
+                cursor_quota_sig = t3_cursor_quota_column(self.t3_cursor_cache_paths, 0.0)
+            cursor_quota_changed = was_synced and cursor_quota_sig != self._cursor_quota_sig
             new_aux_sig_json = self._serialize_aux_sig(new_aux_sig)
             aux_changed = self._aux_sig is not None and new_aux_sig != self._aux_sig
 
@@ -1305,6 +1348,7 @@ class TelemetryStore:
                     self._existing_files = existing
                     self._meta_rows = meta_rows
                     db_reloaded_this_sync = True
+                    self._reset_title_maps()
                     if observed_db_gen > self._last_db_gen:
                         external_db_gen_advanced = True
                     self._has_codex_bridge_originator = (
@@ -1622,6 +1666,8 @@ class TelemetryStore:
                     and not bridge_to_parse
                     and not removed
                     and not aux_changed
+                    and not skydive_aux_changed
+                    and not cursor_quota_changed
                     and not need_persist_aux_sig
                     and not t3_reconcile_needed
                     and not t3_reconcile_mismatch
@@ -1970,19 +2016,21 @@ class TelemetryStore:
 
                 # Phase 1: Perform ALL external metadata loading and file parsing I/O BEFORE acquiring
                 # SQLite's `BEGIN IMMEDIATE` write lock so concurrent readers & writers never stall!
+                compare_titles = aux_changed or not was_synced
                 agy_titles = (
                     load_agy_titles(self.agy_root)
-                    if (aux_changed or any(pf == "Antigravity" for pf, _, _, _ in to_parse))
+                    if (compare_titles or any(pf == "Antigravity" for pf, _, _, _ in to_parse))
                     else {}
                 )
+                agy_raw = {sid: info.get("title") or "" for sid, info in agy_titles.items()}
                 codex_titles = (
                     load_codex_titles(self.codex_root)
-                    if (aux_changed or any(pf == "Codex" for pf, _, _, _ in to_parse))
+                    if (compare_titles or bridge_to_parse or any(pf == "Codex" for pf, _, _, _ in to_parse))
                     else {}
                 )
                 codex_parents = (
                     load_codex_parent_edges(self.codex_root)
-                    if (aux_changed or any(pf == "Codex" for pf, _, _, _ in to_parse))
+                    if (compare_titles or bridge_to_parse or any(pf == "Codex" for pf, _, _, _ in to_parse))
                     else {}
                 )
                 claude_otel = (
@@ -2213,6 +2261,15 @@ class TelemetryStore:
                         changed_platforms.add(pf_old)
 
                 parsed_count = 0
+                upserted_sids: dict[str, set[str]] = {"Antigravity": set(), "Codex": set()}
+
+                def remember_sessions(result: ParsedFileResult) -> None:
+                    if result.session and result.session.platform in upserted_sids:
+                        upserted_sids[result.session.platform].add(result.session.session_id)
+                    for session in result.extra_sessions:
+                        if session.platform in upserted_sids:
+                            upserted_sids[session.platform].add(session.session_id)
+
                 touched_turn_keys: set[tuple[str, str]] = set()
                 changed_dims: set[tuple[str, str, str]] = set()
                 t3_calls_mutated = False
@@ -2272,6 +2329,7 @@ class TelemetryStore:
                             continue
                         else:
                             con.execute("RELEASE SAVEPOINT sp_file")
+                        remember_sessions(res)
                         parsed_count += 1
                         succeeded_parse_paths.add(str(path))
                         if out_st is not None:
@@ -2381,6 +2439,7 @@ class TelemetryStore:
                             else:
                                 bridge_clean_del.add(vpath)
                                 bridge_clean_set.pop(vpath, None)
+                            remember_sessions(bres)
                             parsed_count += 1
                             if bridge_data_changed:
                                 changed_platforms.add("Codex")
@@ -2396,37 +2455,58 @@ class TelemetryStore:
                         min_mutated_ts = self._pending_min_mutated_ts
                         self._pending_min_mutated_ts = None
 
+                activity_changed_pfs = changed_platforms.copy()
+                title_updated_pfs: set[str] = set()
                 meta_updated = bridge_pruned
                 attr_mutated_files: set[str] = set()
-                if aux_changed:
+                title_clients: set[str] = set()
+                if aux_changed or any(upserted_sids.values()):
                     _ensure_write_tx()
-                    for sid, info in agy_titles.items():
-                        t_txt = clean_title(info.get("title") or "", fallback="")
-                        if t_txt:
+                    # A competing writer may have committed while Phase 1 was parsing.
+                    if aux_changed:
+                        gen_row = con.execute(
+                            "SELECT mtime_ns FROM indexed_files WHERE file_path = ?", (_META_DB_GEN,),
+                        ).fetchone()
+                        if gen_row and int(gen_row[0]) > observed_db_gen:
+                            observed_db_gen = int(gen_row[0])
+                            external_db_gen_advanced = True
+                    with self._mem_cache_lock:
+                        if external_db_gen_advanced or db_file_replaced:
+                            self._reset_title_maps()
+                        old_agy = self._last_synced_agy_titles
+                        old_codex = self._last_synced_codex_titles
+                        old_parents = self._last_synced_codex_parents
+
+                    for platform, current, previous in (
+                        ("Antigravity", agy_raw, old_agy), ("Codex", codex_titles, old_codex),
+                    ):
+                        fresh = upserted_sids[platform]
+                        for sid in (current if aux_changed else fresh):
+                            raw = current.get(sid)
+                            if not raw or (sid not in fresh and previous.get(sid) == raw):
+                                continue
+                            title = _clean_cached_title(raw)
+                            if not title:
+                                continue
                             cur = con.execute(
-                                "UPDATE sessions SET title = ? WHERE platform = 'Antigravity' AND session_id = ? AND title != ?",
-                                (t_txt, sid, t_txt),
+                                "UPDATE sessions SET title = ? WHERE platform = ? AND session_id = ? AND title != ?",
+                                (title, platform, sid, title),
                             )
                             if cur.rowcount:
                                 meta_updated += cur.rowcount
-                                changed_platforms.add("Antigravity")
-                    for sid, raw_t_txt in codex_titles.items():
-                        t_txt = clean_title(raw_t_txt, fallback="")
-                        if t_txt:
-                            cur = con.execute(
-                                "UPDATE sessions SET title = ? WHERE platform = 'Codex' AND session_id = ? AND title != ?",
-                                (t_txt, sid, t_txt),
-                            )
-                            if cur.rowcount:
-                                meta_updated += cur.rowcount
-                                changed_platforms.add("Codex")
-                                for rf_row in con.execute(
-                                    "SELECT file_path FROM sessions WHERE platform = 'Codex' AND session_id = ?",
-                                    (sid,),
-                                ).fetchall():
-                                    attr_mutated_files.add(str(rf_row[0]))
-                    for cid, pid in codex_parents.items():
-                        if not pid:
+                                title_updated_pfs.add(platform)
+                                changed_platforms.add(platform)
+                                client, fp = con.execute(
+                                    "SELECT client, file_path FROM sessions WHERE platform = ? AND session_id = ?",
+                                    (platform, sid),
+                                ).fetchone()
+                                title_clients.add(client)
+                                if platform == "Codex":
+                                    attr_mutated_files.add(fp)
+                    fresh_codex = upserted_sids["Codex"]
+                    for cid in (codex_parents if aux_changed else fresh_codex):
+                        pid = codex_parents.get(cid)
+                        if not pid or (cid not in fresh_codex and old_parents.get(cid) == pid):
                             continue
                         cur = con.execute(
                             """
@@ -2537,8 +2617,10 @@ class TelemetryStore:
                         t3_k = matched_t3_keys.get(pk)
                         if t3_k is not None:
                             raw_t3_title = t3_lower_map.get(t3_k, "")
-                            safe_t3_title = clean_title(raw_t3_title, fallback="") if raw_t3_title else ""
-                            if safe_t3_title and (not s_title or "会话 " in s_title) and s_title != safe_t3_title:
+                            if not raw_t3_title or (s_title and "会话 " not in s_title):
+                                continue
+                            safe_t3_title = _clean_cached_title(raw_t3_title)
+                            if safe_t3_title and s_title != safe_t3_title:
                                 _ensure_write_tx()
                                 cur_t = con.execute(
                                     """
@@ -2553,7 +2635,8 @@ class TelemetryStore:
                                 if cur_t.rowcount:
                                     meta_updated += cur_t.rowcount
                                     changed_platforms.add(s_pf)
-                                    meta_global_changed = True
+                                    title_updated_pfs.add(s_pf)
+                                    title_clients.add("t3")
                                     if s_fp:
                                         attr_mutated_files.add(s_fp)
 
@@ -2689,6 +2772,9 @@ class TelemetryStore:
 
                 did_write = bool(removed or parsed_count or meta_updated or meta_persisted)
                 if did_write:
+                    with self._mem_cache_lock:
+                        self._inproc_write_inflight = True
+                        self._inproc_write_done.clear()
                     con.commit()
                     if semantic_mutated:
                         self._bump_inproc_db_write_seq()
@@ -2794,10 +2880,17 @@ class TelemetryStore:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
                 with self._mem_cache_lock:
+                    if external_db_gen_advanced or db_file_replaced or self.db_epoch != title_epoch:
+                        self._reset_title_maps()
+                    elif compare_titles:
+                        self._last_synced_agy_titles = agy_raw
+                        self._last_synced_codex_titles = codex_titles
+                        self._last_synced_codex_parents = codex_parents
                     if cur_db_fid is not None:
                         self._db_file_id = cur_db_fid
                     if db_file_replaced or external_db_gen_advanced:
                         self.db_epoch += 1
+                        self.clear_window_parts()
                     if removed or changed_platforms or meta_updated or external_db_gen_advanced or db_file_replaced:
                         self.revision += 1
                         cur_rev = self.revision
@@ -2819,7 +2912,7 @@ class TelemetryStore:
                             or removed
                             or bridge_pruned > 0
                             or t3_calls_mutated
-                            or meta_updated
+                            or parent_edges_mutated
                             or meta_global_changed
                             or not was_synced
                         )
@@ -2829,7 +2922,14 @@ class TelemetryStore:
                             self.client_revisions["native"] = cur_rev
                             self.client_revisions["t3"] = cur_rev
                         else:
-                            self.client_revisions["all"] = cur_rev
+                            if title_updated_pfs:
+                                self.client_revisions["all"] = cur_rev
+                                for client in title_clients:
+                                    self.client_revisions[client] = cur_rev
+                            for cpf in title_updated_pfs:
+                                for c_name in ("all", "native", "t3"):
+                                    self.platform_client_revisions[(cpf, c_name)] = cur_rev
+                                    self._pf_dim_floor[(cpf, c_name)] = cur_rev
                             # Track exact mutated (platform, model_display, client) dimensions
                             if changed_dims:
                                 for d_pf, d_mod, d_cli in changed_dims:
@@ -2843,7 +2943,7 @@ class TelemetryStore:
                                             self.model_client_revisions[(d_pf, d_mod, c_name)] = cur_rev
                             else:
                                 # Fallback conservative bump for any changed platform without recorded call diffs
-                                for cpf in changed_platforms:
+                                for cpf in activity_changed_pfs:
                                     for c_name in ("all", "native", "t3"):
                                         self.client_revisions[c_name] = cur_rev
                                         self.platform_client_revisions[(cpf, c_name)] = cur_rev
@@ -2855,11 +2955,11 @@ class TelemetryStore:
                             self._annual_activity_cache.clear()
                             self._annual_pf_sql_cache.clear()
                             self._codex_sids_cache = None
-                        else:
+                        elif activity_changed_pfs:
                             # Platform-scoped & client-scoped invalidation: preserve untouched platforms/clients!
-                            for ak in [k for k in self._annual_pf_sql_cache if k[0] in changed_platforms]:
+                            for ak in [k for k in self._annual_pf_sql_cache if k[0] in activity_changed_pfs]:
                                 self._annual_pf_sql_cache.pop(ak, None)
-                            if "Codex" in changed_platforms:
+                            if "Codex" in activity_changed_pfs:
                                 self._codex_sids_cache = None
                             touched_clients = {"all"}
                             if changed_dims:
@@ -2895,7 +2995,15 @@ class TelemetryStore:
                     if meta_global_changed or external_db_gen_advanced:
                         self.meta_revision += 1
                         self._source_summary_cache = None
-                    if aux_changed or t3_calls_mutated or meta_updated or external_db_gen_advanced:
+                    self._skydive_sig = skydive_sig
+                    self._cursor_quota_sig = cursor_quota_sig
+                    # Directly displayed quota metadata has no SQLite row to update.
+                    if cursor_quota_changed:
+                        meta_updated += 1
+                    if (
+                        skydive_aux_changed or t3_calls_mutated or meta_updated > 0
+                        or external_db_gen_advanced or db_file_replaced
+                    ):
                         self.aux_revision += 1
                     if not was_synced:
                         self._annual_activity_cache.clear()
@@ -2919,6 +3027,8 @@ class TelemetryStore:
                             self._turns_ver_cache.pop(tk, None)
                     self._turns_ver_sig = (int(new_db_gen), self._last_db_sig)
                     self._last_db_gen = new_db_gen
+                    self._inproc_write_inflight = False
+                    self._inproc_write_done.set()
                     self._has_synced_once = True
                     self.last_scan_ms = round(elapsed_ms, 1)
                     self.last_scan_ts = time.time()
@@ -2929,11 +3039,16 @@ class TelemetryStore:
                             con.rollback()
                     except Exception:
                         pass
+                self._reset_title_maps()
                 self._existing_files = None
                 self._last_db_sig = None
                 self._tail_parse_cache.clear()
                 raise
             finally:
+                with self._mem_cache_lock:
+                    if self._inproc_write_inflight:
+                        self._inproc_write_inflight = False
+                        self._inproc_write_done.set()
                 if con is not None:
                     con.close()
 
@@ -3475,14 +3590,29 @@ class TelemetryStore:
         with self._mem_cache_lock:
             return (self.revision, self.meta_revision, int(self._last_db_gen))
 
+    def wait_for_inproc_write(self, timeout: float = 0.3) -> bool:
+        with self._mem_cache_lock:
+            if not self._inproc_write_inflight:
+                return False
+        self._inproc_write_done.wait(timeout)
+        return True
+
     def reconcile_external_db_gen(self, observed_db_gen: int) -> bool:
         """Advance in-memory `db_gen` and clear stale caches when another process updated SQLite."""
         obs = int(observed_db_gen)
         with self._mem_cache_lock:
+            if self._inproc_write_inflight:
+                return False
             if obs > int(self._last_db_gen):
+                self._reset_title_maps()
+                for pid in self.platform_revisions.keys() | {h["id"] for h in HARNESS_REGISTRY}:
+                    self.platform_revisions[pid] = self.platform_revisions.get(pid, 0) + 1
+                self.meta_revision += 1
+                self.aux_revision += 1
                 self._last_db_gen = obs
                 self.revision += 1
                 self.db_epoch += 1
+                self.clear_window_parts()
                 self._archive_hist_epoch += 1
                 self._archive_hist_cache = None
                 self._dim_rev_floor = self.revision
@@ -3566,9 +3696,32 @@ class TelemetryStore:
 
     set_cached_annual_activity = put_cached_annual_activity
 
+    def clear_window_parts(self) -> None:
+        with self._mem_cache_lock:
+            self._window_parts.clear()
+            self._window_part_bytes = 0
+
+    def get_window_part(self, key: tuple[Any, ...]) -> Any:
+        with self._mem_cache_lock:
+            entry = self._window_parts.get(key)
+            if entry is not None:
+                self._window_parts.move_to_end(key)
+                return entry[0]
+            return None
+
+    def put_window_part(self, key: tuple[Any, ...], part: Any, size: int) -> None:
+        with self._mem_cache_lock:
+            if key in self._window_parts or size > 24 * 1024 * 1024:
+                return
+            self._window_parts[key] = (part, size)
+            self._window_part_bytes += size
+            while len(self._window_parts) > 48 or self._window_part_bytes > 24 * 1024 * 1024:
+                _, (_, cost) = self._window_parts.popitem(last=False)
+                self._window_part_bytes -= cost
+
     def get_cached_annual_pf_sql(
         self,
-        key: tuple[str, str, str, int],
+        key: tuple[str, str, str, int, int],
     ) -> dict[tuple[int, int, int], int] | None:
         with self._mem_cache_lock:
             hit = self._annual_pf_sql_cache.get(key)
@@ -3579,7 +3732,7 @@ class TelemetryStore:
 
     def put_cached_annual_pf_sql(
         self,
-        key: tuple[str, str, str, int],
+        key: tuple[str, str, str, int, int],
         value: dict[tuple[int, int, int], int],
     ) -> None:
         with self._mem_cache_lock:

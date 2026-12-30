@@ -6061,13 +6061,24 @@ function _getRngLabel(rng) {
     : L('近 30 天','Last 30 Days');
 }
 
+let _rangeLoadingTimer = null;
 function _setRangeLoadingUI(loading, rngLabel = '') {
-  const appEl = document.getElementById('app');
-  if (appEl) appEl.classList.toggle('is-range-loading', Boolean(loading));
-  const scopeEl = document.getElementById('scope-label');
-  if (loading && scopeEl) {
-    scopeEl.innerHTML = `<span class="rng-spin" aria-hidden="true"></span>${escHtml(L(`正在加载「${rngLabel}」数据…`, `Loading "${rngLabel}"…`))}`;
+  clearTimeout(_rangeLoadingTimer);
+  _rangeLoadingTimer = null;
+  if (!loading) {
+    document.getElementById('app')?.classList.remove('is-range-loading');
+    if (document.getElementById('scope-label')?.querySelector('.rng-spin')) _renderScopeLabelText();
+    return;
   }
+  _rangeLoadingTimer = setTimeout(() => {
+    _rangeLoadingTimer = null;
+    const appEl = document.getElementById('app');
+    if (appEl) appEl.classList.toggle('is-range-loading', Boolean(loading));
+    const scopeEl = document.getElementById('scope-label');
+    if (loading && scopeEl) {
+      scopeEl.innerHTML = `<span class="rng-spin" aria-hidden="true"></span>${escHtml(L(`正在加载「${rngLabel}」数据…`, `Loading "${rngLabel}"…`))}`;
+    }
+  }, 120);
 }
 
 function _normRev(v) {
@@ -6467,6 +6478,7 @@ function _validateReturnedScope(data, req) {
 }
 
 function _putSnapMemCache(scopeKey, data, etag = null, metaFallback = null) {
+  if (data?.sessionPage?.paged && data.sessionPage.page !== 1) return;
   const rng = scopeKey.split('|')[0] || ST.rng;
   const prev = _snapMemCache.get(scopeKey);
   if (prev) {
@@ -6543,6 +6555,7 @@ function _flushBootSnapPersist() {
 }
 
 function _scheduleBootSnapPersist(rng, data) {
+  if (data?.sessionPage?.paged && data.sessionPage.page !== 1) return;
   _bootSnapPending = { rng, data };
   if (_bootSnapTimer) clearTimeout(_bootSnapTimer);
   _bootSnapTimer = setTimeout(() => {
@@ -6555,7 +6568,20 @@ function _scheduleBootSnapPersist(rng, data) {
   }, 600);
 }
 
-function _isSnapEntryFresh(entry, rng) {
+function _localPageParams(params, pageOverride = null) {
+  if (ST.isCloud || ST.serverMode === 'demo' || (ST.serverMode !== 'live' && document.documentElement?.dataset?.localLive !== '1')) return;
+  params.set('sess_page', String(Math.max(1, Number(pageOverride ?? ST.sessPage) || 1)));
+  params.set('sess_page_size', String(ST.sessPageSize));
+  params.set('fold_batch', ST.foldBatchOneTurn ? '1' : '0');
+}
+
+function _pageSettingsMatch(entry, expectedPage = ST.sessPage) {
+  const info = entry?.data?.sessionPage;
+  return !info?.paged || (info.page === expectedPage && info.foldBatch === ST.foldBatchOneTurn && info.pageSize === ST.sessPageSize);
+}
+
+function _isSnapEntryFresh(entry, rng, expectedPage = rng === ST.rng ? ST.sessPage : 1) {
+  if (!_pageSettingsMatch(entry, expectedPage)) return false;
   if (!entry || !entry.data) return false;
   if (ST.serverMode === 'demo') return true;
   const targetRev = _targetRev();
@@ -6575,7 +6601,8 @@ function _isSnapEntryFresh(entry, rng) {
     && (Date.now() - entry.savedAt) < ttlMs;
 }
 
-function _isSnapEntrySwrEligible(entry, rng = ST.rng) {
+function _isSnapEntrySwrEligible(entry, rng = ST.rng, expectedPage = rng === ST.rng ? ST.sessPage : 1) {
+  if (!_pageSettingsMatch(entry, expectedPage)) return false;
   if (!entry || !entry.data) return false;
   if (ST.isCloud || ST.serverMode !== 'live') return false;
   const swrMs = (rng === '1h' || rng === 'today') ? 300000 : 900000;
@@ -6603,16 +6630,16 @@ function _prefetchLocalRangeSlice(rng, pf, client, mod, modPf, gen) {
   }
   const scopeKey = `${rng}|${pf}|${client}|${mod || ''}|${modPf || ''}`;
   const existing = _snapMemCache.get(scopeKey);
-  if (existing && _isSnapEntryFresh(existing, rng)) return Promise.resolve(true);
+  if (existing && _isSnapEntryFresh(existing, rng, 1)) return Promise.resolve(true);
   if (_rngPrefetchActiveKey === scopeKey && _rngPrefetchActivePromise) return _rngPrefetchActivePromise;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   _rngPrefetchCtrl = ctrl;
   _rngPrefetchActiveKey = scopeKey;
   const params = new URLSearchParams({ rng, pf, client, mod: mod || '', mod_pf: modPf || '' });
-  const headers = {};
-  if (existing?.etag) headers['If-None-Match'] = existing.etag;
-  const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
-  if (Object.keys(headers).length) fetchOpts.headers = headers;
+  _localPageParams(params, 1);
+  const headers = { 'X-Confluo-Prefetch': '1' };
+  if (existing?.etag && _pageSettingsMatch(existing, 1)) headers['If-None-Match'] = existing.etag;
+  const fetchOpts = { cache: 'no-cache', redirect: 'manual', headers };
   if (ctrl) fetchOpts.signal = ctrl.signal;
   const p = (async () => {
     try {
@@ -6656,10 +6683,11 @@ function scheduleLocalRangePrefetch(delayMs = 550) {
   if (ST.isCloud || ST.serverMode !== 'live' || !ST.serverConnected || window.location.protocol === 'file:') return;
   if (navigator.connection && navigator.connection.saveData) return;
   const pf = ST.pf, client = ST.client, mod = ST.mod, modPf = ST.modPf;
-  const order = ['today', '1d', '1h', '7d', '14d', '30d'].filter(r => r !== ST.rng);
+  if (pf !== 'all' || mod) return;
+  const order = ['today', '1d', '1h', '7d', '14d'].filter(r => r !== ST.rng);
   const targets = order.filter(r => {
     const e = _snapMemCache.get(`${r}|${pf}|${client}|${mod || ''}|${modPf || ''}`);
-    return !(e && _isSnapEntryFresh(e, r));
+    return !(e && _isSnapEntryFresh(e, r, 1));
   });
   if (!targets.length) return;
   _abortLocalRangePrefetch();
@@ -7002,7 +7030,7 @@ function _applySnapshotData(rawData, opts = {}) {
   }
 
   _setRangeLoadingUI(false);
-  render();
+  render({ skipThemeChrome: !!opts.skipThemeChrome });
 
   if (!opts._isSwr && ST.serverMode === 'live') {
     _reconcileFullTurnsCache(data, true);
@@ -7172,7 +7200,7 @@ function _handleScopeUnavailable(scopeKey, isBg = false) {
 async function fetchSnapshot(opts = {}) {
   if (window.location.protocol === 'file:') return { ok: false, applied: false };
   const isBg = Boolean(opts.background);
-  if (isBg && _snapInFlightKind === 'user') {
+  if (isBg && (_snapInFlightKind === 'user' || ST.pendingSessionPage)) {
     return { ok: true, applied: false, skipped: true };
   }
   const reqScope = { rng: ST.rng, pf: ST.pf, client: ST.client, mod: ST.mod, modPf: ST.modPf };
@@ -7275,8 +7303,9 @@ async function fetchSnapshot(opts = {}) {
     mod: ST.mod || '',
     mod_pf: ST.modPf || ''
   });
+  _localPageParams(params, ST.sessPage);
   const fetchHeaders = {};
-  if (!opts.noEtag && !ST.isCloud && existingEntry?.etag) {
+  if (!opts.noEtag && !ST.isCloud && existingEntry?.etag && _pageSettingsMatch(existingEntry)) {
     fetchHeaders['If-None-Match'] = existingEntry.etag;
   }
   const fetchOpts = { cache: 'no-cache', redirect: 'manual' };
@@ -7401,6 +7430,8 @@ async function fetchSnapshot(opts = {}) {
     const etagMismatch = Boolean(respEtag && existingEntry?.etag && respEtag !== existingEntry.etag);
     const isSameAsRendered = Boolean(
       !etagMismatch &&
+      ST.snap?.sessionPage?.page === data?.sessionPage?.page &&
+      ST.snap?.sessionPage?.foldBatch === data?.sessionPage?.foldBatch &&
       !ST.isCloud &&
       ST.serverMode === 'live' &&
       !opts.patchQuotas &&
@@ -7414,6 +7445,7 @@ async function fetchSnapshot(opts = {}) {
     _putSnapMemCache(scopeKey, data, respEtag);
     if (isSameAsRendered) {
       ST.snap = data;
+      if (_SESS_RENDER_CTX) _SESS_RENDER_CTX.snap = data;
       ST.connectionError = false;
       ST.authExpired = false;
       if (nextRev !== null) {
@@ -7551,7 +7583,7 @@ function _isFullTurnsFresh(sessObj, cached) {
 
 function _reconcileFullTurnsCache(snap, triggerExpandedFetch = true) {
   if (!snap || !Array.isArray(snap.sessions) || ST.serverMode !== 'live') return;
-  for (const s of snap.sessions) {
+  for (const s of snap.sessions.flatMap(row => row.isBatchGroup ? row.members : [row])) {
     const exp = _sessTurnsExpect(s, false);
     const cached = ST.fullTurnsCache[s.id];
     const isStale = !_isFullTurnsFresh(s, cached);
@@ -11520,9 +11552,11 @@ function render(opts = {}) {
   }
 
   // ROW 4: MODEL TABLE (REAL PER-RANGE METRICS, REGRESSION TTFT/OTPS ESTIMATES, P50/P95 & 4-PART TOKENS)
-  const modelsChanged = baseKey !== _lastModelsKey;
+  const snapVer = snap.sessionPage?.paged ? [snap.sessionPage.rev, snap.sessionPage.dbGen, snap.sessionPage.slot].join(':') : _renderSnapSeq;
+  const modelDataKey = [snapVer, ST.rng, ST.pf, ST.client, ST.theme, ST.lang, installedSig].join('|');
+  const modelsChanged = modelDataKey !== _lastModelsKey;
   if (modelsChanged) {
-    _lastModelsKey = baseKey;
+    _lastModelsKey = modelDataKey;
     const regressionTip = encodeURIComponent(L(
       '<strong>为什么是 N/A？</strong><div>本机日志未记录原生首字延迟与解码时间戳，且当前样本量不足（&lt;20）或输出长度跨度较窄，回归模型无法稳定拆分固定延迟与解码斜率，因此如实标 N/A。</div>',
       '<strong>Why N/A?</strong><div>Local logs lack native TTFT/decode timestamps and the current sample count (&lt;20) or output spread is too narrow for reliable regression, so N/A is shown honestly.</div>'
@@ -11583,9 +11617,7 @@ function render(opts = {}) {
         : `<span class="font-semibold" style="color:${tx}">${m.raw.toFixed(1)}</span>`;
       const isModSel = !!(selMod && selMod.id === m.id && selMod.pf === m.pf);
       const isModDim = !!(selMod && !isModSel);
-      const selBadge = isModSel
-        ? `<span class="ml-1.5 inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold align-middle" style="background:color-mix(in srgb,${col} 22%,transparent);color:${tx};border:1px solid color-mix(in srgb,${col} 40%,transparent)">${L('已选 ×','Selected ×')}</span>`
-        : '';
+      const selBadge = `<span data-sel-badge class="${isModSel ? '' : 'hidden'} ml-1.5 inline-flex items-center px-1.5 py-0 rounded text-[10px] font-semibold align-middle" style="background:color-mix(in srgb,${col} 22%,transparent);color:${tx};border:1px solid color-mix(in srgb,${col} 40%,transparent)">${L('已选 ×','Selected ×')}</span>`;
       const mErrTipHtml = buildErrBreakTipHtml(
         m.errBreak,
         `${m.id} · ${L('错误/重试分布', 'Error / Retry Breakdown')} (${m.waste.toFixed(1)}%)`
@@ -11607,6 +11639,8 @@ function render(opts = {}) {
         </tr>`;
     }).join('') || `<tr><td colspan="9" class="py-4 text-center l5">${L('当前时间窗口内暂无模型调用记录','No model calls in current range')}</td></tr>`;
   }
+
+  _syncModelSelection();
 
   // ROW 5: ALL 4 DIAGNOSTIC MODULES
   const diag = snap.diagnostics;
@@ -11917,6 +11951,93 @@ function render(opts = {}) {
   });
 }
 
+let _sessPageSeq = 0;
+async function _fetchSessionPage(page, batchKey = null, batchPage = 1, fold = ST.foldBatchOneTurn) {
+  let snap = ST.snap;
+  const info = snap?.sessionPage;
+  if (!info?.paged || ST.isCloud || ST.serverMode !== 'live') return;
+  const scope = _currentScopeKey();
+  // While another scope is loading, the still-visible pager belongs to the old snapshot.
+  if (snap.meta && [snap.meta.rng, snap.meta.pf, snap.meta.client, snap.meta.mod || '', snap.meta.modPf || ''].join('|') !== scope) return;
+  const seq = ++_sessPageSeq;
+  if (_snapInFlightKind === 'bg' || ST.pendingSessionPage) _abortInFlightSnapshot();
+  ST.pendingSessionPage = seq;
+  const params = new URLSearchParams({
+    rng: ST.rng, pf: ST.pf, client: ST.client, mod: ST.mod || '', mod_pf: ST.modPf || '',
+    page, page_size: ST.sessPageSize, fold_batch: fold ? '1' : '0',
+    rev: info.rev, db_gen: info.dbGen, aux_rev: info.auxRev, slot: info.slot
+  });
+  if (batchKey) {
+    params.set('batch_key', batchKey);
+    params.set('batch_page', String(batchPage));
+    params.set('batch_page_size', '10');
+  }
+  const current = () => seq === _sessPageSeq && scope === _currentScopeKey();
+  const requestPage = async () => {
+    const resp = await fetch(`/api/sessions?${params}`, { cache: 'no-cache', redirect: 'manual' });
+    if (!resp.ok) throw new Error(String(resp.status));
+    return resp.json();
+  };
+  try {
+    let result = await requestPage();
+    if (!current() || snap !== ST.snap) return;
+    if (result.stale) {
+      if (!batchKey) {
+        ST.sessPage = page;
+        ST.foldBatchOneTurn = fold;
+      }
+      // Bypass both the page-one memory cache and conditional requests on generation drift.
+      const refreshed = await fetchSnapshot({
+        background: false, bypassCache: true, noEtag: true, skipThemeChrome: true, skipLocalPrefetch: true
+      });
+      if (!current()) return;
+      if (!refreshed?.applied) {
+        ST.sessPage = info.page;
+        ST.foldBatchOneTurn = info.foldBatch;
+        return;
+      }
+      if (!batchKey) return;
+      snap = ST.snap;
+      const next = snap?.sessionPage;
+      if (!next?.paged || !snap.sessions.some(s => s.batchKey === batchKey)) return;
+      params.set('rev', next.rev);
+      params.set('db_gen', next.dbGen);
+      params.set('aux_rev', next.auxRev);
+      params.set('slot', next.slot);
+      result = await requestPage();
+      if (!current() || snap !== ST.snap) return;
+      if (result.stale) {
+        // One bounded latest-generation read if another write won the retry.
+        for (const key of ['rev', 'db_gen', 'aux_rev', 'slot']) params.delete(key);
+        result = await requestPage();
+        if (!current() || snap !== ST.snap) return;
+      }
+    }
+    if (!result.ok) throw new Error('session page');
+    // Keep the snapshot memory cache and its page-one ETag untouched.
+    if (batchKey) {
+      const sessions = snap.sessions.map(s => s.batchKey === batchKey
+        ? { ...s, members: result.members, membersPage: result.membersPage,
+            membersTotal: result.membersTotal, membersPageSize: result.membersPageSize } : s);
+      ST.snap = { ...snap, sessions };
+    } else {
+      ST.snap = { ...snap, sessions: result.sessions, sessionPage: result.sessionPage };
+      ST.foldBatchOneTurn = result.sessionPage.foldBatch;
+      ST.sessPage = result.sessionPage.page;
+    }
+    if (_SESS_RENDER_CTX) _SESS_RENDER_CTX.snap = ST.snap;
+    _reconcileFullTurnsCache(ST.snap, true);
+    renderSessionsOnly();
+  } catch (_) {
+    if (current() && snap === ST.snap) {
+      ST.pendingSessionPage = 0;
+      await autoSyncLocalLogs(0);
+    }
+  } finally {
+    if (ST.pendingSessionPage === seq) ST.pendingSessionPage = 0;
+  }
+}
+
 function renderSessionsOnly() {
   if (!_SESS_RENDER_CTX) {
     render();
@@ -11980,8 +12101,9 @@ function renderSessionsSection(sctx, opts = {}) {
     const cost = +turns.reduce((a,tr)=>a+tr.cpt, 0).toFixed(2);
     return { totStr:fmtK(totK), outStr:`${(out/1000).toFixed(1)}k`, cache, avgTtft, e2eTps, visTps, rawTps, durStr:fmtSec(durSec), idleStr:fmtSec(idleSec), wallStr:fmtSec(durSec+idleSec), cost };
   };
-  const visSess = (snap.sessions || []).filter(s => ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod || ((!selMod.pf || s.pf === selMod.pf) && (s.model===selMod.id||(Array.isArray(s.models)&&s.models.includes(selMod.id))||(s.children||[]).some(c=>c.model===selMod.id)))));
-  const totalMain = visSess.length;
+  const pageInfo = !ST.isCloud && ST.serverMode === 'live' && snap.sessionPage?.paged ? snap.sessionPage : null;
+  const visSess = pageInfo ? snap.sessions : (snap.sessions || []).filter(s => ST.installed[s.pf] && !(s.client==='t3' && !ST.installed.T3) && (ST.pf==='all'||s.pf===ST.pf) && (ST.client==='all'||s.client===ST.client) && (!selMod || ((!selMod.pf || s.pf === selMod.pf) && (s.model===selMod.id||(Array.isArray(s.models)&&s.models.includes(selMod.id))||(s.children||[]).some(c=>c.model===selMod.id)))));
+  const totalMain = pageInfo?.totalMain ?? visSess.length;
   // Detect repetitive 1-turn automated batch sessions (e.g. evolutionary / CI scripts: >=5 identical-prefix 1-turn sessions)
   const batchKeyOf = s => {
     if (s.isSkydive || (s.children && s.children.length)) return null;
@@ -11993,7 +12115,7 @@ function renderSessionsSection(sctx, opts = {}) {
     return `${s.pf}|${s.client || 'native'}|${normTitle}`;
   };
   const batchBuckets = new Map();
-  for (const s of visSess) {
+  for (const s of (pageInfo ? [] : visSess)) {
     const bk = batchKeyOf(s);
     if (!bk) continue;
     let arr = batchBuckets.get(bk);
@@ -12001,7 +12123,7 @@ function renderSessionsSection(sctx, opts = {}) {
     arr.push(s);
   }
   const qualifiedBatchKeys = new Set();
-  let totalBatchCollapsedSess = 0;
+  let totalBatchCollapsedSess = pageInfo?.totalBatchCollapsed ?? 0;
   for (const [bk, arr] of batchBuckets.entries()) {
     if (arr.length >= 5) {
       qualifiedBatchKeys.add(bk);
@@ -12021,6 +12143,7 @@ function renderSessionsSection(sctx, opts = {}) {
         `<strong>Batch 1-Turn Session Folding</strong><div>Detected ${totalBatchCollapsedSess} repeated 1-turn template sessions (e.g. automated scripts). Folding groups them cleanly without dropping any data; click a group row to expand.</div>`
       ));
       batchToggleBtn.onclick = () => {
+        if (pageInfo) return _fetchSessionPage(1, null, 1, !ST.foldBatchOneTurn);
         ST.foldBatchOneTurn = !ST.foldBatchOneTurn;
         ST.sessPage = 1;
         renderSessionsOnly();
@@ -12075,14 +12198,16 @@ function renderSessionsSection(sctx, opts = {}) {
     }
   }
 
-  const totalDisplayRows = displayItems.length;
-  const totalPages = Math.max(1, Math.ceil(totalDisplayRows / ST.sessPageSize));
+  const totalDisplayRows = pageInfo?.totalDisplay ?? displayItems.length;
+  if (pageInfo) ST.sessPage = pageInfo.page;
+  const totalPages = pageInfo?.totalPages ?? Math.max(1, Math.ceil(totalDisplayRows / ST.sessPageSize));
   if (ST.sessPage > totalPages) ST.sessPage = totalPages;
   if (ST.sessPage < 1) ST.sessPage = 1;
-  const pageStart = (ST.sessPage - 1) * ST.sessPageSize;
-  const pageSess = displayItems.slice(pageStart, pageStart + ST.sessPageSize);
-  const totalChildInScope = visSess.reduce((acc, s) => acc + ((s.children || []).length), 0);
-  const totalSkydiveInScope = visSess.filter(s => s.isSkydive).length;
+  const pageSize = pageInfo?.pageSize ?? ST.sessPageSize;
+  const pageStart = (ST.sessPage - 1) * pageSize;
+  const pageSess = pageInfo ? displayItems : displayItems.slice(pageStart, pageStart + pageSize);
+  const totalChildInScope = pageInfo?.totalChild ?? visSess.reduce((acc, s) => acc + ((s.children || []).length), 0);
+  const totalSkydiveInScope = pageInfo?.totalSkydive ?? visSess.filter(s => s.isSkydive).length;
 
   const sessCntEl = document.getElementById('sess-count');
   if (sessCntEl) {
@@ -12121,10 +12246,10 @@ function renderSessionsSection(sctx, opts = {}) {
     if (s.isBatchGroup) {
       const bKeyEsc = escHtml(s.batchKey);
       const bOpen = ST.openBatchGroups.has(s.batchKey);
-      const bPageSize = 10;
-      const bTotalPages = Math.max(1, Math.ceil(s.members.length / bPageSize));
-      const bCurPage = Math.max(1, Math.min(bTotalPages, Number(ST.batchGroupPage[s.batchKey] || 1)));
-      const bSlice = bOpen ? s.members.slice((bCurPage - 1) * bPageSize, bCurPage * bPageSize) : [];
+      const bPageSize = s.membersPageSize || 10;
+      const bTotalPages = Math.max(1, Math.ceil((s.membersTotal ?? s.members.length) / bPageSize));
+      const bCurPage = s.membersPage ?? Math.max(1, Math.min(bTotalPages, Number(ST.batchGroupPage[s.batchKey] || 1)));
+      const bSlice = !bOpen ? [] : pageInfo ? s.members : s.members.slice((bCurPage - 1) * bPageSize, bCurPage * bPageSize);
       const bSpan = (s.startedAt && s.lastActiveAt && s.startedAt !== s.lastActiveAt) ? `${s.startedAt} – ${s.lastActiveAt}` : (s.lastActiveAt || '');
       const bInnerHtml = bOpen ? `
         <div class="px-3 pb-2.5 pt-1.5 space-y-1" style="border-top:1px dashed var(--edge);">
@@ -12891,8 +13016,8 @@ function renderSessionsSection(sctx, opts = {}) {
         else if (pageNums[pageNums.length - 1] !== '…') pageNums.push('…');
       }
       const pagerCountTxt = (totalDisplayRows !== totalMain)
-        ? L(`显示第 ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + ST.sessPageSize)} 项 / 共 ${totalDisplayRows} 项（已折叠 ${totalMain} 条会话）`, `Showing ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + ST.sessPageSize)} of ${totalDisplayRows} items (${totalMain} total sessions)`)
-        : L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + ST.sessPageSize)} of ${totalMain} sessions (most recent first)`);
+        ? L(`显示第 ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + pageSize)} 项 / 共 ${totalDisplayRows} 项（已折叠 ${totalMain} 条会话）`, `Showing ${pageStart + 1}–${Math.min(totalDisplayRows, pageStart + pageSize)} of ${totalDisplayRows} items (${totalMain} total sessions)`)
+        : L(`显示第 ${pageStart + 1}–${Math.min(totalMain, pageStart + pageSize)} 条 / 共 ${totalMain} 条主会话（按最近活跃排序）`, `Showing ${pageStart + 1}–${Math.min(totalMain, pageStart + pageSize)} of ${totalMain} sessions (most recent first)`);
       pagerEl.innerHTML = `
         <span class="p-lbl shrink-0">${pagerCountTxt}</span>
         <div id="sess-foot-slot" class="art-mid-slot mid-lg"></div>
@@ -12961,6 +13086,7 @@ function wireSessionsSection(sessDispMap, sessGapMap) {
   });
   sessBox.querySelectorAll('[data-bpage-key]').forEach(el => el.onclick = e => {
     e.stopPropagation();
+    if (!ST.isCloud && ST.serverMode === 'live' && ST.snap?.sessionPage?.paged) return _fetchSessionPage(ST.sessPage, el.dataset.bpageKey, Number(el.dataset.page));
     ST.batchGroupPage[el.dataset.bpageKey] = Math.max(1, Number(el.dataset.page) || 1);
     renderSessionsOnly();
   });
@@ -13014,6 +13140,7 @@ function wireSessionsSection(sessDispMap, sessGapMap) {
   });
   if (sessPager) {
     sessPager.querySelectorAll('[data-spage]').forEach(el => el.onclick = () => {
+      if (!ST.isCloud && ST.serverMode === 'live' && ST.snap?.sessionPage?.paged) return _fetchSessionPage(Number(el.dataset.spage));
       ST.sessPage = Math.max(1, Number(el.dataset.spage) || 1);
       renderSessionsOnly();
     });
@@ -13169,7 +13296,33 @@ function bindMouseHoverTip(el, onEnter, onLeave) {
   if (el._qTipLeave) el.addEventListener('pointerleave', el._qTipLeave);
 }
 
+function _syncModelSelection() {
+  const theme = THEMES[ST.theme];
+  document.querySelectorAll('#mod-tbody tr[data-mod]').forEach(row => {
+    const owner = row.dataset.modPf;
+    const selected = !!ST.mod && row.dataset.mod === ST.mod && (!ST.modPf || ST.modPf === owner);
+    row.classList.toggle('sel', selected);
+    row.classList.toggle('dim', !!ST.mod && !selected);
+    row.setAttribute('aria-pressed', String(selected));
+    if (selected) row.style.setProperty('--sel-col', theme[H_MAP[owner]?.colKey || 'c']);
+    else row.style.removeProperty('--sel-col');
+    const badge = row.querySelector('[data-sel-badge]');
+    badge?.classList.toggle('hidden', !selected);
+    badge?.classList.toggle('inline-flex', selected);
+  });
+}
+
 async function updateScopeAndRender(prevState = null) {
+  ++_sessPageSeq;
+  _syncModelSelection();
+  const owner = ST.modPf || ST.pf;
+  document.querySelectorAll('[data-pcard]').forEach(card => {
+    const pid = card.dataset.pcard;
+    const active = pid === owner;
+    card.setAttribute('aria-pressed', String(ST.pf === pid));
+    card.style.opacity = (owner !== 'all' && !active) ? '0.42' : '';
+    card.style.boxShadow = active ? `0 0 0 1.5px ${THEMES[ST.theme][H_MAP[pid]?.colKey || 'c']}` : '';
+  });
   if (ST.serverConnected) {
     _clearScopeNotice();
     // Immediate visual highlight on clicked scope pill so switches feel instant even on cold cache miss
@@ -13179,13 +13332,8 @@ async function updateScopeAndRender(prevState = null) {
     document.querySelectorAll('.cl-b').forEach(x => x.classList.toggle('active', x.dataset.cl === ST.client));
     const curEntry = _snapMemCache.get(_currentScopeKey());
     const isHit = Boolean(curEntry && (_isSnapEntryFresh(curEntry, ST.rng) || _isSnapEntrySwrEligible(curEntry, ST.rng)));
-    const activeRngEl = document.querySelector(`.rng-b[data-rng="${ST.rng}"]`);
-    if (!isHit) {
-      if (activeRngEl) activeRngEl.style.opacity = '0.68';
-      _setRangeLoadingUI(true, _getRngLabel(ST.rng));
-    }
-    const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo' });
-    if (activeRngEl && (!res.aborted || ST.rng !== targetRng)) activeRngEl.style.opacity = '';
+    _setRangeLoadingUI(!isHit, _getRngLabel(ST.rng));
+    const res = await fetchSnapshot({ keepDemoInstalled: ST.serverMode === 'demo', skipThemeChrome: true });
     if (!res.aborted || ST.rng !== targetRng) {
       if (ST.rng === targetRng) _setRangeLoadingUI(false);
     }
@@ -13768,7 +13916,7 @@ document.querySelectorAll('.rng-b').forEach(b => {
     if (!r || r === ST.rng) return;
     const key = `${r}|${ST.pf}|${ST.client}|${ST.mod || ''}|${ST.modPf || ''}`;
     const existing = _snapMemCache.get(key);
-    if (existing && _isSnapEntryFresh(existing, r)) return;
+    if (existing && _isSnapEntryFresh(existing, r, 1)) return;
     if (_rngHoverTimer) clearTimeout(_rngHoverTimer);
     _rngHoverTimer = setTimeout(() => {
       _rngHoverTimer = null;

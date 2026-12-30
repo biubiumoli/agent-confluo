@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import errno
 import gzip
 import hashlib
@@ -135,10 +136,16 @@ def _accepts_gzip(accept_encoding: str) -> bool:
     return False
 
 
-def _pack_snapshot_entry(raw_bytes: bytes) -> tuple[bytes, bytes, str]:
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=5, mtime=0)
+def _page_int(qs: dict[str, list[str]], name: str, default: int, cap: int = 2**31 - 1) -> int:
+    try:
+        return max(1, min(cap, int(qs.get(name, [str(default)])[0])))
+    except ValueError:
+        return default
+
+
+def _pack_snapshot_entry(raw_bytes: bytes) -> tuple[bytes, bytes | None, str]:
     etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
-    return raw_bytes, gz_bytes, etag
+    return raw_bytes, None, etag
 
 
 def _pack_cached_json_entry(raw_bytes: bytes) -> tuple[bytes, bytes | None, str]:
@@ -147,7 +154,7 @@ def _pack_cached_json_entry(raw_bytes: bytes) -> tuple[bytes, bytes | None, str]
     return raw_bytes, gz_bytes, etag
 
 
-def _unpack_snapshot_entry(entry: Any) -> tuple[bytes, bytes, str]:
+def _unpack_snapshot_entry(entry: Any) -> tuple[bytes, bytes | None, str]:
     if isinstance(entry, tuple) and len(entry) == 3:
         return entry
     if isinstance(entry, (bytes, bytearray)):
@@ -169,6 +176,9 @@ def _invoke_build_live_snapshot(
     include_turns: bool,
     quota_rev: int,
     mod_fit_cache: dict[tuple[str, str], dict[str, Any] | None],
+    sessions_page: int | None = None,
+    sessions_page_size: int = 8,
+    fold_batch: bool = True,
 ) -> dict[str, Any]:
     """Call `build_live_snapshot`, forwarding `quota_rev`/`mod_fit_cache` when supported."""
     global _BUILD_SNAP_SIG_CACHE
@@ -195,6 +205,8 @@ def _invoke_build_live_snapshot(
         "mod_pf": mod_pf,
         "include_turns": include_turns,
     }
+    if sessions_page is not None:
+        kwargs.update(sessions_page=sessions_page, sessions_page_size=sessions_page_size, fold_batch=fold_batch)
     if has_qrev:
         kwargs["quota_rev"] = quota_rev
     if has_fit:
@@ -305,6 +317,7 @@ class ConfluoContext:
         self._html_lock = threading.Lock()
         self._themes_lock = threading.Lock()
         self._quota_rev: int = 0
+        self._snap_gzip_lock = threading.Lock()
         self._snap_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._inflight: dict[tuple[Any, ...], threading.Event] = {}
         self._turns_cache: OrderedDict[tuple[Any, ...], tuple[bytes, bytes | None, str]] = OrderedDict()
@@ -444,6 +457,8 @@ class ConfluoContext:
             return f"/assets/art/{fname}".encode("ascii")
 
         slim = _INLINE_ART_DATA_URI_RE.sub(_extract, raw)
+        if not self.demo and self.store is not None:
+            slim = slim.replace(b"<html ", b'<html data-local-live="1" ', 1)
         slim_gz = gzip.compress(slim, compresslevel=5, mtime=0)
         etag = f'"{hashlib.sha256(slim).hexdigest()[:16]}"'
         csp = _compute_html_csp(slim)
@@ -542,7 +557,7 @@ class ConfluoContext:
         """Protect current-revision primary local range slices from eviction by CloudSyncWorker."""
         return (
             isinstance(key, tuple)
-            and len(key) == 9
+            and len(key) in (9, 12)
             and key[0] == ("all", cur_rev, cur_meta_rev, cur_aux_rev)
             and key[1] == cur_qrev
             and key[3] in _PRIMARY_RANGES
@@ -567,7 +582,7 @@ class ConfluoContext:
                 if self._interactive_inflight == 0:
                     self._interactive_idle.set()
 
-    def yield_for_interactive(self, max_wait_sec: float = 0.35) -> None:
+    def yield_for_interactive(self, max_wait_sec: float = 2.0) -> None:
         """Pause background work briefly whenever a foreground HTTP request is in flight."""
         if not self._interactive_idle.is_set():
             self._interactive_idle.wait(timeout=max_wait_sec)
@@ -584,7 +599,7 @@ class ConfluoContext:
                 k
                 for k in self._snap_cache
                 if isinstance(k, tuple)
-                and len(k) == 9
+                and len(k) in (9, 12)
                 and isinstance(k[0], tuple)
                 and len(k[0]) == 4
                 and k[0] != cur_scope
@@ -661,7 +676,7 @@ class ConfluoContext:
                         if rng == "30d" and self._last_30d_warm_ts > 0.0 and (time.time() - self._last_30d_warm_ts) < 45.0:
                             continue
                         try:
-                            self.yield_for_interactive(max_wait_sec=0.5)
+                            self.yield_for_interactive(max_wait_sec=2.0)
                             self.get_snapshot_entry(
                                 rng=rng,
                                 pf="all",
@@ -669,6 +684,7 @@ class ConfluoContext:
                                 mod=None,
                                 mod_pf=None,
                                 include_turns=False,
+                                sessions_page=1,
                                 blocking_sync=False,
                                 skip_sync=True,
                             )
@@ -715,6 +731,7 @@ class ConfluoContext:
         def _bg_worker() -> None:
             rev_changed = False
             try:
+                self.yield_for_interactive(max_wait_sec=2.0)
                 with self._sync_lock:
                     if self.store is not None and (time.time() - self.store.last_scan_ts) >= max_age_sec:
                         prev_rev = (self.store.revision, self.store.meta_revision, self.store.aux_revision)
@@ -748,8 +765,12 @@ class ConfluoContext:
         include_turns: bool = True,
         blocking_sync: bool = False,
         skip_sync: bool = False,
+        update_active_rng: bool = True,
         cache_store: bool = True,
-    ) -> tuple[bytes, bytes, str]:
+        sessions_page: int | None = None,
+        sessions_page_size: int = 8,
+        fold_batch: bool = True,
+    ) -> tuple[bytes, bytes | None, str]:
         """Return cached `(raw_utf8_json, gzip_json, etag)` with single-flight deduplication and protected LRU."""
         if self.demo or self.store is None:
             snap = build_demo_snapshot(rng=rng, pf=pf, client=client, mod=mod, mod_pf=mod_pf)
@@ -757,7 +778,7 @@ class ConfluoContext:
             return _pack_snapshot_entry(raw)
 
         if not skip_sync:
-            if rng in _PRIMARY_RANGES:
+            if update_active_rng and rng in _PRIMARY_RANGES:
                 self._last_active_rng = rng
             self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
         now = time.time()
@@ -777,6 +798,8 @@ class ConfluoContext:
             include_turns,
         )
 
+        if sessions_page is not None:
+            key += (sessions_page, sessions_page_size, fold_batch)
         if not cache_store:
             with self._cache_lock:
                 cached = self._snap_cache.get(key)
@@ -794,6 +817,7 @@ class ConfluoContext:
                 include_turns=include_turns,
                 quota_rev=qrev,
                 mod_fit_cache=snap_fit_cache,
+                sessions_page=sessions_page, sessions_page_size=sessions_page_size, fold_batch=fold_batch,
             )
             encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             return _pack_snapshot_entry(encoded)
@@ -824,6 +848,7 @@ class ConfluoContext:
                 include_turns=include_turns,
                 quota_rev=qrev,
                 mod_fit_cache=snap_fit_cache,
+                sessions_page=sessions_page, sessions_page_size=sessions_page_size, fold_batch=fold_batch,
             )
             encoded = json.dumps(snap, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             entry = _pack_snapshot_entry(encoded)
@@ -838,6 +863,56 @@ class ConfluoContext:
                 if ev is not None:
                     ev.set()
 
+    def gzip_snapshot(self, raw: bytes, etag: str) -> bytes:
+        # Serialize first compressions without holding the shared cache lock over gzip.
+        with self._snap_gzip_lock:
+            with self._cache_lock:
+                key = next((k for k, v in self._snap_cache.items() if v[0] is raw), None)
+                if key is not None and self._snap_cache[key][1] is not None:
+                    return self._snap_cache[key][1]
+            compressed = gzip.compress(raw, compresslevel=1, mtime=0)
+            with self._cache_lock:
+                if key in self._snap_cache and self._snap_cache[key][0] is raw:
+                    self._snap_cache[key] = raw, compressed, etag
+            return compressed
+
+    def session_page(self, qs: dict[str, list[str]]) -> dict[str, Any]:
+        store = self.store
+        if store is None or self.demo:
+            return {"ok": False, "error": "live_only"}
+
+        def state():
+            with store._mem_cache_lock:
+                return dict(revision=store.revision, dbGen=store._last_db_gen, auxRev=store.aux_revision)
+
+        before = state()
+        for arg, field in (("rev", "revision"), ("db_gen", "dbGen"), ("aux_rev", "auxRev")):
+            if arg in qs and qs[arg][0] != str(before[field]):
+                return {"ok": False, "stale": True, **before}
+        rng = qs.get("rng", ["7d"])[0]
+        if rng not in _PRIMARY_RANGES:
+            rng = "7d"
+        now = time.time()
+        if "slot" in qs and qs["slot"][0] != str(snapshot_cache_slot(rng, now)):
+            return {"ok": False, "stale": True, **before}
+        try:
+            result = build_live_snapshot(
+                store, rng=rng, now_ts=now, pf=qs.get("pf", ["all"])[0], client=qs.get("client", ["all"])[0],
+                mod=qs.get("mod", [None])[0], mod_pf=qs.get("mod_pf", [None])[0], include_turns=False,
+                sessions_only=True, sessions_page=_page_int(qs, "page", 1),
+                sessions_page_size=_page_int(qs, "page_size", 8, 50), fold_batch=qs.get("fold_batch", ["1"])[0] != "0",
+                batch_key=qs.get("batch_key", [None])[0], batch_page=_page_int(qs, "batch_page", 1),
+                batch_page_size=_page_int(qs, "batch_page_size", 10, 50), mod_fit_cache=self._get_snap_fit_cache(),
+            )
+        except RuntimeError as exc:
+            if "snapshot_generation_conflict" not in str(exc):
+                raise
+            return {"ok": False, "stale": True, **state()}
+        after = state()
+        if before != after:
+            return {"ok": False, "stale": True, **after}
+        return result
+
     def get_snapshot_bytes(
         self,
         *,
@@ -849,12 +924,13 @@ class ConfluoContext:
         include_turns: bool = True,
         blocking_sync: bool = False,
         skip_sync: bool = False,
+        update_active_rng: bool = True,
         cache_store: bool = True,
     ) -> bytes:
         """Return pre-encoded UTF-8 JSON bytes with single-flight deduplication and LRU caching."""
         if not cache_store and not self.demo and self.store is not None:
             if not skip_sync:
-                if rng in _PRIMARY_RANGES:
+                if update_active_rng and rng in _PRIMARY_RANGES:
                     self._last_active_rng = rng
                 self.ensure_fresh_logs(max_age_sec=5.0, blocking=blocking_sync)
             now = time.time()
@@ -898,6 +974,7 @@ class ConfluoContext:
             include_turns=include_turns,
             blocking_sync=blocking_sync,
             skip_sync=skip_sync,
+            update_active_rng=update_active_rng,
             cache_store=cache_store,
         )[0]
 
@@ -960,6 +1037,11 @@ class ConfluoContext:
                 self._snap_cache[key] = entry
                 self._snap_cache.move_to_end(key)
                 self._evict_snap_cache_locked()
+        # Cloud pack builders can mutate the result. Do not expose nested partition data.
+        if pf != "all" or mod:
+            for field in ("harnesses", "models", "series", "kpi", "diagnostics"):
+                if field in snap:
+                    snap[field] = copy.deepcopy(snap[field])
         return snap
 
     def get_session_turns_entry(
@@ -1621,6 +1703,11 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     self._send_bytes(data, mime, status=HTTPStatus.OK, cache_ctl="private, max-age=3600")
                     return
 
+                if path == "/api/sessions":
+                    with ctx.interactive_request():
+                        self._send_json(ctx.session_page(qs))
+                    return
+
                 if path == "/api/snapshot":
                     rng = (qs.get("rng") or ["7d"])[0]
                     pf = (qs.get("pf") or ["all"])[0]
@@ -1628,8 +1715,11 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                     mod = (qs.get("mod") or [""])[0] or None
                     mod_pf = (qs.get("mod_pf") or [""])[0] or None
                     want_turns = (qs.get("turns") or ["0"])[0] == "1"
+                    is_prefetch = (self.headers.get("X-Confluo-Prefetch") or "").strip() == "1"
                     try:
-                        with ctx.interactive_request():
+                        if is_prefetch:
+                            ctx.yield_for_interactive(max_wait_sec=2.0)
+                        with contextlib.nullcontext() if is_prefetch else ctx.interactive_request():
                             raw_body, gz_body, base_etag = ctx.get_snapshot_entry(
                                 rng=rng,
                                 pf=pf,
@@ -1638,6 +1728,11 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                                 mod_pf=mod_pf,
                                 include_turns=want_turns,
                                 blocking_sync=False,
+                                skip_sync=is_prefetch,
+                                update_active_rng=not is_prefetch,
+                                sessions_page=_page_int(qs, "sess_page", 1) if "sess_page" in qs else None,
+                                sessions_page_size=_page_int(qs, "sess_page_size", 8, 50),
+                                fold_batch=qs.get("fold_batch", ["1"])[0] != "0",
                             )
                     except RuntimeError as exc:
                         if "snapshot_generation_conflict" in str(exc):
@@ -1661,6 +1756,8 @@ def _make_handler(ctx: ConfluoContext) -> type[BaseHTTPRequestHandler]:
                         )
                         return
                     if use_gzip:
+                        if gz_body is None:
+                            gz_body = ctx.gzip_snapshot(raw_body, base_etag)
                         self._send_bytes(
                             gz_body,
                             "application/json; charset=utf-8",
